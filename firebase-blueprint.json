@@ -1,0 +1,75 @@
+{
+  "entities": {
+    "ArticleDraft": {
+      "title": "ArticleDraft",
+      "description": "A draft of an article being researched or written.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string", "description": "The UID of the owner." },
+        "activeVersionId": { "type": "string" },
+        "status": { "type": "string", "enum": ["draft", "published"] },
+        "createdAt": { "type": "number" },
+        "publishedUrl": { "type": "string" },
+        "targetSiteId": { "type": "string" }
+      },
+      "required": ["id", "userId", "activeVersionId", "status", "createdAt"]
+    },
+    "ArticleVersion": {
+      "title": "ArticleVersion",
+      "description": "A specific version of an article draft.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "draftId": { "type": "string" },
+        "userId": { "type": "string" },
+        "versionNumber": { "type": "number" },
+        "title": { "type": "string" },
+        "content": { "type": "string" },
+        "excerpt": { "type": "string" },
+        "seoKeywords": { "type": "array", "items": { "type": "string" } },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "categories": { "type": "array", "items": { "type": "string" } },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["id", "draftId", "userId", "versionNumber", "title", "content", "createdAt"]
+    },
+    "WPSettings": {
+      "title": "WPSettings",
+      "description": "User's WordPress site configurations.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "sites": { "type": "array", "items": { "$ref": "WPSite" } }
+      },
+      "required": ["userId", "sites"]
+    },
+    "WPSite": {
+      "title": "WPSite",
+      "description": "A single WordPress site configuration.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "wpUrl": { "type": "string" },
+        "username": { "type": "string" },
+        "appPassword": { "type": "string" }
+      },
+      "required": ["id", "name", "wpUrl", "username", "appPassword"]
+    }
+  },
+  "firestore": {
+    "/drafts/{draftId}": {
+      "schema": "ArticleDraft",
+      "description": "Collection of article drafts."
+    },
+    "/drafts/{draftId}/versions/{versionId}": {
+      "schema": "ArticleVersion",
+      "description": "Subcollection of article versions."
+    },
+    "/settings/{userId}": {
+      "schema": "WPSettings",
+      "description": "User specific settings."
+    }
+  }
+}

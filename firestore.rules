@@ -1,0 +1,117 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: drafts
+    // Document ID: draftId
+    // Fields:
+    //   - id: string (required)
+    //   - userId: string (required) - Owner UID
+    //   - activeVersionId: string (required)
+    //   - status: string (required, enum: ['draft', 'published'])
+    //   - createdAt: number (required)
+    //   - publishedUrl: string (optional)
+    //   - targetSiteId: string (optional)
+    //
+    // Subcollection: drafts/{draftId}/versions
+    // Document ID: versionId
+    // Fields:
+    //   - id: string (required)
+    //   - draftId: string (required)
+    //   - userId: string (required)
+    //   - versionNumber: number (required)
+    //   - title: string (required)
+    //   - content: string (required)
+    //   - excerpt: string (optional)
+    //   - seoKeywords: list (optional)
+    //   - tags: list (optional)
+    //   - categories: list (optional)
+    //   - createdAt: number (required)
+    //
+    // Collection: settings
+    // Document ID: userId
+    // Fields:
+    //   - userId: string (required)
+    //   - sites: list (required)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isDocOwner() {
+      return isAuthenticated() && request.auth.uid == resource.data.userId;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    // ===============================================================
+    // Domain Validators
+    // ===============================================================
+    function isValidDraft(data) {
+      return hasRequiredFields(['id', 'userId', 'activeVersionId', 'status', 'createdAt']) &&
+             data.userId == request.auth.uid &&
+             data.status in ['draft', 'published'] &&
+             data.id is string &&
+             data.activeVersionId is string;
+    }
+
+    function isValidVersion(data) {
+      return hasRequiredFields(['id', 'draftId', 'userId', 'versionNumber', 'title', 'content', 'createdAt']) &&
+             data.userId == request.auth.uid &&
+             data.title is string && data.title.size() > 0 && data.title.size() < 500 &&
+             data.content is string && data.content.size() < 1000000;
+    }
+
+    function isValidSettings(data) {
+      return hasRequiredFields(['userId', 'sites']) &&
+             data.userId == request.auth.uid &&
+             data.sites is list;
+    }
+
+    // ===============================================================
+    // Rules
+    // ===============================================================
+
+    match /drafts/{draftId} {
+      allow read: if isDocOwner();
+      allow create: if isAuthenticated() && isValidDraft(request.resource.data);
+      allow update: if isDocOwner() && isValidDraft(request.resource.data);
+      allow delete: if isDocOwner();
+
+      match /versions/{versionId} {
+        allow read: if isAuthenticated() && (resource.data.userId == request.auth.uid || get(/databases/$(database)/documents/drafts/$(draftId)).data.userId == request.auth.uid);
+        allow create: if isAuthenticated() && isValidVersion(request.resource.data) && (request.resource.data.userId == request.auth.uid);
+        allow update: if isAuthenticated() && isValidVersion(request.resource.data) && (resource.data.userId == request.auth.uid);
+        allow delete: if isAuthenticated() && (resource.data.userId == request.auth.uid);
+      }
+    }
+
+    // Collection Group Rule for versions
+    match /{path=**}/versions/{versionId} {
+      allow read: if isAuthenticated() && resource.data.userId == request.auth.uid;
+    }
+
+    match /settings/{userId} {
+      allow read: if isOwner(userId);
+      allow write: if isOwner(userId) && isValidSettings(request.resource.data);
+    }
+  }
+}
