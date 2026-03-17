@@ -21,15 +21,19 @@ import {
   Plus
 } from "lucide-react";
 import { ArticleDraft, WPSettings, ArticleVersion } from "../types";
-import { generateArticleVariation, generateImage } from "../lib/gemini";
+import { generateArticleVariation, generateImage, generateSocialMediaSnippets, generateSEOAnalysis, generateInternalLinkSuggestions } from "../lib/gemini";
+import SEOSuite from "./SEOSuite";
+import InternalLinker from "./InternalLinker";
 
 export default function ArticleEditor({
   draft,
+  allDrafts,
   settings,
   onSave,
   onClose,
 }: {
   draft: ArticleDraft;
+  allDrafts: ArticleDraft[];
   settings: WPSettings;
   onSave: (d: ArticleDraft) => void;
   onClose: () => void;
@@ -39,12 +43,17 @@ export default function ArticleEditor({
   const [viewMode, setViewMode] = useState<"edit" | "preview">("edit");
   const [isPublishing, setIsPublishing] = useState(false);
   const [isGeneratingVariation, setIsGeneratingVariation] = useState(false);
+  const [isGeneratingSnippets, setIsGeneratingSnippets] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [generatingImageIndex, setGeneratingImageIndex] = useState<number | null>(
     null,
   );
+  const [imageConfig, setImageConfig] = useState<{ width: number; height: number; caption: string; align: "left" | "center" | "right" }>({ width: 600, height: 400, caption: "", align: "center" });
   const [publishStatus, setPublishStatus] = useState<"publish" | "draft">(
-    "publish",
+    localDraft.status === "published" ? "publish" : "draft",
+  );
+  const [scheduledAt, setScheduledAt] = useState<string>(
+    draft.scheduledAt ? new Date(draft.scheduledAt).toISOString().slice(0, 16) : ""
   );
   const [targetSiteId, setTargetSiteId] = useState(
     draft.targetSiteId || (settings.sites || [])[0]?.id || "",
@@ -125,7 +134,7 @@ export default function ArticleEditor({
       const variation = await generateArticleVariation({
         title: activeVersion.title,
         content: activeVersion.content,
-      });
+      }, settings.brandVoice);
       
       const newVersion: ArticleVersion = {
         id: crypto.randomUUID(),
@@ -149,6 +158,21 @@ export default function ArticleEditor({
     }
   };
 
+  const handleGenerateSnippets = async () => {
+    setIsGeneratingSnippets(true);
+    try {
+      const snippets = await generateSocialMediaSnippets({
+        title: activeVersion.title,
+        content: activeVersion.content,
+      });
+      setLocalDraft({ ...localDraft, socialMediaSnippets: snippets });
+    } catch (err: any) {
+      setPublishError("Failed to generate snippets: " + err.message);
+    } finally {
+      setIsGeneratingSnippets(false);
+    }
+  };
+
   const handleGenerateImage = async (index: number) => {
     const suggestion = (localDraft.imageSuggestions || [])[index];
     if (!suggestion || !suggestion.prompt) return;
@@ -166,6 +190,12 @@ export default function ArticleEditor({
     }
   };
 
+  const getFirstImageUrl = (content: string) => {
+    // Look for src in img tags, handle both single and double quotes
+    const imgMatch = content.match(/<img[^>]+src=["']([^"']+)["']/i);
+    return imgMatch ? imgMatch[1] : null;
+  };
+
   const handlePublish = async () => {
     const targetSite = (settings.sites || []).find((s) => s.id === targetSiteId);
     if (!targetSite) {
@@ -175,6 +205,9 @@ export default function ArticleEditor({
 
     setIsPublishing(true);
     setPublishError("");
+
+    const featuredImageUrl = activeVersion.featuredImageUrl || getFirstImageUrl(activeVersion.content);
+    console.log("Publishing with Featured Image URL:", featuredImageUrl ? featuredImageUrl.substring(0, 50) + "..." : "None");
 
     try {
       const res = await fetch("/api/publish", {
@@ -190,6 +223,9 @@ export default function ArticleEditor({
           status: publishStatus,
           tags: activeVersion.tags,
           categories: activeVersion.categories,
+          wpPostId: localDraft.wpPostId,
+          featuredImageUrl,
+          scheduledAt: scheduledAt ? new Date(scheduledAt).getTime() : undefined,
         }),
       });
 
@@ -205,6 +241,7 @@ export default function ArticleEditor({
           ? "published"
           : "draft") as ArticleDraft["status"],
         publishedUrl: data.postUrl,
+        wpPostId: data.wpPostId,
       };
       setLocalDraft(updatedDraft);
       onSave(updatedDraft);
@@ -256,7 +293,7 @@ export default function ArticleEditor({
         </div>
 
         <div className="flex items-center gap-3">
-          {localDraft.status === "published" && localDraft.publishedUrl ? (
+          {localDraft.status === "published" && localDraft.publishedUrl && (
             <a
               href={localDraft.publishedUrl}
               target="_blank"
@@ -265,66 +302,63 @@ export default function ArticleEditor({
             >
               <ExternalLink className="w-4 h-4" /> View Live
             </a>
-          ) : (
-            <>
-              <div className="flex items-center gap-2 bg-slate-100 p-1 rounded-lg border border-slate-200">
-                <select
-                  value={targetSiteId}
-                  onChange={(e) => setTargetSiteId(e.target.value)}
-                  className="bg-transparent text-slate-700 text-xs font-bold px-2 py-1 outline-none border-r border-slate-200"
-                  disabled={isPublishing}
-                >
-                  <option value="">Select Site</option>
-                  {(settings.sites || []).map((site) => (
-                    <option key={site.id} value={site.id}>
-                      {site.name}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  value={publishStatus}
-                  onChange={(e) =>
-                    setPublishStatus(e.target.value as "publish" | "draft")
-                  }
-                  className="bg-transparent text-slate-700 text-xs font-bold px-2 py-1 outline-none"
-                  disabled={isPublishing}
-                >
-                  <option value="publish">Live</option>
-                  <option value="draft">Draft</option>
-                </select>
-              </div>
-              <button
-                onClick={handleGenerateVariation}
-                disabled={isGeneratingVariation || isPublishing}
-                className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-200 text-slate-700 rounded-lg text-sm font-bold hover:bg-slate-50 transition-all disabled:opacity-50"
-              >
-                {isGeneratingVariation ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <RefreshCw className="w-4 h-4" />
-                )}
-                Variation
-              </button>
-              <button
-                onClick={handleSave}
-                className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-200 text-slate-700 rounded-lg text-sm font-bold hover:bg-slate-50 transition-all"
-              >
-                <Save className="w-4 h-4" /> Save
-              </button>
-              <button
-                onClick={handlePublish}
-                disabled={isPublishing || !targetSiteId}
-                className="flex items-center gap-2 px-6 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-sm font-bold transition-all disabled:opacity-50 shadow-lg shadow-slate-900/10"
-              >
-                {isPublishing ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Send className="w-4 h-4" />
-                )}
-                {publishStatus === "publish" ? "Publish Now" : "Send to WP"}
-              </button>
-            </>
           )}
+          <div className="flex items-center gap-2 bg-slate-100 p-1 rounded-lg border border-slate-200">
+            <select
+              value={targetSiteId}
+              onChange={(e) => setTargetSiteId(e.target.value)}
+              className="bg-transparent text-slate-700 text-xs font-bold px-2 py-1 outline-none border-r border-slate-200"
+              disabled={isPublishing}
+            >
+              <option value="">Select Site</option>
+              {(settings.sites || []).map((site) => (
+                <option key={site.id} value={site.id}>
+                  {site.name}
+                </option>
+              ))}
+            </select>
+            <select
+              value={publishStatus}
+              onChange={(e) =>
+                setPublishStatus(e.target.value as "publish" | "draft")
+              }
+              className="bg-transparent text-slate-700 text-xs font-bold px-2 py-1 outline-none"
+              disabled={isPublishing}
+            >
+              <option value="publish">Live</option>
+              <option value="draft">Draft</option>
+            </select>
+          </div>
+          <button
+            onClick={handleGenerateVariation}
+            disabled={isGeneratingVariation || isPublishing}
+            className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-200 text-slate-700 rounded-lg text-sm font-bold hover:bg-slate-50 transition-all disabled:opacity-50"
+          >
+            {isGeneratingVariation ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <RefreshCw className="w-4 h-4" />
+            )}
+            Variation
+          </button>
+          <button
+            onClick={handleSave}
+            className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-200 text-slate-700 rounded-lg text-sm font-bold hover:bg-slate-50 transition-all"
+          >
+            <Save className="w-4 h-4" /> Save
+          </button>
+          <button
+            onClick={handlePublish}
+            disabled={isPublishing || !targetSiteId}
+            className="flex items-center gap-2 px-6 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-sm font-bold transition-all disabled:opacity-50 shadow-lg shadow-slate-900/10"
+          >
+            {isPublishing ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : (
+              <Send className="w-4 h-4" />
+            )}
+            {publishStatus === "publish" ? "Publish Now" : "Send to WP"}
+          </button>
         </div>
       </header>
 
@@ -433,6 +467,40 @@ export default function ArticleEditor({
                   </button>
                 ))}
               </div>
+            </div>
+
+            {/* Featured Image Section */}
+            <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
+              <h3 className="text-sm font-bold text-slate-900 mb-4 flex items-center gap-2">
+                <ImageIcon className="w-4 h-4 text-indigo-500" /> Featured Image
+              </h3>
+              {activeVersion.featuredImageUrl || getFirstImageUrl(activeVersion.content) ? (
+                <div className="relative group aspect-video">
+                  <img 
+                    src={activeVersion.featuredImageUrl || getFirstImageUrl(activeVersion.content) || ""} 
+                    alt="Featured" 
+                    className="w-full h-full object-cover rounded-xl border border-slate-200"
+                    referrerPolicy="no-referrer"
+                  />
+                  <div className="absolute top-2 right-2">
+                    <span className="px-2 py-1 bg-indigo-600 text-white text-[10px] font-bold rounded shadow-lg">
+                      {activeVersion.featuredImageUrl ? "Selected" : "Auto-picked"}
+                    </span>
+                  </div>
+                  {activeVersion.featuredImageUrl && (
+                    <button 
+                      onClick={() => updateActiveVersion({ featuredImageUrl: undefined })}
+                      className="absolute bottom-2 right-2 p-1.5 bg-white text-slate-600 rounded-lg shadow-lg hover:text-red-600 transition-all"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div className="text-center py-8 border-2 border-dashed border-slate-200 rounded-2xl text-slate-400 text-xs italic">
+                  No featured image set. Will pick first image from content.
+                </div>
+              )}
             </div>
 
             {/* Analysis Scores */}
@@ -545,15 +613,29 @@ export default function ArticleEditor({
                           className="w-full h-40 object-cover rounded-lg border border-slate-200 shadow-sm"
                           referrerPolicy="no-referrer"
                         />
-                        <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center rounded-lg">
+                        <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center gap-2 rounded-lg p-4">
+                          <input type="number" placeholder="Width" value={imageConfig.width} onChange={(e) => setImageConfig({...imageConfig, width: parseInt(e.target.value)})} className="w-full text-xs p-1 rounded" />
+                          <input type="number" placeholder="Height" value={imageConfig.height} onChange={(e) => setImageConfig({...imageConfig, height: parseInt(e.target.value)})} className="w-full text-xs p-1 rounded" />
+                          <input type="text" placeholder="Caption" value={imageConfig.caption} onChange={(e) => setImageConfig({...imageConfig, caption: e.target.value})} className="w-full text-xs p-1 rounded" />
+                          <select value={imageConfig.align} onChange={(e) => setImageConfig({...imageConfig, align: e.target.value as any})} className="w-full text-xs p-1 rounded">
+                            <option value="left">Left</option>
+                            <option value="center">Center</option>
+                            <option value="right">Right</option>
+                          </select>
                           <button 
                             onClick={() => {
-                              const imgHtml = `<img src="${img.url}" alt="${img.description}" class="wp-image-ai" />`;
+                              const imgHtml = `<figure style="text-align: ${imageConfig.align};"><img src="${img.url}" alt="${img.description}" width="${imageConfig.width}" height="${imageConfig.height}" class="wp-image-ai" /><figcaption>${imageConfig.caption}</figcaption></figure>`;
                               updateActiveVersion({ content: activeVersion.content + "\n\n" + imgHtml });
                             }}
-                            className="px-3 py-1.5 bg-white text-slate-900 text-[10px] font-bold rounded-md shadow-lg"
+                            className="px-3 py-1.5 bg-white text-slate-900 text-[10px] font-bold rounded shadow-lg"
                           >
                             Insert into Content
+                          </button>
+                          <button 
+                            onClick={() => updateActiveVersion({ featuredImageUrl: img.url })}
+                            className="px-3 py-1.5 bg-indigo-600 text-white text-[10px] font-bold rounded shadow-lg"
+                          >
+                            Set as Featured
                           </button>
                         </div>
                       </div>
@@ -621,15 +703,29 @@ export default function ArticleEditor({
                       alt={img.name} 
                       className="w-full h-full object-cover rounded-xl border border-slate-200 shadow-sm"
                     />
-                    <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center gap-2 rounded-xl">
+                    <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center gap-2 rounded-xl p-2">
+                      <input type="number" placeholder="Width" value={imageConfig.width} onChange={(e) => setImageConfig({...imageConfig, width: parseInt(e.target.value)})} className="w-full text-[9px] p-1 rounded" />
+                      <input type="number" placeholder="Height" value={imageConfig.height} onChange={(e) => setImageConfig({...imageConfig, height: parseInt(e.target.value)})} className="w-full text-[9px] p-1 rounded" />
+                      <input type="text" placeholder="Caption" value={imageConfig.caption} onChange={(e) => setImageConfig({...imageConfig, caption: e.target.value})} className="w-full text-[9px] p-1 rounded" />
+                      <select value={imageConfig.align} onChange={(e) => setImageConfig({...imageConfig, align: e.target.value as any})} className="w-full text-[9px] p-1 rounded">
+                        <option value="left">Left</option>
+                        <option value="center">Center</option>
+                        <option value="right">Right</option>
+                      </select>
                       <button 
                         onClick={() => {
-                          const imgHtml = `<img src="${img.url}" alt="${img.name}" class="wp-image-custom" />`;
+                          const imgHtml = `<figure style="text-align: ${imageConfig.align};"><img src="${img.url}" alt="${img.name}" width="${imageConfig.width}" height="${imageConfig.height}" class="wp-image-custom" /><figcaption>${imageConfig.caption}</figcaption></figure>`;
                           updateActiveVersion({ content: activeVersion.content + "\n\n" + imgHtml });
                         }}
                         className="px-2 py-1 bg-white text-slate-900 text-[9px] font-bold rounded shadow-lg"
                       >
                         Insert
+                      </button>
+                      <button 
+                        onClick={() => updateActiveVersion({ featuredImageUrl: img.url })}
+                        className="px-2 py-1 bg-indigo-600 text-white text-[9px] font-bold rounded shadow-lg"
+                      >
+                        Featured
                       </button>
                       <button 
                         onClick={() => removeUploadedImage(img.id)}
@@ -638,6 +734,42 @@ export default function ArticleEditor({
                         <X className="w-3 h-3" />
                       </button>
                     </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* SEO Suite */}
+            <SEOSuite title={activeVersion.title} content={activeVersion.content} />
+
+            {/* Internal Linker */}
+            <InternalLinker 
+              article={{ title: activeVersion.title, content: activeVersion.content }} 
+              allDrafts={allDrafts}
+              onInsertLink={(text, url) => {
+                const linkHtml = `<a href="${url}">${text}</a>`;
+                updateActiveVersion({ content: activeVersion.content + "\n\n" + linkHtml });
+              }}
+            />
+
+            {/* Social Media Snippets */}
+            <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
+              <h3 className="text-sm font-bold text-slate-900 mb-4 flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-pink-500" /> Social Media
+              </h3>
+              <button
+                onClick={handleGenerateSnippets}
+                disabled={isGeneratingSnippets}
+                className="w-full flex items-center justify-center gap-2 px-4 py-2 bg-pink-50 text-pink-700 rounded-lg text-sm font-bold hover:bg-pink-100 transition-all disabled:opacity-50 mb-4"
+              >
+                {isGeneratingSnippets ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+                Generate Snippets
+              </button>
+              <div className="space-y-3">
+                {(localDraft.socialMediaSnippets || []).map((snippet, i) => (
+                  <div key={i} className="p-3 bg-slate-50 rounded-xl border border-slate-100 text-xs">
+                    <div className="font-bold text-slate-900 capitalize mb-1">{snippet.platform}</div>
+                    <p className="text-slate-600">{snippet.content}</p>
                   </div>
                 ))}
               </div>

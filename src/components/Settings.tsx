@@ -10,6 +10,7 @@ export default function Settings({
   onSave: (s: WPSettings) => void;
 }) {
   const [sites, setSites] = useState<WPSite[]>(settings.sites || []);
+  const [brandVoice, setBrandVoice] = useState<string>(settings.brandVoice || "");
   const [saved, setSaved] = useState(false);
 
   const handleAddSite = () => {
@@ -32,22 +33,39 @@ export default function Settings({
   };
 
   const handleSave = () => {
-    onSave({ sites });
+    onSave({ sites, brandVoice });
     setSaved(true);
     setTimeout(() => setSaved(false), 3000);
   };
 
   return (
     <div className="max-w-4xl mx-auto py-8 px-6">
+      <div className="mb-8">
+        <h2 className="text-3xl font-bold text-slate-900 tracking-tight">
+          Settings
+        </h2>
+        <p className="text-slate-500 mt-2">
+          Configure your sites and AI brand voice.
+        </p>
+      </div>
+
+      <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 mb-8">
+        <label className="block text-sm font-bold text-slate-900 mb-2">
+          Brand Voice
+        </label>
+        <textarea
+          className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 outline-none transition-all text-sm"
+          rows={4}
+          value={brandVoice}
+          onChange={(e) => setBrandVoice(e.target.value)}
+          placeholder="Describe your brand voice (e.g., professional, witty, educational, authoritative)..."
+        />
+      </div>
+
       <div className="mb-8 flex items-center justify-between">
-        <div>
-          <h2 className="text-3xl font-bold text-slate-900 tracking-tight">
-            Multi-Site Configuration
-          </h2>
-          <p className="text-slate-500 mt-2">
-            Manage multiple WordPress accounts and websites.
-          </p>
-        </div>
+        <h3 className="text-xl font-bold text-slate-900">
+          Multi-Site Configuration
+        </h3>
         <button
           onClick={handleAddSite}
           className="flex items-center gap-2 bg-slate-900 hover:bg-slate-800 text-white px-4 py-2 rounded-xl font-medium transition-colors"

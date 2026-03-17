@@ -1,0 +1,64 @@
+import { useState } from "react";
+import { Sparkles, Loader2, CheckCircle2 } from "lucide-react";
+import { generateSEOAnalysis } from "../lib/gemini";
+
+export default function SEOSuite({ title, content }: { title: string; content: string }) {
+  const [analysis, setAnalysis] = useState<any>(null);
+  const [isGenerating, setIsGenerating] = useState(false);
+
+  const handleGenerate = async () => {
+    setIsGenerating(true);
+    try {
+      const result = await generateSEOAnalysis({ title, content });
+      setAnalysis(result);
+    } catch (err) {
+      console.error("Failed to generate SEO analysis", err);
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  return (
+    <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
+      <h3 className="text-sm font-bold text-slate-900 mb-4 flex items-center gap-2">
+        <Sparkles className="w-4 h-4 text-emerald-500" /> SEO Suite
+      </h3>
+      <button
+        onClick={handleGenerate}
+        disabled={isGenerating}
+        className="w-full flex items-center justify-center gap-2 px-4 py-2 bg-emerald-50 text-emerald-700 rounded-lg text-sm font-bold hover:bg-emerald-100 transition-all disabled:opacity-50 mb-4"
+      >
+        {isGenerating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
+        Analyze SEO
+      </button>
+
+      {analysis && (
+        <div className="space-y-4 text-xs">
+          <div>
+            <div className="font-bold text-slate-900 mb-1">Keywords</div>
+            <div className="flex flex-wrap gap-1">
+              {analysis.keywords.map((k: string) => (
+                <span key={k} className="px-2 py-1 bg-slate-100 rounded-full text-slate-600">{k}</span>
+              ))}
+            </div>
+          </div>
+          <div>
+            <div className="font-bold text-slate-900 mb-1">Meta Description</div>
+            <p className="text-slate-600">{analysis.metaDescription}</p>
+          </div>
+          <div>
+            <div className="font-bold text-slate-900 mb-1">Readability Score: {analysis.readabilityScore}/100</div>
+          </div>
+          <div>
+            <div className="font-bold text-slate-900 mb-1">Suggestions</div>
+            <ul className="list-disc list-inside text-slate-600 space-y-1">
+              {analysis.suggestions.map((s: string, i: number) => (
+                <li key={i}>{s}</li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

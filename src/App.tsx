@@ -10,7 +10,11 @@ import {
   LogOut,
   User as UserIcon,
   Loader2,
-  X
+  X,
+  Calendar,
+  Target,
+  Users,
+  BarChart3
 } from "lucide-react";
 import { 
   onAuthStateChanged, 
@@ -31,9 +35,13 @@ import {
 } from "firebase/firestore";
 import { auth, db, googleProvider } from "./lib/firebase";
 import Dashboard from "./components/Dashboard";
+import CalendarView from "./components/CalendarView";
 import Settings from "./components/Settings";
 import ArticleEditor from "./components/ArticleEditor";
-import { ArticleDraft, WPSettings } from "./types";
+import CompetitorGapAnalysis from "./components/CompetitorGapAnalysis";
+import TeamCollaboration from "./components/TeamCollaboration";
+import PerformanceAnalytics from "./components/PerformanceAnalytics";
+import { ArticleDraft, WPSettings, TeamMember } from "./types";
 
 class ErrorBoundary extends Component<
   { children: React.ReactNode },
@@ -140,12 +148,13 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [isAuthReady, setIsAuthReady] = useState(false);
   const [activeTab, setActiveTab] = useState<
-    "dashboard" | "settings" | "editor"
+    "dashboard" | "settings" | "editor" | "calendar" | "competitors" | "team" | "analytics"
   >("dashboard");
   const [drafts, setDrafts] = useState<ArticleDraft[]>([]);
   const [settings, setSettings] = useState<WPSettings>({
     sites: [],
   });
+  const [teamMembers, setTeamMembers] = useState<TeamMember[]>([]);
   const [editingDraft, setEditingDraft] = useState<ArticleDraft | null>(null);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
 
@@ -347,6 +356,38 @@ export default function App() {
             {!isSidebarCollapsed && <span className="font-medium">Dashboard</span>}
           </button>
           <button
+            onClick={() => setActiveTab("calendar")}
+            title="Calendar"
+            className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${activeTab === "calendar" ? "bg-emerald-500/10 text-emerald-400" : "hover:bg-slate-800 text-slate-300"} ${isSidebarCollapsed ? "justify-center" : ""}`}
+          >
+            <Calendar className="w-5 h-5 shrink-0" />
+            {!isSidebarCollapsed && <span className="font-medium">Calendar</span>}
+          </button>
+          <button
+            onClick={() => setActiveTab("competitors")}
+            title="Competitors"
+            className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${activeTab === "competitors" ? "bg-emerald-500/10 text-emerald-400" : "hover:bg-slate-800 text-slate-300"} ${isSidebarCollapsed ? "justify-center" : ""}`}
+          >
+            <Target className="w-5 h-5 shrink-0" />
+            {!isSidebarCollapsed && <span className="font-medium">Competitors</span>}
+          </button>
+          <button
+            onClick={() => setActiveTab("team")}
+            title="Team"
+            className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${activeTab === "team" ? "bg-emerald-500/10 text-emerald-400" : "hover:bg-slate-800 text-slate-300"} ${isSidebarCollapsed ? "justify-center" : ""}`}
+          >
+            <Users className="w-5 h-5 shrink-0" />
+            {!isSidebarCollapsed && <span className="font-medium">Team</span>}
+          </button>
+          <button
+            onClick={() => setActiveTab("analytics")}
+            title="Analytics"
+            className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${activeTab === "analytics" ? "bg-emerald-500/10 text-emerald-400" : "hover:bg-slate-800 text-slate-300"} ${isSidebarCollapsed ? "justify-center" : ""}`}
+          >
+            <BarChart3 className="w-5 h-5 shrink-0" />
+            {!isSidebarCollapsed && <span className="font-medium">Analytics</span>}
+          </button>
+          <button
             onClick={() => setActiveTab("settings")}
             title="Settings"
             className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${activeTab === "settings" ? "bg-emerald-500/10 text-emerald-400" : "hover:bg-slate-800 text-slate-300"} ${isSidebarCollapsed ? "justify-center" : ""}`}
@@ -389,12 +430,25 @@ export default function App() {
             onEdit={handleEditDraft}
           />
         )}
+        {activeTab === "calendar" && (
+          <CalendarView drafts={drafts} onEdit={handleEditDraft} />
+        )}
         {activeTab === "settings" && (
           <Settings settings={settings} onSave={saveSettings} />
+        )}
+        {activeTab === "competitors" && (
+          <CompetitorGapAnalysis siteUrl={settings.sites[0]?.wpUrl || ""} />
+        )}
+        {activeTab === "team" && (
+          <TeamCollaboration members={teamMembers} onAddMember={(m) => setTeamMembers([...teamMembers, m])} />
+        )}
+        {activeTab === "analytics" && (
+          <PerformanceAnalytics siteId={settings.sites[0]?.id || ""} />
         )}
         {activeTab === "editor" && editingDraft && (
           <ArticleEditor
             draft={editingDraft}
+            allDrafts={drafts}
             settings={settings}
             onSave={async (updated) => {
               if (!user) return;
@@ -407,7 +461,9 @@ export default function App() {
                   status: updated.status,
                   createdAt: updated.createdAt,
                   publishedUrl: updated.publishedUrl || null,
-                  targetSiteId: updated.targetSiteId || null
+                  targetSiteId: updated.targetSiteId || null,
+                  wpPostId: updated.wpPostId || null,
+                  featuredImageUrl: updated.featuredImageUrl || null
                 });
 
                 // Update Versions (only the active one for simplicity in this turn)

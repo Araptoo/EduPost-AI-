@@ -2,6 +2,22 @@ import { GoogleGenAI, Type } from "@google/genai";
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
+async function withRetry<T>(fn: () => Promise<T>, retries = 3, delay = 1000): Promise<T> {
+  try {
+    return await fn();
+  } catch (error: any) {
+    if (retries === 0) throw error;
+    const isRateLimit = error?.status === 429 || error?.message?.includes("429") || error?.message?.includes("RESOURCE_EXHAUSTED");
+    const isServerError = error?.status >= 500 || error?.message?.includes("500") || error?.message?.includes("xhr error");
+    
+    if (isRateLimit || isServerError) {
+      await new Promise(resolve => setTimeout(resolve, delay));
+      return withRetry(fn, retries - 1, delay * 2);
+    }
+    throw error;
+  }
+}
+
 export async function generateEducationArticle(topic?: string) {
   const prompt = topic
     ? `Research the latest news in Kenya regarding: ${topic}. 
@@ -26,7 +42,7 @@ export async function generateEducationArticle(topic?: string) {
        6. METADATA: Suggest 3-5 relevant categories and 5-10 tags.
        7. IMAGES: Provide EXACTLY 3 image suggestions (one AI, one Search, one Screenshot) with detailed descriptions and prompts.`;
 
-  const response = await ai.models.generateContent({
+  const response = await withRetry(() => ai.models.generateContent({
     model: "gemini-3.1-pro-preview",
     contents: prompt,
     config: {
@@ -68,7 +84,7 @@ export async function generateEducationArticle(topic?: string) {
         required: ["title", "content", "excerpt", "seoKeywords", "tags", "categories", "imageSuggestions", "scores"],
       },
     },
-  });
+  }));
 
   const text = response.text;
   if (!text) throw new Error("No content generated");
@@ -76,9 +92,11 @@ export async function generateEducationArticle(topic?: string) {
   return JSON.parse(cleanText);
 }
 
-export async function generateArticleVariation(originalArticle: { title: string; content: string }) {
+export async function generateArticleVariation(originalArticle: { title: string; content: string }, brandVoice?: string) {
   const prompt = `Rewrite the following article to be a completely new version (Version 2). 
   Maintain the core facts but change the entire structure, tone, and vocabulary.
+  
+  Brand Voice: ${brandVoice || "neutral"}
   
   CRITICAL: 
   - Must be >95% humanized. 
@@ -88,7 +106,7 @@ export async function generateArticleVariation(originalArticle: { title: string;
   
   Original: ${originalArticle.title} - ${originalArticle.content}`;
 
-  const response = await ai.models.generateContent({
+  const response = await withRetry(() => ai.models.generateContent({
     model: "gemini-3.1-pro-preview",
     contents: prompt,
     config: {
@@ -115,7 +133,7 @@ export async function generateArticleVariation(originalArticle: { title: string;
         required: ["title", "content", "excerpt", "seoKeywords", "tags", "categories", "scores"],
       },
     },
-  });
+  }));
 
   const text = response.text;
   if (!text) throw new Error("No variation generated");
@@ -123,11 +141,109 @@ export async function generateArticleVariation(originalArticle: { title: string;
   return JSON.parse(cleanText);
 }
 
+export async function generateInternalLinkSuggestions(article: { title: string; content: string }, allArticles: { title: string; url: string }[]) {
+  const prompt = `Suggest internal links for the following article:
+  Title: ${article.title}
+  Content: ${article.content}
+  
+  Available Articles:
+  ${allArticles.map(a => `- ${a.title}: ${a.url}`).join("\n")}
+  
+  Suggest up to 3 relevant internal links.`;
+
+  const response = await withRetry(() => ai.models.generateContent({
+    model: "gemini-3.1-pro-preview",
+    contents: prompt,
+    config: {
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            text: { type: Type.STRING },
+            url: { type: Type.STRING },
+          },
+          required: ["text", "url"],
+        },
+      },
+    },
+  }));
+
+  const text = response.text;
+  if (!text) throw new Error("No internal links generated");
+  const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
+  return JSON.parse(cleanText);
+}
+
+export async function generateSEOAnalysis(article: { title: string; content: string }) {
+  const prompt = `Analyze the following article for SEO:
+  Title: ${article.title}
+  Content: ${article.content}
+  
+  Provide keyword suggestions, meta description, and readability score.`;
+
+  const response = await withRetry(() => ai.models.generateContent({
+    model: "gemini-3.1-pro-preview",
+    contents: prompt,
+    config: {
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          keywords: { type: Type.ARRAY, items: { type: Type.STRING } },
+          metaDescription: { type: Type.STRING },
+          readabilityScore: { type: Type.NUMBER },
+          suggestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+        },
+        required: ["keywords", "metaDescription", "readabilityScore", "suggestions"],
+      },
+    },
+  }));
+
+  const text = response.text;
+  if (!text) throw new Error("No SEO analysis generated");
+  const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
+  return JSON.parse(cleanText);
+}
+
+export async function generateSocialMediaSnippets(article: { title: string; content: string }) {
+  const prompt = `Generate social media snippets for the following article:
+  Title: ${article.title}
+  Content: ${article.content}
+  
+  Generate one snippet each for Twitter (max 280 chars), LinkedIn (professional, engaging), and Facebook (conversational).`;
+
+  const response = await withRetry(() => ai.models.generateContent({
+    model: "gemini-3.1-pro-preview",
+    contents: prompt,
+    config: {
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            platform: { type: Type.STRING },
+            content: { type: Type.STRING },
+          },
+          required: ["platform", "content"],
+        },
+      },
+    },
+  }));
+
+  const text = response.text;
+  if (!text) throw new Error("No snippets generated");
+  const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
+  return JSON.parse(cleanText);
+}
+
 export async function generateImage(prompt: string) {
-  const response = await ai.models.generateContent({
+  const response = await withRetry(() => ai.models.generateContent({
     model: "gemini-2.5-flash-image",
     contents: [{ text: prompt }],
-  });
+  }));
 
   for (const part of response.candidates?.[0]?.content?.parts || []) {
     if (part.inlineData) {
@@ -150,7 +266,7 @@ export async function getTrendingTopics(filters?: { period: string; location: st
   4. Brief description of why it's trending.`;
 
   try {
-    const response = await ai.models.generateContent({
+    const response = await withRetry(() => ai.models.generateContent({
       model: "gemini-3.1-pro-preview",
       contents: prompt,
       config: {
@@ -170,14 +286,14 @@ export async function getTrendingTopics(filters?: { period: string; location: st
           },
         },
       },
-    });
+    }));
 
     const text = response.text;
     if (!text) throw new Error("No trending topics found");
     const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
     return JSON.parse(cleanText);
   } catch (error) {
-    console.error("Gemini Trending Topics Error:", error);
+    console.warn("Gemini Trending Topics Error:", error);
     // Fallback to default topics if API fails
     return [
       {
@@ -227,7 +343,7 @@ export async function generateArticleFromUrl(url: string) {
   6. METADATA: Suggest 3-5 relevant categories and 5-10 tags.
   7. IMAGES: Provide EXACTLY 3 image suggestions (one AI, one Search, one Screenshot) with detailed descriptions and prompts.`;
 
-  const response = await ai.models.generateContent({
+  const response = await withRetry(() => ai.models.generateContent({
     model: "gemini-3.1-pro-preview",
     contents: prompt,
     config: {
@@ -267,10 +383,58 @@ export async function generateArticleFromUrl(url: string) {
         required: ["title", "content", "excerpt", "seoKeywords", "tags", "categories", "imageSuggestions", "scores"],
       },
     },
-  });
+  }));
 
   const text = response.text;
   if (!text) throw new Error("No content generated from URL");
+  const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
+  return JSON.parse(cleanText);
+}
+
+export async function analyzeCompetitorGap(siteUrl: string, competitors: string[]) {
+  const prompt = `Analyze the content gap between ${siteUrl} and the following competitors: ${competitors.join(", ")}.
+  Identify key topics they cover that ${siteUrl} is missing.`;
+
+  const response = await withRetry(() => ai.models.generateContent({
+    model: "gemini-3.1-pro-preview",
+    contents: prompt,
+    config: {
+      tools: [{ googleSearch: {} }],
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+      },
+    },
+  }));
+
+  const text = response.text;
+  if (!text) throw new Error("No gaps found");
+  const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
+  return JSON.parse(cleanText);
+}
+
+export async function getPerformanceInsights(siteId: string) {
+  const prompt = `Analyze performance metrics for site ${siteId} and provide actionable insights to improve views and clicks.`;
+
+  const response = await withRetry(() => ai.models.generateContent({
+    model: "gemini-3.1-pro-preview",
+    contents: prompt,
+    config: {
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          insights: { type: Type.ARRAY, items: { type: Type.STRING } },
+          recommendations: { type: Type.ARRAY, items: { type: Type.STRING } },
+        },
+        required: ["insights", "recommendations"],
+      },
+    },
+  }));
+
+  const text = response.text;
+  if (!text) throw new Error("No insights found");
   const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
   return JSON.parse(cleanText);
 }
