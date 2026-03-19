@@ -1,0 +1,319 @@
+import React, { useState, useEffect } from "react";
+import { 
+  Plus, 
+  Trash2, 
+  Edit3, 
+  Save, 
+  X, 
+  UserCircle, 
+  MessageSquare, 
+  Check,
+  AlertCircle,
+  Loader2
+} from "lucide-react";
+import { 
+  collection, 
+  query, 
+  onSnapshot, 
+  doc, 
+  setDoc, 
+  deleteDoc,
+  serverTimestamp
+} from "firebase/firestore";
+import { db, handleFirestoreError, OperationType } from "../lib/firebase";
+import { Persona } from "../types";
+import { logActivity } from "../lib/activity";
+
+interface PersonaManagementProps {
+  isSuperAdmin: boolean;
+}
+
+export default function PersonaManagement({ isSuperAdmin }: PersonaManagementProps) {
+  const [personas, setPersonas] = useState<Persona[]>([]);
+  const [isAdding, setIsAdding] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  
+  const [formData, setFormData] = useState<Partial<Persona>>({
+    name: "",
+    description: "",
+    instructions: "",
+    tone: "Professional",
+    isDefault: false
+  });
+
+  useEffect(() => {
+    const q = query(collection(db, "personas"));
+    const unsubscribe = onSnapshot(q, (snap) => {
+      const data = snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as Persona));
+      setPersonas(data);
+      setLoading(false);
+    }, (error) => {
+      handleFirestoreError(error, OperationType.GET, "personas");
+      setLoading(false);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  const handleSave = async () => {
+    if (!formData.name || !formData.instructions) {
+      alert("Name and Instructions are required.");
+      return;
+    }
+
+    try {
+      const id = editingId || `persona_${Date.now()}`;
+      const personaData = {
+        ...formData,
+        id,
+        updatedAt: Date.now()
+      };
+
+      // If setting as default, we might need to unset others, 
+      // but for simplicity we'll just save this one. 
+      // The app logic should handle picking the default.
+
+      await setDoc(doc(db, "personas", id), personaData, { merge: true });
+      await logActivity(editingId ? "persona_update" : "persona_create", `${editingId ? "Updated" : "Created"} persona: ${formData.name}`);
+      
+      setIsAdding(false);
+      setEditingId(null);
+      setFormData({
+        name: "",
+        description: "",
+        instructions: "",
+        tone: "Professional",
+        isDefault: false
+      });
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `personas/${editingId || 'new'}`);
+      alert("Failed to save persona. Check permissions.");
+    }
+  };
+
+  const handleDelete = async (id: string, name: string) => {
+    if (!window.confirm(`Are you sure you want to delete the persona "${name}"?`)) return;
+    
+    try {
+      await deleteDoc(doc(db, "personas", id));
+      await logActivity("persona_delete", `Deleted persona: ${name}`);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, `personas/${id}`);
+    }
+  };
+
+  const startEdit = (persona: Persona) => {
+    setEditingId(persona.id);
+    setFormData(persona);
+    setIsAdding(true);
+  };
+
+  if (loading) {
+    return (
+      <div className="flex items-center justify-center h-64">
+        <Loader2 className="w-8 h-8 text-emerald-500 animate-spin" />
+      </div>
+    );
+  }
+
+  return (
+    <div className="p-6 max-w-6xl mx-auto">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-8">
+        <div>
+          <h2 className="text-2xl font-bold text-slate-900">Teacher Personas</h2>
+          <p className="text-slate-500 text-sm">Define AI writing styles for consistent content tone.</p>
+        </div>
+        {isSuperAdmin && !isAdding && (
+          <button
+            onClick={() => setIsAdding(true)}
+            className="flex items-center justify-center gap-2 bg-emerald-500 hover:bg-emerald-600 text-white px-4 py-2 rounded-xl font-bold transition-all shadow-lg shadow-emerald-500/20 shrink-0"
+          >
+            <Plus className="w-4 h-4" />
+            New Persona
+          </button>
+        )}
+      </div>
+
+      {isAdding && (
+        <div className="bg-white rounded-3xl shadow-xl border border-slate-200 p-8 mb-8 animate-in fade-in slide-in-from-top-4 duration-300">
+          <div className="flex items-center justify-between mb-6">
+            <h3 className="text-lg font-bold text-slate-900">
+              {editingId ? "Edit Persona" : "Create New Persona"}
+            </h3>
+            <button 
+              onClick={() => {
+                setIsAdding(false);
+                setEditingId(null);
+                setFormData({ name: "", description: "", instructions: "", tone: "Professional", isDefault: false });
+              }}
+              className="text-slate-400 hover:text-slate-600"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+            <div className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-500 uppercase tracking-widest mb-2">Persona Name</label>
+                <input
+                  type="text"
+                  value={formData.name}
+                  onChange={(e) => setFormData({ ...formData, name: e.target.value })}
+                  placeholder="e.g., Strict Examiner"
+                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-500 uppercase tracking-widest mb-2">Tone / Style</label>
+                <select
+                  value={formData.tone}
+                  onChange={(e) => setFormData({ ...formData, tone: e.target.value })}
+                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all"
+                >
+                  <option>Professional</option>
+                  <option>Friendly / Supportive</option>
+                  <option>Authoritative / Strict</option>
+                  <option>Journalistic</option>
+                  <option>Academic</option>
+                  <option>Conversational</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-bold text-slate-500 uppercase tracking-widest mb-2">Short Description</label>
+                <textarea
+                  value={formData.description}
+                  onChange={(e) => setFormData({ ...formData, description: e.target.value })}
+                  placeholder="What is this persona used for?"
+                  rows={2}
+                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all resize-none"
+                />
+              </div>
+              <div className="flex items-center gap-3">
+                <input
+                  type="checkbox"
+                  id="isDefault"
+                  checked={formData.isDefault}
+                  onChange={(e) => setFormData({ ...formData, isDefault: e.target.checked })}
+                  className="w-4 h-4 text-emerald-500 border-slate-300 rounded focus:ring-emerald-500"
+                />
+                <label htmlFor="isDefault" className="text-sm text-slate-600 font-medium">Set as default persona</label>
+              </div>
+            </div>
+
+            <div className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-500 uppercase tracking-widest mb-2">AI Instructions (System Prompt)</label>
+                <textarea
+                  value={formData.instructions}
+                  onChange={(e) => setFormData({ ...formData, instructions: e.target.value })}
+                  placeholder="Detailed instructions for the AI on how to write in this persona..."
+                  rows={8}
+                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all font-mono text-sm leading-relaxed"
+                />
+                <p className="text-[10px] text-slate-400 mt-2 italic">
+                  Tip: Be specific about vocabulary, sentence length, and formatting preferences.
+                </p>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex justify-end gap-3 mt-8 pt-6 border-t border-slate-100">
+            <button
+              onClick={() => {
+                setIsAdding(false);
+                setEditingId(null);
+              }}
+              className="px-6 py-2 rounded-xl font-bold text-slate-500 hover:bg-slate-50 transition-all"
+            >
+              Cancel
+            </button>
+            <button
+              onClick={handleSave}
+              className="flex items-center gap-2 bg-slate-900 hover:bg-slate-800 text-white px-8 py-2 rounded-xl font-bold transition-all shadow-lg"
+            >
+              <Save className="w-4 h-4" />
+              {editingId ? "Update Persona" : "Create Persona"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+        {personas.map((persona) => (
+          <div 
+            key={persona.id}
+            className="bg-white rounded-3xl border border-slate-200 p-6 hover:shadow-xl hover:border-emerald-500/30 transition-all group relative overflow-hidden"
+          >
+            {persona.isDefault && (
+              <div className="absolute top-0 right-0 bg-emerald-500 text-white text-[10px] font-bold px-3 py-1 rounded-bl-xl uppercase tracking-widest">
+                Default
+              </div>
+            )}
+            
+            <div className="flex items-start gap-4 mb-4">
+              <div className="w-12 h-12 bg-slate-100 rounded-2xl flex items-center justify-center text-slate-400 group-hover:bg-emerald-50 group-hover:text-emerald-500 transition-colors">
+                <UserCircle className="w-6 h-6" />
+              </div>
+              <div className="flex-1 min-w-0">
+                <h4 className="font-bold text-slate-900 truncate">{persona.name}</h4>
+                <span className="text-[10px] bg-slate-100 text-slate-500 px-2 py-0.5 rounded-full font-bold uppercase tracking-wider">
+                  {persona.tone}
+                </span>
+              </div>
+            </div>
+
+            <p className="text-sm text-slate-500 mb-6 line-clamp-2 min-h-[40px]">
+              {persona.description || "No description provided."}
+            </p>
+
+            <div className="flex items-center justify-between pt-4 border-t border-slate-50">
+              <div className="flex items-center gap-2 text-slate-400">
+                <MessageSquare className="w-4 h-4" />
+                <span className="text-xs font-medium">Custom Instructions</span>
+              </div>
+              
+              {isSuperAdmin && (
+                <div className="flex items-center gap-1">
+                  <button
+                    onClick={() => startEdit(persona)}
+                    className="p-2 text-slate-400 hover:text-emerald-500 hover:bg-emerald-50 rounded-lg transition-all"
+                    title="Edit"
+                  >
+                    <Edit3 className="w-4 h-4" />
+                  </button>
+                  <button
+                    onClick={() => handleDelete(persona.id, persona.name)}
+                    className="p-2 text-slate-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all"
+                    title="Delete"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        ))}
+
+        {personas.length === 0 && !isAdding && (
+          <div className="col-span-full py-20 text-center bg-white rounded-3xl border border-dashed border-slate-300">
+            <div className="w-16 h-16 bg-slate-50 rounded-2xl flex items-center justify-center mx-auto mb-4">
+              <UserCircle className="w-8 h-8 text-slate-300" />
+            </div>
+            <h3 className="text-lg font-bold text-slate-900 mb-1">No Personas Found</h3>
+            <p className="text-slate-500 text-sm mb-6">Create your first AI writing persona to get started.</p>
+            {isSuperAdmin && (
+              <button
+                onClick={() => setIsAdding(true)}
+                className="inline-flex items-center gap-2 text-emerald-500 font-bold hover:underline"
+              >
+                <Plus className="w-4 h-4" />
+                Create One Now
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

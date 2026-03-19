@@ -20,7 +20,10 @@ export default function InternalLinker({
     try {
       const allArticles = allDrafts
         .filter(d => d.publishedUrl)
-        .map(d => ({ title: d.versions[0]?.title || "Untitled", url: d.publishedUrl! }));
+        .map(d => {
+          const activeVersion = d.versions.find(v => v.id === d.activeVersionId) || d.versions[0];
+          return { title: activeVersion?.title || "Untitled", url: d.publishedUrl! };
+        });
       
       const result = await generateInternalLinkSuggestions(article, allArticles);
       setSuggestions(result);
@@ -44,16 +47,22 @@ export default function InternalLinker({
         {isGenerating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
         Suggest Links
       </button>
-      <div className="space-y-2">
+      <div className="space-y-3">
         {suggestions.map((s, i) => (
-          <button
+          <div
             key={i}
-            onClick={() => onInsertLink(s.text, s.url)}
-            className="w-full text-left p-3 bg-slate-50 rounded-xl border border-slate-100 text-xs hover:bg-slate-100 transition-all"
+            className="p-3 bg-slate-50 rounded-xl border border-slate-100 text-xs space-y-2"
           >
-            <div className="font-bold text-slate-900 mb-1">{s.text}</div>
-            <div className="text-blue-600 truncate">{s.url}</div>
-          </button>
+            <div className="font-bold text-slate-900">{s.text}</div>
+            <div className="text-blue-600 truncate text-[10px]">{s.url}</div>
+            {s.reason && <p className="text-slate-500 italic text-[10px]">{s.reason}</p>}
+            <button
+              onClick={() => onInsertLink(s.text, s.url)}
+              className="w-full py-1.5 bg-white border border-blue-200 text-blue-600 rounded-lg font-bold hover:bg-blue-50 transition-all"
+            >
+              Insert Link
+            </button>
+          </div>
         ))}
       </div>
     </div>

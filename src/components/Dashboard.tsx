@@ -14,23 +14,26 @@ import {
   History,
   Filter,
   MapPin,
-  Calendar
+  Calendar,
+  Bell
 } from "lucide-react";
-import { ArticleDraft, TrendingTopic } from "../types";
-import { generateEducationArticle, getTrendingTopics, generateArticleFromUrl } from "../lib/gemini";
+import { ArticleDraft, TrendingTopic, Competitor } from "../types";
+import { generateEducationArticle, getTrendingTopics, generateArticleFromUrl, getCompetitorAlerts } from "../lib/gemini";
 import { doc, setDoc } from "firebase/firestore";
-import { auth, db } from "../lib/firebase";
+import { auth, db, handleFirestoreError, OperationType } from "../lib/firebase";
 
 export default function Dashboard({
   drafts,
   setDrafts,
   onEdit,
+  competitors = [],
   isSuperAdmin = false,
   optimization = "balanced",
 }: {
   drafts: ArticleDraft[];
   setDrafts: (d: ArticleDraft[]) => void;
   onEdit: (d: ArticleDraft) => void;
+  competitors?: Competitor[];
   isSuperAdmin?: boolean;
   optimization?: "quality" | "balanced" | "cost";
 }) {
@@ -48,10 +51,28 @@ export default function Dashboard({
     sortBy: "recent" as "recent" | "hits" | "traffic"
   });
   const [showFilters, setShowFilters] = useState(false);
+  const [competitorAlerts, setCompetitorAlerts] = useState<any[]>([]);
+  const [isLoadingAlerts, setIsLoadingAlerts] = useState(false);
 
   useEffect(() => {
     fetchTrending();
-  }, []);
+    if (competitors && competitors.length > 0) {
+      fetchCompetitorAlerts();
+    }
+  }, [competitors]);
+
+  const fetchCompetitorAlerts = async () => {
+    if (!competitors || competitors.length === 0) return;
+    setIsLoadingAlerts(true);
+    try {
+      const alerts = await getCompetitorAlerts(competitors, optimization);
+      setCompetitorAlerts(alerts);
+    } catch (err) {
+      console.error("Failed to fetch competitor alerts", err);
+    } finally {
+      setIsLoadingAlerts(false);
+    }
+  };
 
   const fetchTrending = async () => {
     setIsLoadingTrending(true);
@@ -106,19 +127,24 @@ export default function Dashboard({
       };
 
       if (auth.currentUser) {
-        await setDoc(doc(db, "drafts", draftId), {
-          id: draftId,
-          userId: auth.currentUser.uid,
-          activeVersionId: versionId,
-          status: "draft",
-          createdAt: newDraft.createdAt,
-          imageSuggestions: newDraft.imageSuggestions,
-          uploadedImages: newDraft.uploadedImages
-        });
+        try {
+          await setDoc(doc(db, "drafts", draftId), {
+            id: draftId,
+            userId: auth.currentUser.uid,
+            activeVersionId: versionId,
+            status: "draft",
+            createdAt: newDraft.createdAt,
+            imageSuggestions: newDraft.imageSuggestions,
+            uploadedImages: newDraft.uploadedImages
+          });
 
-        await setDoc(doc(db, "drafts", draftId, "versions", versionId), {
-          ...newDraft.versions[0]
-        });
+          await setDoc(doc(db, "drafts", draftId, "versions", versionId), {
+            ...newDraft.versions[0]
+          });
+        } catch (error) {
+          handleFirestoreError(error, OperationType.WRITE, `drafts/${draftId}`);
+          throw error;
+        }
       }
 
       onEdit(newDraft);
@@ -227,6 +253,76 @@ export default function Dashboard({
           </div>
 
           <div className="space-y-4">
+            {/* Competitor Alerts Section */}
+            {competitors && competitors.length > 0 && (
+              <div className="mb-8">
+                <div className="flex items-center justify-between mb-4">
+                  <div className="flex items-center gap-2">
+                    <div className="w-8 h-8 rounded-lg bg-amber-100 flex items-center justify-center">
+                      <Bell className="w-4 h-4 text-amber-600" />
+                    </div>
+                    <h3 className="text-xl font-bold text-slate-900">Competitor Counter-Content Alerts</h3>
+                  </div>
+                  <button 
+                    onClick={fetchCompetitorAlerts}
+                    disabled={isLoadingAlerts}
+                    className="p-2 hover:bg-slate-100 rounded-lg transition-colors disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-4 h-4 text-slate-400 ${isLoadingAlerts ? "animate-spin" : ""}`} />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {isLoadingAlerts ? (
+                    Array(2).fill(0).map((_, i) => (
+                      <div key={i} className="bg-white border border-slate-200 rounded-2xl p-5 animate-pulse">
+                        <div className="h-4 bg-slate-100 rounded w-3/4 mb-4" />
+                        <div className="h-3 bg-slate-100 rounded w-full mb-2" />
+                        <div className="h-3 bg-slate-100 rounded w-5/6" />
+                      </div>
+                    ))
+                  ) : competitorAlerts.length > 0 ? (
+                    competitorAlerts.map((alert, i) => (
+                      <div key={i} className="bg-white border border-slate-200 rounded-2xl p-5 hover:shadow-md transition-all group border-l-4 border-l-amber-500">
+                        <div className="flex items-start justify-between mb-3">
+                          <span className="text-[10px] font-bold text-amber-600 bg-amber-50 px-2 py-1 rounded uppercase tracking-wider">
+                            Impact: {alert.impactScore}/10
+                          </span>
+                          <span className="text-[10px] font-medium text-slate-400 truncate max-w-[150px]">{alert.competitorName}</span>
+                        </div>
+                        <h4 className="font-bold text-slate-900 text-sm mb-2 group-hover:text-emerald-600 transition-colors">
+                          {alert.topic}
+                        </h4>
+                        <p className="text-xs text-slate-500 mb-4 line-clamp-2 italic">
+                          "{alert.competitorArticleTitle}"
+                        </p>
+                        <div className="bg-slate-50 p-3 rounded-xl mb-4">
+                          <p className="text-[10px] font-bold text-slate-400 uppercase mb-1">Gap Analysis</p>
+                          <p className="text-[11px] text-slate-600 leading-relaxed">{alert.gapAnalysis}</p>
+                        </div>
+                        <div className="pt-4 border-t border-slate-100 flex items-center justify-between">
+                          <button 
+                            onClick={() => {
+                              setTopic(alert.suggestedTitle);
+                              setGenMode("topic");
+                              window.scrollTo({ top: 0, behavior: 'smooth' });
+                            }}
+                            className="text-xs font-bold text-emerald-600 hover:text-emerald-700 flex items-center gap-1"
+                          >
+                            Counter Now <ArrowRight className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                    ))
+                  ) : (
+                    <div className="col-span-full py-8 bg-slate-50 rounded-2xl border-2 border-dashed border-slate-200 text-center">
+                      <p className="text-slate-500 text-xs">No new competitor alerts. You're ahead of the game!</p>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
             <h3 className="text-xl font-bold text-slate-900 mb-4 flex items-center gap-2">
               <History className="w-5 h-5 text-slate-400" /> Recent Activity
             </h3>

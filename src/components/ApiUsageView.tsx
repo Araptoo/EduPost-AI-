@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { collection, query, orderBy, limit, onSnapshot } from "firebase/firestore";
-import { db } from "../lib/firebase";
+import { db, handleFirestoreError, OperationType } from "../lib/firebase";
 import { ApiUsage } from "../types";
 import { Activity, Search, Filter, Calendar, BarChart3, TrendingUp, DollarSign } from "lucide-react";
 
@@ -23,6 +23,9 @@ export default function ApiUsageView() {
       })) as ApiUsage[];
       setUsage(usageData);
       setLoading(loading => false);
+    }, (error) => {
+      handleFirestoreError(error, OperationType.GET, "api_usage");
+      setLoading(false);
     });
 
     return () => unsubscribe();
@@ -43,7 +46,8 @@ export default function ApiUsageView() {
 
   const filteredUsage = usage.filter(u => 
     u.model.toLowerCase().includes(searchTerm.toLowerCase()) ||
-    u.userId.toLowerCase().includes(searchTerm.toLowerCase())
+    u.userId.toLowerCase().includes(searchTerm.toLowerCase()) ||
+    (u.userEmail && u.userEmail.toLowerCase().includes(searchTerm.toLowerCase()))
   );
 
   return (
@@ -124,7 +128,7 @@ export default function ApiUsageView() {
                 <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-widest border-b border-slate-100">Prompt</th>
                 <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-widest border-b border-slate-100">Candidates</th>
                 <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-widest border-b border-slate-100">Total</th>
-                <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-widest border-b border-slate-100">User ID</th>
+                <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-widest border-b border-slate-100">User</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
@@ -148,6 +152,7 @@ export default function ApiUsageView() {
                     <div className="text-sm font-bold text-emerald-600">{u.totalTokens.toLocaleString()}</div>
                   </td>
                   <td className="px-6 py-4">
+                    <div className="text-sm text-slate-900 font-medium">{u.userEmail || "Unknown"}</div>
                     <div className="text-[10px] text-slate-400 font-mono">{u.userId}</div>
                   </td>
                 </tr>

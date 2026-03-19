@@ -24,6 +24,7 @@ export interface ActivityLog {
 export interface ApiUsage {
   id: string;
   userId: string;
+  userEmail?: string;
   model: string;
   promptTokens: number;
   candidatesTokens: number;
@@ -119,6 +120,34 @@ export interface BackupSettings {
   lastBackupAt?: number;
 }
 
+export interface Persona {
+  id: string;
+  name: string;
+  description: string;
+  instructions: string;
+  tone?: string;
+  isDefault?: boolean;
+}
+
+export interface BulkJob {
+  id: string;
+  userId: string;
+  topics: string[];
+  status: "pending" | "processing" | "completed" | "failed";
+  progress: number;
+  results: { topic: string; draftId?: string; error?: string }[];
+  personaId?: string;
+  createdAt: number;
+}
+
+export interface BrandAssets {
+  logoUrl?: string;
+  primaryColor?: string;
+  secondaryColor?: string;
+  fontFamily?: string;
+  borderStyle?: "none" | "thin" | "thick";
+}
+
 export interface WPSettings {
   userId?: string;
   sites: WPSite[];
@@ -126,13 +155,17 @@ export interface WPSettings {
   apiOptimization?: "quality" | "balanced" | "cost";
   socialMedia?: SocialMediaConfig;
   backup?: BackupSettings;
+  defaultPersonaId?: string;
+  brandAssets?: BrandAssets;
+  competitors?: Competitor[];
 }
 
 export interface Competitor {
   id: string;
   name: string;
   url: string;
-  contentGaps: string[];
+  contentGaps?: string[];
+  lastChecked?: number;
 }
 
 export interface TeamMember {

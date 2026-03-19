@@ -1,8 +1,31 @@
 import { useState } from "react";
-import { Save, KeyRound, Globe, User, Plus, Trash2, Layout, Zap, ShieldCheck, Coins, Share2, Facebook, Twitter, Send, Database, Download, Upload, Cloud } from "lucide-react";
+import { 
+  Save, 
+  KeyRound, 
+  Globe, 
+  User, 
+  Plus, 
+  Trash2, 
+  Layout, 
+  Zap, 
+  ShieldCheck, 
+  Coins, 
+  Share2, 
+  Facebook, 
+  Twitter, 
+  Send, 
+  Database, 
+  Download, 
+  Upload, 
+  Cloud,
+  Image as ImageIcon,
+  Sparkles,
+  Shield,
+  Bell
+} from "lucide-react";
 import { GoogleAuthProvider, signInWithPopup } from "firebase/auth";
-import { WPSettings, WPSite, SocialMediaConfig, BackupSettings } from "../types";
-import { auth, db } from "../lib/firebase";
+import { WPSettings, WPSite, SocialMediaConfig, BackupSettings, BrandAssets, Competitor } from "../types";
+import { auth, db, handleFirestoreError, OperationType } from "../lib/firebase";
 import { doc, getDocs, collection, query, where } from "firebase/firestore";
 
 export default function Settings({
@@ -19,6 +42,9 @@ export default function Settings({
   const [apiOptimization, setApiOptimization] = useState<"quality" | "balanced" | "cost">(settings.apiOptimization || "balanced");
   const [socialMedia, setSocialMedia] = useState<SocialMediaConfig>(settings.socialMedia || {});
   const [backup, setBackup] = useState<BackupSettings>(settings.backup || { autoBackup: false, googleDriveEnabled: false });
+  const [brandAssets, setBrandAssets] = useState<BrandAssets>(settings.brandAssets || { primaryColor: "#10b981", fontFamily: "sans-serif", borderStyle: "none" });
+  const [competitors, setCompetitors] = useState<Competitor[]>(settings.competitors || []);
+  const [activeTab, setActiveTab] = useState<"general" | "sites" | "branding" | "social" | "data" | "competitors">("general");
   const [saved, setSaved] = useState(false);
 
   const handleAddSite = () => {
@@ -41,29 +67,83 @@ export default function Settings({
     setSites(sites.map((s) => (s.id === id ? { ...s, ...updates } : s)));
   };
 
-  const handleSave = () => {
-    onSave({ 
-      sites, 
-      brandVoice, 
-      apiOptimization, 
-      socialMedia, 
-      backup 
-    });
-    setSaved(true);
-    setTimeout(() => setSaved(false), 3000);
+  const handleAddCompetitor = () => {
+    const newCompetitor: Competitor = {
+      id: crypto.randomUUID(),
+      name: "New Competitor",
+      url: "",
+      lastChecked: Date.now(),
+    };
+    setCompetitors([...competitors, newCompetitor]);
+  };
+
+  const handleRemoveCompetitor = (id: string) => {
+    setCompetitors(competitors.filter((c) => c.id !== id));
+  };
+
+  const handleUpdateCompetitor = (id: string, updates: Partial<Competitor>) => {
+    setCompetitors(competitors.map((c) => (c.id === id ? { ...c, ...updates } : c)));
+  };
+
+  const handleSave = async () => {
+    try {
+      onSave({ 
+        sites, 
+        brandVoice, 
+        apiOptimization, 
+        socialMedia, 
+        backup,
+        brandAssets,
+        competitors
+      });
+
+      if (isSuperAdmin) {
+        const { setDoc, doc, deleteDoc, getDocs, collection } = await import("firebase/firestore");
+        let existingSitesSnap;
+        try {
+          existingSitesSnap = await getDocs(collection(db, "sites"));
+        } catch (error) {
+          handleFirestoreError(error, OperationType.GET, "sites");
+          throw error;
+        }
+        
+        const existingIds = existingSitesSnap.docs.map(d => d.id);
+        const currentIds = sites.map(s => s.id);
+        
+        for (const id of existingIds) {
+          if (!currentIds.includes(id)) {
+            try {
+              await deleteDoc(doc(db, "sites", id));
+            } catch (error) {
+              handleFirestoreError(error, OperationType.DELETE, `sites/${id}`);
+              throw error;
+            }
+          }
+        }
+
+        for (const site of sites) {
+          try {
+            await setDoc(doc(db, "sites", site.id), site);
+          } catch (error) {
+            handleFirestoreError(error, OperationType.WRITE, `sites/${site.id}`);
+            throw error;
+          }
+        }
+      }
+
+      setSaved(true);
+      setTimeout(() => setSaved(false), 3000);
+    } catch (error) {
+      console.error("Failed to save settings", error);
+      alert("Failed to save settings. Please check your permissions.");
+    }
   };
 
   const handleBackupNow = () => {
     const data = {
-      settings: {
-        sites,
-        brandVoice,
-        apiOptimization,
-        socialMedia,
-        backup
-      },
+      settings: { sites, brandVoice, apiOptimization, socialMedia, backup, brandAssets },
       timestamp: Date.now(),
-      version: "1.0.0"
+      version: "1.2.0"
     };
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -85,7 +165,6 @@ export default function Settings({
       const accessToken = credential?.accessToken;
 
       if (accessToken) {
-        // Store the token or use it immediately for a backup
         setBackup({ ...backup, googleDriveEnabled: true });
         localStorage.setItem("google_drive_token", accessToken);
         alert("Google Drive connected successfully!");
@@ -104,15 +183,21 @@ export default function Settings({
     }
 
     try {
-      // Fetch all drafts and settings for a full backup
-      const draftsSnap = await getDocs(query(collection(db, "drafts"), where("userId", "==", auth.currentUser?.uid)));
+      let draftsSnap;
+      try {
+        draftsSnap = await getDocs(query(collection(db, "drafts"), where("userId", "==", auth.currentUser?.uid)));
+      } catch (error) {
+        handleFirestoreError(error, OperationType.GET, "drafts");
+        throw error;
+      }
+      
       const drafts = draftsSnap.docs.map(doc => doc.data());
       
       const data = {
-        settings: { sites, brandVoice, apiOptimization, socialMedia, backup },
+        settings: { sites, brandVoice, apiOptimization, socialMedia, backup, brandAssets },
         drafts,
         timestamp: Date.now(),
-        version: "1.1.0"
+        version: "1.2.0"
       };
 
       const res = await fetch("/api/backup/drive", {
@@ -157,6 +242,7 @@ export default function Settings({
           setApiOptimization(data.settings.apiOptimization || "balanced");
           setSocialMedia(data.settings.socialMedia || {});
           setBackup(data.settings.backup || { autoBackup: false, googleDriveEnabled: false });
+          setBrandAssets(data.settings.brandAssets || { primaryColor: "#10b981", fontFamily: "sans-serif", borderStyle: "none" });
           
           alert("Settings restored successfully! Click Save to apply.");
         } catch (err: any) {
@@ -174,7 +260,6 @@ export default function Settings({
       const { generateImage } = await import("../lib/gemini");
       const base64 = await generateImage("A modern, professional app icon for an educational content management system called EduAuto. Stylized 'E' with a gear, emerald green and slate blue, minimalist flat design.");
       
-      // Since we can't save to /public directly from client, we'll offer download
       const link = document.createElement("a");
       link.href = base64;
       link.download = "icon-512.png";
@@ -200,363 +285,494 @@ export default function Settings({
         </p>
       </div>
 
-      {/* API Optimization */}
-      <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 mb-8">
-        <label className="block text-sm font-bold text-slate-900 mb-4">
-          API Usage Optimization
-        </label>
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      <div className="flex items-center gap-1 mb-8 bg-slate-100 p-1 rounded-xl w-fit overflow-x-auto max-w-full">
+        {(["general", "branding", "sites", "social", "data", "competitors"] as const).map((tab) => (
           <button
-            onClick={() => setApiOptimization("quality")}
-            className={`p-4 rounded-2xl border-2 transition-all text-left ${apiOptimization === "quality" ? "border-emerald-500 bg-emerald-50" : "border-slate-100 hover:border-slate-200"}`}
+            key={tab}
+            onClick={() => setActiveTab(tab)}
+            className={`px-4 py-2 rounded-lg text-[10px] font-bold uppercase tracking-widest transition-all whitespace-nowrap ${activeTab === tab ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-700"}`}
           >
-            <div className="flex items-center gap-2 mb-2">
-              <ShieldCheck className={`w-5 h-5 ${apiOptimization === "quality" ? "text-emerald-500" : "text-slate-400"}`} />
-              <span className="font-bold text-sm">Quality First</span>
-            </div>
-            <p className="text-[10px] text-slate-500 leading-relaxed">
-              Uses Gemini 1.5 Pro for maximum accuracy and depth. Best for complex educational topics.
-            </p>
+            {tab}
           </button>
-          
-          <button
-            onClick={() => setApiOptimization("balanced")}
-            className={`p-4 rounded-2xl border-2 transition-all text-left ${apiOptimization === "balanced" ? "border-blue-500 bg-blue-50" : "border-slate-100 hover:border-slate-200"}`}
-          >
-            <div className="flex items-center gap-2 mb-2">
-              <Zap className={`w-5 h-5 ${apiOptimization === "balanced" ? "text-blue-500" : "text-slate-400"}`} />
-              <span className="font-bold text-sm">Balanced</span>
-            </div>
-            <p className="text-[10px] text-slate-500 leading-relaxed">
-              Optimized for speed and quality. Uses Pro for research and Flash for drafting.
-            </p>
-          </button>
-
-          <button
-            onClick={() => setApiOptimization("cost")}
-            className={`p-4 rounded-2xl border-2 transition-all text-left ${apiOptimization === "cost" ? "border-amber-500 bg-amber-50" : "border-slate-100 hover:border-slate-200"}`}
-          >
-            <div className="flex items-center gap-2 mb-2">
-              <Coins className={`w-5 h-5 ${apiOptimization === "cost" ? "text-amber-500" : "text-slate-400"}`} />
-              <span className="font-bold text-sm">Cost Saver</span>
-            </div>
-            <p className="text-[10px] text-slate-500 leading-relaxed">
-              Uses Gemini 1.5 Flash for all tasks. Lowest token usage and fastest generation.
-            </p>
-          </button>
-        </div>
+        ))}
       </div>
 
-      {/* Brand Voice */}
-      <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 mb-8">
-        <label className="block text-sm font-bold text-slate-900 mb-2">
-          Brand Voice
-        </label>
-        <textarea
-          className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 outline-none transition-all text-sm"
-          rows={4}
-          value={brandVoice}
-          onChange={(e) => setBrandVoice(e.target.value)}
-          placeholder="Describe your brand voice (e.g., professional, witty, educational, authoritative)..."
-        />
-      </div>
-
-      {/* Social Media Integration */}
-      <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 mb-8">
-        <h3 className="text-xl font-bold text-slate-900 mb-6 flex items-center gap-2">
-          <Share2 className="w-5 h-5 text-indigo-500" /> Social Media Integration
-        </h3>
-        
-        <div className="space-y-6">
-          <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100">
-            <div className="flex items-center gap-2 mb-4">
-              <Facebook className="w-5 h-5 text-blue-600" />
-              <span className="font-bold text-slate-900">Facebook Page</span>
+      {activeTab === "general" && (
+        <div className="space-y-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
+          <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
+            <div className="flex items-center gap-2 mb-6">
+              <div className="w-8 h-8 rounded-lg bg-emerald-100 flex items-center justify-center">
+                <Globe className="w-4 h-4 text-emerald-600" />
+              </div>
+              <h3 className="font-bold text-slate-900">General Configuration</h3>
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <input 
-                type="text" 
-                placeholder="Page ID"
-                className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm outline-none focus:ring-2 focus:ring-blue-500/20"
-                value={socialMedia.facebook?.pageId || ""}
-                onChange={(e) => setSocialMedia({...socialMedia, facebook: { ...socialMedia.facebook!, pageId: e.target.value }})}
-              />
-              <input 
-                type="password" 
-                placeholder="Page Access Token"
-                className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm outline-none focus:ring-2 focus:ring-blue-500/20"
-                value={socialMedia.facebook?.accessToken || ""}
-                onChange={(e) => setSocialMedia({...socialMedia, facebook: { ...socialMedia.facebook!, accessToken: e.target.value }})}
-              />
+
+            <div className="space-y-6">
+              <div className="space-y-2">
+                <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Default Brand Voice</label>
+                <textarea
+                  className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 outline-none transition-all text-sm"
+                  rows={4}
+                  value={brandVoice}
+                  onChange={(e) => setBrandVoice(e.target.value)}
+                  placeholder="Describe your brand voice (e.g., professional, witty, educational, authoritative)..."
+                />
+              </div>
+
+              <div className="space-y-4">
+                <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">API Usage Optimization</label>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <button
+                    onClick={() => setApiOptimization("quality")}
+                    className={`p-4 rounded-2xl border-2 transition-all text-left ${apiOptimization === "quality" ? "border-emerald-500 bg-emerald-50" : "border-slate-100 hover:border-slate-200"}`}
+                  >
+                    <div className="flex items-center gap-2 mb-2">
+                      <ShieldCheck className={`w-5 h-5 ${apiOptimization === "quality" ? "text-emerald-500" : "text-slate-400"}`} />
+                      <span className="font-bold text-sm">Quality First</span>
+                    </div>
+                    <p className="text-[10px] text-slate-500 leading-relaxed">
+                      Uses Gemini 1.5 Pro for maximum accuracy and depth.
+                    </p>
+                  </button>
+                  
+                  <button
+                    onClick={() => setApiOptimization("balanced")}
+                    className={`p-4 rounded-2xl border-2 transition-all text-left ${apiOptimization === "balanced" ? "border-blue-500 bg-blue-50" : "border-slate-100 hover:border-slate-200"}`}
+                  >
+                    <div className="flex items-center gap-2 mb-2">
+                      <Zap className={`w-5 h-5 ${apiOptimization === "balanced" ? "text-blue-500" : "text-slate-400"}`} />
+                      <span className="font-bold text-sm">Balanced</span>
+                    </div>
+                    <p className="text-[10px] text-slate-500 leading-relaxed">
+                      Optimized for speed and quality.
+                    </p>
+                  </button>
+
+                  <button
+                    onClick={() => setApiOptimization("cost")}
+                    className={`p-4 rounded-2xl border-2 transition-all text-left ${apiOptimization === "cost" ? "border-amber-500 bg-amber-50" : "border-slate-100 hover:border-slate-200"}`}
+                  >
+                    <div className="flex items-center gap-2 mb-2">
+                      <Coins className={`w-5 h-5 ${apiOptimization === "cost" ? "text-amber-500" : "text-slate-400"}`} />
+                      <span className="font-bold text-sm">Cost Saver</span>
+                    </div>
+                    <p className="text-[10px] text-slate-500 leading-relaxed">
+                      Uses Gemini 1.5 Flash for all tasks.
+                    </p>
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
 
-          <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100">
-            <div className="flex items-center gap-2 mb-4">
-              <Twitter className="w-5 h-5 text-slate-900" />
-              <span className="font-bold text-slate-900">X (Twitter)</span>
+          <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+            <div className="flex items-center gap-2 mb-2">
+              <div className="w-8 h-8 rounded-lg bg-blue-100 flex items-center justify-center">
+                <Shield className="w-4 h-4 text-blue-600" />
+              </div>
+              <h3 className="font-bold text-slate-900">Security & Roles</h3>
             </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <input 
-                type="text" 
-                placeholder="API Key"
-                className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm outline-none focus:ring-2 focus:ring-slate-500/20"
-                value={socialMedia.twitter?.apiKey || ""}
-                onChange={(e) => setSocialMedia({...socialMedia, twitter: { ...socialMedia.twitter!, apiKey: e.target.value }})}
-              />
-              <input 
-                type="password" 
-                placeholder="API Secret"
-                className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm outline-none focus:ring-2 focus:ring-slate-500/20"
-                value={socialMedia.twitter?.apiSecret || ""}
-                onChange={(e) => setSocialMedia({...socialMedia, twitter: { ...socialMedia.twitter!, apiSecret: e.target.value }})}
-              />
-            </div>
-          </div>
-
-          <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100">
-            <div className="flex items-center gap-2 mb-4">
-              <Send className="w-5 h-5 text-sky-500" />
-              <span className="font-bold text-slate-900">Telegram Bot</span>
-            </div>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              <input 
-                type="text" 
-                placeholder="Bot Token"
-                className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm outline-none focus:ring-2 focus:ring-sky-500/20"
-                value={socialMedia.telegram?.botToken || ""}
-                onChange={(e) => setSocialMedia({...socialMedia, telegram: { ...socialMedia.telegram!, botToken: e.target.value }})}
-              />
-              <input 
-                type="text" 
-                placeholder="Chat ID"
-                className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm outline-none focus:ring-2 focus:ring-sky-500/20"
-                value={socialMedia.telegram?.chatId || ""}
-                onChange={(e) => setSocialMedia({...socialMedia, telegram: { ...socialMedia.telegram!, chatId: e.target.value }})}
-              />
+            <p className="text-xs text-slate-500">
+              Manage who can access specific sites and features. Only Super Admins can add new sites.
+            </p>
+            <div className="p-4 bg-blue-50 rounded-xl border border-blue-100">
+              <p className="text-[10px] text-blue-700 font-medium">
+                Your current role: <span className="font-bold uppercase">{isSuperAdmin ? "Super Admin" : "Editor"}</span>
+              </p>
             </div>
           </div>
         </div>
-      </div>
+      )}
 
-      {/* Data Backup & Restore */}
-      <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 mb-8">
-        <h3 className="text-xl font-bold text-slate-900 mb-6 flex items-center gap-2">
-          <Database className="w-5 h-5 text-emerald-500" /> Data Management
-        </h3>
-        
-        <div className="space-y-6">
-          <div className="flex items-center justify-between p-4 bg-slate-50 rounded-2xl border border-slate-100">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 bg-white rounded-xl flex items-center justify-center shadow-sm border border-slate-100">
-                <Cloud className="w-5 h-5 text-blue-500" />
+      {activeTab === "branding" && (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
+          <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+            <div className="flex items-center gap-2 mb-2">
+              <div className="w-8 h-8 rounded-lg bg-emerald-100 flex items-center justify-center">
+                <ImageIcon className="w-4 h-4 text-emerald-600" />
               </div>
-              <div>
-                <p className="font-bold text-slate-900">Google Drive Backup</p>
-                <p className="text-[10px] text-slate-500">Automatically sync your data to Google Drive</p>
+              <h3 className="font-bold text-slate-900">Brand Assets</h3>
+            </div>
+            
+            <div className="space-y-4">
+              <div className="space-y-2">
+                <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Logo URL</label>
+                <input
+                  type="text"
+                  value={brandAssets.logoUrl || ""}
+                  onChange={(e) => setBrandAssets({ ...brandAssets, logoUrl: e.target.value })}
+                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  placeholder="https://example.com/logo.png"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Primary Color</label>
+                  <div className="flex gap-2">
+                    <input
+                      type="color"
+                      value={brandAssets.primaryColor || "#10b981"}
+                      onChange={(e) => setBrandAssets({ ...brandAssets, primaryColor: e.target.value })}
+                      className="w-10 h-10 rounded-lg border-none outline-none cursor-pointer"
+                    />
+                    <input
+                      type="text"
+                      value={brandAssets.primaryColor || "#10b981"}
+                      onChange={(e) => setBrandAssets({ ...brandAssets, primaryColor: e.target.value })}
+                      className="flex-1 bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm outline-none"
+                    />
+                  </div>
+                </div>
+                <div className="space-y-2">
+                  <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Font Family</label>
+                  <select
+                    value={brandAssets.fontFamily || "sans-serif"}
+                    onChange={(e) => setBrandAssets({ ...brandAssets, fontFamily: e.target.value })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm outline-none"
+                  >
+                    <option value="sans-serif">Sans Serif</option>
+                    <option value="serif">Serif</option>
+                    <option value="monospace">Monospace</option>
+                    <option value="Inter">Inter</option>
+                    <option value="Georgia">Georgia</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Border Style</label>
+                <div className="grid grid-cols-3 gap-2">
+                  {(["none", "thin", "thick"] as const).map((style) => (
+                    <button
+                      key={style}
+                      onClick={() => setBrandAssets({ ...brandAssets, borderStyle: style })}
+                      className={`py-2 rounded-lg text-[10px] font-bold uppercase transition-all ${brandAssets.borderStyle === style ? "bg-emerald-500 text-white" : "bg-slate-50 text-slate-500 hover:bg-slate-100"}`}
+                    >
+                      {style}
+                    </button>
+                  ))}
+                </div>
               </div>
             </div>
-            <div className="flex items-center gap-4">
-              <button 
-                onClick={backup.googleDriveEnabled ? handleBackupToDrive : handleConnectDrive}
-                className={`px-4 py-2 rounded-xl text-xs font-bold transition-all ${backup.googleDriveEnabled ? "bg-blue-500 text-white shadow-lg shadow-blue-500/20" : "bg-white border border-slate-200 text-slate-600 hover:bg-slate-50"}`}
-              >
-                {backup.googleDriveEnabled ? "Backup to Drive" : "Connect Drive"}
-              </button>
-              {backup.googleDriveEnabled && (
-                <button 
-                  onClick={() => setBackup({...backup, googleDriveEnabled: false})}
-                  className="text-[10px] text-red-500 hover:text-red-600 font-bold"
-                >
-                  Disconnect
-                </button>
+          </div>
+
+          <div className="bg-slate-900 p-6 rounded-2xl border border-slate-800 shadow-sm flex flex-col items-center justify-center text-center space-y-4">
+            <div className="w-16 h-16 rounded-2xl bg-slate-800 flex items-center justify-center">
+              <Sparkles className="w-8 h-8 text-emerald-500" />
+            </div>
+            <h3 className="font-bold text-white">AI Branding Preview</h3>
+            <p className="text-xs text-slate-400 max-w-[200px]">
+              These assets will be used to automatically brand your AI-generated images.
+            </p>
+            <div className="w-full aspect-video bg-slate-800 rounded-xl border border-slate-700 relative overflow-hidden flex items-center justify-center">
+              <div className="absolute inset-4 border-2 border-emerald-500 rounded-lg opacity-50" style={{ borderColor: brandAssets.primaryColor }}></div>
+              <p className="text-[10px] font-bold text-white uppercase tracking-widest z-10">Your Brand Here</p>
+              {brandAssets.logoUrl && (
+                <img src={brandAssets.logoUrl} alt="Logo" className="absolute top-6 right-6 w-8 h-8 object-contain opacity-50" />
               )}
-              <div className="flex items-center gap-2">
-                <span className="text-xs text-slate-500">Auto-backup</span>
-                <button 
-                  onClick={() => setBackup({...backup, autoBackup: !backup.autoBackup})}
-                  className={`w-10 h-5 rounded-full relative transition-all ${backup.autoBackup ? "bg-emerald-500" : "bg-slate-300"}`}
-                >
-                  <div className={`absolute top-1 w-3 h-3 bg-white rounded-full transition-all ${backup.autoBackup ? "right-1" : "left-1"}`} />
-                </button>
-              </div>
             </div>
           </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            <button 
-              onClick={handleBackupNow}
-              className="flex items-center justify-center gap-3 p-4 bg-white border border-slate-200 rounded-2xl hover:bg-slate-50 hover:border-emerald-300 transition-all group"
-            >
-              <Download className="w-5 h-5 text-slate-400 group-hover:text-emerald-500" />
-              <div className="text-left">
-                <p className="font-bold text-slate-900 text-sm">Manual Backup</p>
-                <p className="text-[10px] text-slate-500">Export all data to JSON</p>
-              </div>
-            </button>
-            <button 
-              onClick={handleRestore}
-              className="flex items-center justify-center gap-3 p-4 bg-white border border-slate-200 rounded-2xl hover:bg-slate-50 hover:border-blue-300 transition-all group"
-            >
-              <Upload className="w-5 h-5 text-slate-400 group-hover:text-blue-500" />
-              <div className="text-left">
-                <p className="font-bold text-slate-900 text-sm">Restore Data</p>
-                <p className="text-[10px] text-slate-500">Import from backup file</p>
-              </div>
-            </button>
-            <button 
-              onClick={handleGenerateIcon}
-              className="flex items-center justify-center gap-3 p-4 bg-white border border-slate-200 rounded-2xl hover:bg-slate-50 hover:border-amber-300 transition-all group"
-            >
-              <Layout className="w-5 h-5 text-slate-400 group-hover:text-amber-500" />
-              <div className="text-left">
-                <p className="font-bold text-slate-900 text-sm">Generate Icon</p>
-                <p className="text-[10px] text-slate-500">AI-powered PWA icon</p>
-              </div>
-            </button>
-          </div>
         </div>
-      </div>
+      )}
 
-      <div className="mb-8 flex items-center justify-between">
-        <h3 className="text-xl font-bold text-slate-900">
-          Multi-Site Configuration
-        </h3>
-        <button
-          onClick={handleAddSite}
-          className="flex items-center gap-2 bg-slate-900 hover:bg-slate-800 text-white px-4 py-2 rounded-xl font-medium transition-colors"
-        >
-          <Plus className="w-4 h-4" />
-          Add Site
-        </button>
-      </div>
-
-      <div className="space-y-6">
-        {sites.length === 0 ? (
-          <div className="text-center py-12 bg-slate-50 rounded-2xl border border-slate-200 border-dashed">
-            <Globe className="w-12 h-12 text-slate-300 mx-auto mb-3" />
-            <p className="text-slate-500 font-medium">
-              No sites configured yet. Add your first site to get started.
-            </p>
-          </div>
-        ) : (
-          sites.map((site) => (
-            <div
-              key={site.id}
-              className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden"
+      {activeTab === "sites" && (
+        <div className="space-y-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
+          <div className="flex items-center justify-between">
+            <h3 className="text-xl font-bold text-slate-900">WordPress Sites</h3>
+            <button
+              onClick={handleAddSite}
+              className="flex items-center gap-2 bg-slate-900 hover:bg-slate-800 text-white px-4 py-2 rounded-xl font-medium transition-colors text-xs"
             >
-              <div className="p-6 space-y-4">
-                <div className="flex items-center justify-between border-b border-slate-100 pb-4 mb-4">
-                  <div className="flex items-center gap-3 flex-1">
-                    <Layout className="w-5 h-5 text-emerald-500" />
-                    <div className="flex flex-col w-full">
+              <Plus className="w-4 h-4" />
+              Add Site
+            </button>
+          </div>
+
+          <div className="space-y-6">
+            {sites.length === 0 ? (
+              <div className="text-center py-12 bg-slate-50 rounded-2xl border border-slate-200 border-dashed">
+                <Globe className="w-12 h-12 text-slate-300 mx-auto mb-3" />
+                <p className="text-slate-500 font-medium">No sites configured yet.</p>
+              </div>
+            ) : (
+              sites.map((site) => (
+                <div key={site.id} className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
+                  <div className="p-6 space-y-4">
+                    <div className="flex items-center justify-between border-b border-slate-100 pb-4">
+                      <div className="flex items-center gap-3 flex-1">
+                        <Layout className="w-5 h-5 text-emerald-500" />
+                        <input
+                          type="text"
+                          className="text-lg font-bold text-slate-900 bg-transparent border-none focus:ring-0 p-0 w-full"
+                          value={site.name}
+                          onChange={(e) => handleUpdateSite(site.id, { name: e.target.value })}
+                          placeholder="Site Name"
+                        />
+                      </div>
+                      <button onClick={() => handleRemoveSite(site.id)} className="p-2 text-slate-400 hover:text-red-500 transition-colors">
+                        <Trash2 className="w-5 h-5" />
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <input
+                        type="url"
+                        placeholder="WordPress URL"
+                        className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm outline-none"
+                        value={site.wpUrl}
+                        onChange={(e) => handleUpdateSite(site.id, { wpUrl: e.target.value })}
+                      />
                       <input
                         type="text"
-                        className="text-lg font-bold text-slate-900 bg-transparent border-none focus:ring-0 p-0 w-full"
-                        value={site.name}
-                        onChange={(e) =>
-                          handleUpdateSite(site.id, { name: e.target.value })
-                        }
-                        placeholder="Site Name (e.g., Fred ArapToo - Teacher.co.ke)"
+                        placeholder="Username"
+                        className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm outline-none"
+                        value={site.username}
+                        onChange={(e) => handleUpdateSite(site.id, { username: e.target.value })}
                       />
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const domain = site.wpUrl.replace(/^https?:\/\//, '').replace(/\/$/, '');
-                          handleUpdateSite(site.id, { name: `${site.username || 'New User'} - ${domain || 'New Site'}` });
-                        }}
-                        className="text-[10px] text-emerald-600 hover:text-emerald-700 font-bold self-start mt-1"
-                      >
-                        Auto-generate name
-                      </button>
+                      <input
+                        type="password"
+                        placeholder="Application Password"
+                        className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm outline-none md:col-span-2 font-mono"
+                        value={site.appPassword}
+                        onChange={(e) => handleUpdateSite(site.id, { appPassword: e.target.value })}
+                      />
+                    </div>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {activeTab === "social" && (
+        <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
+          <h3 className="text-xl font-bold text-slate-900 mb-6 flex items-center gap-2">
+            <Share2 className="w-5 h-5 text-indigo-500" /> Social Media Integration
+          </h3>
+          
+          <div className="space-y-6">
+            <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100">
+              <div className="flex items-center gap-2 mb-4">
+                <Facebook className="w-5 h-5 text-blue-600" />
+                <span className="font-bold text-slate-900">Facebook Page</span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <input 
+                  type="text" 
+                  placeholder="Page ID"
+                  className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm outline-none"
+                  value={socialMedia.facebook?.pageId || ""}
+                  onChange={(e) => setSocialMedia({...socialMedia, facebook: { ...socialMedia.facebook!, pageId: e.target.value }})}
+                />
+                <input 
+                  type="password" 
+                  placeholder="Page Access Token"
+                  className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm outline-none"
+                  value={socialMedia.facebook?.accessToken || ""}
+                  onChange={(e) => setSocialMedia({...socialMedia, facebook: { ...socialMedia.facebook!, accessToken: e.target.value }})}
+                />
+              </div>
+            </div>
+
+            <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100">
+              <div className="flex items-center gap-2 mb-4">
+                <Twitter className="w-5 h-5 text-slate-900" />
+                <span className="font-bold text-slate-900">X (Twitter)</span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <input 
+                  type="text" 
+                  placeholder="API Key"
+                  className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm outline-none"
+                  value={socialMedia.twitter?.apiKey || ""}
+                  onChange={(e) => setSocialMedia({...socialMedia, twitter: { ...socialMedia.twitter!, apiKey: e.target.value }})}
+                />
+                <input 
+                  type="password" 
+                  placeholder="API Secret"
+                  className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm outline-none"
+                  value={socialMedia.twitter?.apiSecret || ""}
+                  onChange={(e) => setSocialMedia({...socialMedia, twitter: { ...socialMedia.twitter!, apiSecret: e.target.value }})}
+                />
+              </div>
+            </div>
+
+            <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100">
+              <div className="flex items-center gap-2 mb-4">
+                <Send className="w-5 h-5 text-sky-500" />
+                <span className="font-bold text-slate-900">Telegram Bot</span>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <input 
+                  type="text" 
+                  placeholder="Bot Token"
+                  className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm outline-none"
+                  value={socialMedia.telegram?.botToken || ""}
+                  onChange={(e) => setSocialMedia({...socialMedia, telegram: { ...socialMedia.telegram!, botToken: e.target.value }})}
+                />
+                <input 
+                  type="text" 
+                  placeholder="Chat ID"
+                  className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm outline-none"
+                  value={socialMedia.telegram?.chatId || ""}
+                  onChange={(e) => setSocialMedia({...socialMedia, telegram: { ...socialMedia.telegram!, chatId: e.target.value }})}
+                />
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {activeTab === "data" && (
+        <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
+          <h3 className="text-xl font-bold text-slate-900 mb-6 flex items-center gap-2">
+            <Database className="w-5 h-5 text-emerald-500" /> Data Management
+          </h3>
+          
+          <div className="space-y-6">
+            <div className="flex items-center justify-between p-4 bg-slate-50 rounded-2xl border border-slate-100">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 bg-white rounded-xl flex items-center justify-center shadow-sm border border-slate-100">
+                  <Cloud className="w-5 h-5 text-blue-500" />
+                </div>
+                <div>
+                  <p className="font-bold text-slate-900">Google Drive Backup</p>
+                  <p className="text-[10px] text-slate-500">Automatically sync your data</p>
+                </div>
+              </div>
+              <div className="flex items-center gap-4">
+                <button 
+                  onClick={backup.googleDriveEnabled ? handleBackupToDrive : handleConnectDrive}
+                  className={`px-4 py-2 rounded-xl text-xs font-bold transition-all ${backup.googleDriveEnabled ? "bg-blue-500 text-white" : "bg-white border border-slate-200 text-slate-600 hover:bg-slate-50"}`}
+                >
+                  {backup.googleDriveEnabled ? "Backup to Drive" : "Connect Drive"}
+                </button>
+                <div className="flex items-center gap-2">
+                  <span className="text-xs text-slate-500">Auto-backup</span>
+                  <button 
+                    onClick={() => setBackup({...backup, autoBackup: !backup.autoBackup})}
+                    className={`w-10 h-5 rounded-full relative transition-all ${backup.autoBackup ? "bg-emerald-500" : "bg-slate-300"}`}
+                  >
+                    <div className={`absolute top-1 w-3 h-3 bg-white rounded-full transition-all ${backup.autoBackup ? "right-1" : "left-1"}`} />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <button onClick={handleBackupNow} className="flex items-center justify-center gap-3 p-4 bg-white border border-slate-200 rounded-2xl hover:bg-slate-50 transition-all group">
+                <Download className="w-5 h-5 text-slate-400 group-hover:text-emerald-500" />
+                <div className="text-left">
+                  <p className="font-bold text-slate-900 text-sm">Manual Backup</p>
+                  <p className="text-[10px] text-slate-500">Export to JSON</p>
+                </div>
+              </button>
+              <button onClick={handleRestore} className="flex items-center justify-center gap-3 p-4 bg-white border border-slate-200 rounded-2xl hover:bg-slate-50 transition-all group">
+                <Upload className="w-5 h-5 text-slate-400 group-hover:text-blue-500" />
+                <div className="text-left">
+                  <p className="font-bold text-slate-900 text-sm">Restore Data</p>
+                  <p className="text-[10px] text-slate-500">Import from file</p>
+                </div>
+              </button>
+              <button onClick={handleGenerateIcon} className="flex items-center justify-center gap-3 p-4 bg-white border border-slate-200 rounded-2xl hover:bg-slate-50 transition-all group">
+                <Layout className="w-5 h-5 text-slate-400 group-hover:text-amber-500" />
+                <div className="text-left">
+                  <p className="font-bold text-slate-900 text-sm">Generate Icon</p>
+                  <p className="text-[10px] text-slate-500">AI PWA icon</p>
+                </div>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {activeTab === "competitors" && (
+        <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
+          <div className="flex items-center justify-between mb-8">
+            <div className="flex items-center gap-2">
+              <div className="w-8 h-8 rounded-lg bg-emerald-100 flex items-center justify-center">
+                <Bell className="w-4 h-4 text-emerald-600" />
+              </div>
+              <h3 className="font-bold text-slate-900">Competitor Monitoring</h3>
+            </div>
+            <button
+              onClick={handleAddCompetitor}
+              className="flex items-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white px-4 py-2 rounded-xl text-xs font-bold transition-all"
+            >
+              <Plus className="w-4 h-4" />
+              Add Competitor
+            </button>
+          </div>
+
+          <div className="space-y-4">
+            {competitors.map((competitor) => (
+              <div key={competitor.id} className="p-4 bg-slate-50 rounded-2xl border border-slate-100 space-y-4">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="flex-1 grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="space-y-1.5">
+                      <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Name</label>
+                      <input
+                        type="text"
+                        value={competitor.name}
+                        onChange={(e) => handleUpdateCompetitor(competitor.id, { name: e.target.value })}
+                        className="w-full px-4 py-2 bg-white border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-emerald-500 outline-none transition-all"
+                        placeholder="e.g., Education Kenya"
+                      />
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Blog URL</label>
+                      <input
+                        type="url"
+                        value={competitor.url}
+                        onChange={(e) => handleUpdateCompetitor(competitor.id, { url: e.target.value })}
+                        className="w-full px-4 py-2 bg-white border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-emerald-500 outline-none transition-all"
+                        placeholder="https://competitor.com/blog"
+                      />
                     </div>
                   </div>
                   <button
-                    onClick={() => handleRemoveSite(site.id)}
+                    onClick={() => handleRemoveCompetitor(competitor.id)}
                     className="p-2 text-slate-400 hover:text-red-500 transition-colors"
                   >
                     <Trash2 className="w-5 h-5" />
                   </button>
                 </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1.5 flex items-center gap-2">
-                      <Globe className="w-3 h-3" /> WordPress URL
-                    </label>
-                    <input
-                      type="url"
-                      placeholder="https://teacher.co.ke"
-                      className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-lg focus:bg-white focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 outline-none transition-all text-sm"
-                      value={site.wpUrl}
-                      onChange={(e) =>
-                        handleUpdateSite(site.id, { wpUrl: e.target.value })
-                      }
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1.5 flex items-center gap-2">
-                      <User className="w-3 h-3" /> Username
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="admin_user"
-                      className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-lg focus:bg-white focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 outline-none transition-all text-sm"
-                      value={site.username}
-                      onChange={(e) =>
-                        handleUpdateSite(site.id, { username: e.target.value })
-                      }
-                    />
-                  </div>
-
-                  <div className="md:col-span-2">
-                    <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1.5 flex items-center gap-2">
-                      <KeyRound className="w-3 h-3" /> Application Password
-                    </label>
-                    <input
-                      type="password"
-                      placeholder="xxxx xxxx xxxx xxxx"
-                      className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-lg focus:bg-white focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 outline-none transition-all font-mono text-sm"
-                      value={site.appPassword}
-                      onChange={(e) =>
-                        handleUpdateSite(site.id, {
-                          appPassword: e.target.value,
-                        })
-                      }
-                    />
-                  </div>
-                </div>
               </div>
-            </div>
-          ))
-        )}
-      </div>
+            ))}
 
-      {sites.length > 0 && (
-        <div className="fixed bottom-8 left-1/2 -translate-x-1/2 w-full max-w-4xl px-6 z-20">
-          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 p-4 flex items-center justify-between">
-            <div className="flex items-center gap-3">
-              {saved ? (
-                <span className="flex items-center gap-2 text-emerald-600 font-bold text-sm">
-                  <Save className="w-5 h-5" /> Settings saved!
-                </span>
-              ) : (
-                <p className="text-xs text-slate-500 font-medium">
-                  All credentials are encrypted and stored securely in Firestore.
-                </p>
-              )}
-            </div>
-            <button
-              onClick={handleSave}
-              className="flex items-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white px-8 py-3 rounded-xl font-bold shadow-lg shadow-emerald-500/20 transition-all active:scale-95"
-            >
-              <Save className="w-5 h-5" />
-              Save All Configurations
-            </button>
+            {competitors.length === 0 && (
+              <div className="text-center py-12 bg-slate-50 rounded-2xl border-2 border-dashed border-slate-200">
+                <Globe className="w-12 h-12 text-slate-300 mx-auto mb-4" />
+                <p className="text-slate-500 text-sm">No competitors added yet. Add some to start monitoring.</p>
+              </div>
+            )}
           </div>
         </div>
       )}
+
+      <div className="fixed bottom-8 left-1/2 -translate-x-1/2 w-full max-w-4xl px-6 z-20">
+        <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 p-4 flex items-center justify-between">
+          <div className="flex items-center gap-3">
+            {saved ? (
+              <span className="flex items-center gap-2 text-emerald-600 font-bold text-sm">
+                <Save className="w-5 h-5" /> Settings saved!
+              </span>
+            ) : (
+              <p className="text-xs text-slate-500 font-medium">
+                All credentials are encrypted and stored securely.
+              </p>
+            )}
+          </div>
+          <button
+            onClick={handleSave}
+            className="flex items-center gap-2 bg-emerald-600 hover:bg-emerald-700 text-white px-8 py-3 rounded-xl font-bold shadow-lg shadow-emerald-500/20 transition-all active:scale-95"
+          >
+            <Save className="w-5 h-5" />
+            Save All Configurations
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from "react";
 import { collection, query, orderBy, limit, onSnapshot } from "firebase/firestore";
-import { db } from "../lib/firebase";
+import { db, handleFirestoreError, OperationType } from "../lib/firebase";
 import { ActivityLog } from "../types";
 import { History, Search, Filter, Calendar } from "lucide-react";
 
@@ -23,6 +23,9 @@ export default function ActivityLogView() {
       })) as ActivityLog[];
       setLogs(logsData);
       setLoading(loading => false);
+    }, (error) => {
+      handleFirestoreError(error, OperationType.GET, "activity_logs");
+      setLoading(false);
     });
 
     return () => unsubscribe();

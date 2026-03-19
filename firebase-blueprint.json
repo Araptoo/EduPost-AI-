@@ -88,6 +88,34 @@
       },
       "required": ["userId", "userEmail", "action", "timestamp"]
     },
+    "Persona": {
+      "title": "Persona",
+      "description": "Custom AI writing personas.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "instructions": { "type": "string" },
+        "isDefault": { "type": "boolean" }
+      },
+      "required": ["id", "name", "instructions"]
+    },
+    "BulkJob": {
+      "title": "BulkJob",
+      "description": "A job for bulk article generation.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "topics": { "type": "array", "items": { "type": "string" } },
+        "status": { "type": "string", "enum": ["pending", "processing", "completed", "failed"] },
+        "progress": { "type": "number" },
+        "personaId": { "type": "string" },
+        "createdAt": { "type": "number" }
+      },
+      "required": ["id", "userId", "topics", "status", "progress", "createdAt"]
+    },
     "ApiUsage": {
       "title": "ApiUsage",
       "description": "Tracking of AI API usage.",
@@ -95,13 +123,14 @@
       "properties": {
         "id": { "type": "string" },
         "userId": { "type": "string" },
+        "userEmail": { "type": "string" },
         "model": { "type": "string" },
         "promptTokens": { "type": "number" },
         "candidatesTokens": { "type": "number" },
         "totalTokens": { "type": "number" },
         "timestamp": { "type": "number" }
       },
-      "required": ["userId", "model", "totalTokens", "timestamp"]
+      "required": ["userId", "userEmail", "model", "totalTokens", "timestamp"]
     }
   },
   "firestore": {
@@ -121,6 +150,10 @@
       "schema": "WPSettings",
       "description": "User specific settings."
     },
+    "/sites/{siteId}": {
+      "schema": "WPSite",
+      "description": "Individual WordPress site configurations."
+    },
     "/activity_logs/{logId}": {
       "schema": "ActivityLog",
       "description": "Global activity logs."
@@ -128,6 +161,14 @@
     "/api_usage/{usageId}": {
       "schema": "ApiUsage",
       "description": "Tracking of API usage."
+    },
+    "/personas/{personaId}": {
+      "schema": "Persona",
+      "description": "Custom AI writing personas."
+    },
+    "/bulk_jobs/{jobId}": {
+      "schema": "BulkJob",
+      "description": "Bulk generation jobs."
     }
   }
 }

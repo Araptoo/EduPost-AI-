@@ -18,13 +18,16 @@ import {
   Check,
   Upload,
   X,
-  Plus
+  Plus,
+  Layout
 } from "lucide-react";
 import { ArticleDraft, WPSettings, ArticleVersion } from "../types";
 import { auth } from "../lib/firebase";
 import { generateArticleVariation, generateImage, generateSocialMediaSnippets, generateSEOAnalysis, generateInternalLinkSuggestions, tweakSEOTitle } from "../lib/gemini";
 import SEOSuite from "./SEOSuite";
 import InternalLinker from "./InternalLinker";
+import ImageBranding from "./ImageBranding";
+import { Persona } from "../types";
 
 export default function ArticleEditor({
   draft,
@@ -34,6 +37,7 @@ export default function ArticleEditor({
   onClose,
   isSuperAdmin = false,
   allowedSiteIds = [],
+  personas = [],
 }: {
   draft: ArticleDraft;
   allDrafts: ArticleDraft[];
@@ -42,6 +46,7 @@ export default function ArticleEditor({
   onClose: () => void;
   isSuperAdmin?: boolean;
   allowedSiteIds?: string[];
+  personas?: Persona[];
 }) {
   const contentRef = useRef<HTMLTextAreaElement>(null);
   const [localDraft, setLocalDraft] = useState(draft);
@@ -64,6 +69,8 @@ export default function ArticleEditor({
   const [scheduledAt, setScheduledAt] = useState<string>(
     draft.scheduledAt ? new Date(draft.scheduledAt).toISOString().slice(0, 16) : ""
   );
+  const [selectedPersonaId, setSelectedPersonaId] = useState<string>(settings.defaultPersonaId || "");
+  const [brandingImageIndex, setBrandingImageIndex] = useState<number | null>(null);
 
   const filteredSites = useMemo(() => {
     const allSites = settings.sites || [];
@@ -147,10 +154,13 @@ export default function ArticleEditor({
   const handleGenerateVariation = async () => {
     setIsGeneratingVariation(true);
     try {
+      const persona = personas.find(p => p.id === selectedPersonaId);
+      const personaInstructions = persona?.instructions;
+
       const variation = await generateArticleVariation({
         title: activeVersion.title,
         content: activeVersion.content,
-      }, settings.brandVoice, settings.apiOptimization);
+      }, personaInstructions || settings.brandVoice, settings.apiOptimization);
       
       const newVersion: ArticleVersion = {
         id: crypto.randomUUID(),
@@ -359,52 +369,54 @@ export default function ArticleEditor({
   return (
     <div className="flex flex-col h-full bg-slate-50">
       <header className="bg-white border-b border-slate-200 flex flex-col shrink-0 sticky top-0 z-10 shadow-sm">
-        <div className="px-4 py-3 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <button
-              onClick={onClose}
-              className="p-2 hover:bg-slate-100 rounded-full transition-colors text-slate-500"
-            >
-              <ArrowLeft className="w-5 h-5" />
-            </button>
-            <div className="hidden sm:block">
-              <h2 className="font-bold text-slate-900 text-sm">Review & Optimize</h2>
-              <p className="text-[10px] text-slate-500">
-                {localDraft.status === "published" ? "Published" : "Drafting"} •{" "}
-                Version {activeVersion.versionNumber}
-              </p>
+        <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-center justify-between sm:justify-start gap-4">
+            <div className="flex items-center gap-2">
+              <button
+                onClick={onClose}
+                className="p-2 hover:bg-slate-100 rounded-full transition-colors text-slate-500"
+              >
+                <ArrowLeft className="w-5 h-5" />
+              </button>
+              <div className="hidden sm:block">
+                <h2 className="font-bold text-slate-900 text-sm">Review & Optimize</h2>
+                <p className="text-[10px] text-slate-500">
+                  {localDraft.status === "published" ? "Published" : "Drafting"} •{" "}
+                  Version {activeVersion.versionNumber}
+                </p>
+              </div>
+            </div>
+            
+            <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg">
+              <button
+                onClick={() => setViewMode("edit")}
+                className={`flex items-center gap-1.5 px-3 py-1 rounded-md text-[11px] font-bold transition-all ${viewMode === "edit" ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-700"}`}
+              >
+                <Edit3 className="w-3 h-3" /> Edit
+              </button>
+              <button
+                onClick={() => setViewMode("preview")}
+                className={`flex items-center gap-1.5 px-3 py-1 rounded-md text-[11px] font-bold transition-all ${viewMode === "preview" ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-700"}`}
+              >
+                <Eye className="w-3 h-3" /> Preview
+              </button>
             </div>
           </div>
-          
-          <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg">
-            <button
-              onClick={() => setViewMode("edit")}
-              className={`flex items-center gap-1.5 px-3 py-1 rounded-md text-[11px] font-bold transition-all ${viewMode === "edit" ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-700"}`}
-            >
-              <Edit3 className="w-3 h-3" /> Edit
-            </button>
-            <button
-              onClick={() => setViewMode("preview")}
-              className={`flex items-center gap-1.5 px-3 py-1 rounded-md text-[11px] font-bold transition-all ${viewMode === "preview" ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-700"}`}
-            >
-              <Eye className="w-3 h-3" /> Preview
-            </button>
-          </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 overflow-x-auto pb-1 sm:pb-0 scrollbar-hide">
             {localDraft.status === "published" && localDraft.publishedUrl && (
               <a
                 href={localDraft.publishedUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 rounded-lg text-xs font-bold transition-all"
+                className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 rounded-lg text-xs font-bold transition-all shrink-0"
               >
                 <ExternalLink className="w-3.5 h-3.5" /> View
               </a>
             )}
             <button
               onClick={handleSave}
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-white border border-slate-200 text-slate-700 rounded-lg text-xs font-bold hover:bg-slate-50 transition-all"
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-white border border-slate-200 text-slate-700 rounded-lg text-xs font-bold hover:bg-slate-50 transition-all shrink-0"
             >
               <Save className="w-3.5 h-3.5" /> Save
             </button>
@@ -412,7 +424,7 @@ export default function ArticleEditor({
               <button
                 onClick={handleSync}
                 disabled={isSyncing || isPublishing}
-                className="flex items-center gap-1.5 px-3 py-1.5 bg-white border border-slate-200 text-slate-700 rounded-lg text-xs font-bold hover:bg-slate-50 transition-all disabled:opacity-50"
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-white border border-slate-200 text-slate-700 rounded-lg text-xs font-bold hover:bg-slate-50 transition-all disabled:opacity-50 shrink-0"
               >
                 {isSyncing ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -422,8 +434,8 @@ export default function ArticleEditor({
                 Sync
               </button>
             )}
-            <div className="flex items-center gap-2 mr-2">
-              <span className="text-[10px] text-slate-500 font-bold uppercase">Auto-Share</span>
+            <div className="flex items-center gap-2 mr-2 shrink-0">
+              <span className="text-[10px] text-slate-500 font-bold uppercase whitespace-nowrap">Auto-Share</span>
               <button 
                 onClick={() => setShareToSocial(!shareToSocial)}
                 className={`w-8 h-4 rounded-full relative transition-all ${shareToSocial ? "bg-emerald-500" : "bg-slate-300"}`}
@@ -434,7 +446,7 @@ export default function ArticleEditor({
             <button
               onClick={handlePublish}
               disabled={isPublishing || !targetSiteId}
-              className="flex items-center gap-1.5 px-4 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-bold transition-all disabled:opacity-50 shadow-lg shadow-slate-900/10"
+              className="flex items-center gap-1.5 px-4 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-bold transition-all disabled:opacity-50 shadow-lg shadow-slate-900/10 shrink-0"
             >
               {isPublishing ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -446,12 +458,12 @@ export default function ArticleEditor({
           </div>
         </div>
 
-        <div className="px-4 py-2 bg-slate-50 border-t border-slate-100 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
+        <div className="px-4 py-2 bg-slate-50 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
             <select
               value={targetSiteId}
               onChange={(e) => setTargetSiteId(e.target.value)}
-              className="bg-white text-slate-700 text-[10px] font-bold px-2 py-1 rounded-md border border-slate-200 outline-none"
+              className="bg-white text-slate-700 text-[10px] font-bold px-2 py-1 rounded-md border border-slate-200 outline-none max-w-[150px]"
               disabled={isPublishing}
             >
               <option value="">Select Site</option>
@@ -463,6 +475,17 @@ export default function ArticleEditor({
                   </option>
                 );
               })}
+            </select>
+            <select
+              value={selectedPersonaId}
+              onChange={(e) => setSelectedPersonaId(e.target.value)}
+              className="bg-white text-slate-700 text-[10px] font-bold px-2 py-1 rounded-md border border-slate-200 outline-none max-w-[150px]"
+              disabled={isPublishing}
+            >
+              <option value="">Default Persona</option>
+              {personas.map(p => (
+                <option key={p.id} value={p.id}>{p.name}</option>
+              ))}
             </select>
             <select
               value={publishStatus}
@@ -488,7 +511,7 @@ export default function ArticleEditor({
           <button
             onClick={handleGenerateVariation}
             disabled={isGeneratingVariation || isPublishing}
-            className="flex items-center gap-1.5 px-3 py-1 bg-white border border-slate-200 text-slate-700 rounded-md text-[10px] font-bold hover:bg-slate-50 transition-all disabled:opacity-50"
+            className="flex items-center gap-1.5 px-3 py-1 bg-white border border-slate-200 text-slate-700 rounded-md text-[10px] font-bold hover:bg-slate-50 transition-all disabled:opacity-50 shrink-0"
           >
             {isGeneratingVariation ? (
               <Loader2 className="w-3 h-3 animate-spin" />
@@ -793,6 +816,15 @@ export default function ArticleEditor({
                           Generate
                         </button>
                       )}
+                      {img.url && (
+                        <button
+                          onClick={() => setBrandingImageIndex(i)}
+                          className="flex items-center gap-1 text-[10px] font-bold text-emerald-600 hover:text-emerald-700 transition-colors"
+                        >
+                          <Layout className="w-3 h-3" />
+                          Brand
+                        </button>
+                      )}
                       {img.type === "search" && (
                         <a
                           href={`https://www.google.com/search?q=${encodeURIComponent(img.description)}&tbm=isch`}
@@ -960,8 +992,25 @@ export default function ArticleEditor({
               article={{ title: activeVersion.title, content: activeVersion.content }} 
               allDrafts={allDrafts}
               onInsertLink={(text, url) => {
-                const linkHtml = `<a href="${url}">${text}</a>`;
-                updateActiveVersion({ content: activeVersion.content + "\n\n" + linkHtml });
+                const textarea = contentRef.current;
+                if (textarea) {
+                  const start = textarea.selectionStart;
+                  const end = textarea.selectionEnd;
+                  const content = activeVersion.content;
+                  const linkHtml = `<a href="${url}">${text}</a>`;
+                  const newContent = content.substring(0, start) + linkHtml + content.substring(end);
+                  updateActiveVersion({ content: newContent });
+                  
+                  // Reset cursor position after state update
+                  setTimeout(() => {
+                    textarea.focus();
+                    textarea.setSelectionRange(start + linkHtml.length, start + linkHtml.length);
+                  }, 0);
+                } else {
+                  // Fallback if textarea is not available (e.g. in preview mode)
+                  const linkHtml = `<a href="${url}">${text}</a>`;
+                  updateActiveVersion({ content: activeVersion.content + "\n\n" + linkHtml });
+                }
               }}
             />
 
@@ -990,6 +1039,38 @@ export default function ArticleEditor({
           </div>
         </div>
       </div>
+
+      {brandingImageIndex !== null && (
+        <div className="fixed inset-0 bg-slate-900/80 backdrop-blur-sm z-[100] flex items-center justify-center p-6">
+          <div className="bg-white rounded-3xl shadow-2xl w-full max-w-2xl overflow-hidden animate-in zoom-in-95 duration-200">
+            <div className="p-6 border-b border-slate-100 flex items-center justify-between">
+              <h3 className="font-bold text-slate-900">Apply Brand Consistency</h3>
+              <button onClick={() => setBrandingImageIndex(null)} className="text-slate-400 hover:text-slate-600">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-6">
+              <ImageBranding 
+                imageUrl={localDraft.imageSuggestions[brandingImageIndex].url!} 
+                brandAssets={settings.brandAssets}
+                onBranded={(brandedUrl) => {
+                  const newSuggestions = [...localDraft.imageSuggestions];
+                  newSuggestions[brandingImageIndex] = { ...newSuggestions[brandingImageIndex], url: brandedUrl };
+                  setLocalDraft({ ...localDraft, imageSuggestions: newSuggestions });
+                }}
+              />
+            </div>
+            <div className="p-6 bg-slate-50 border-t border-slate-100 flex justify-end">
+              <button 
+                onClick={() => setBrandingImageIndex(null)}
+                className="bg-slate-900 text-white px-8 py-2 rounded-xl font-bold hover:bg-slate-800 transition-all"
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

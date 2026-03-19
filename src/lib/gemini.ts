@@ -1,6 +1,6 @@
 import { GoogleGenAI, Type, GenerateContentResponse } from "@google/genai";
 import { collection, addDoc } from "firebase/firestore";
-import { db, auth } from "./firebase";
+import { db, auth, handleFirestoreError, OperationType } from "./firebase";
 import { ApiUsage } from "../types";
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
@@ -12,6 +12,7 @@ async function logApiUsage(model: string, response: GenerateContentResponse) {
   try {
     const usage: Omit<ApiUsage, "id"> = {
       userId: user.uid,
+      userEmail: user.email || "unknown",
       model,
       promptTokens: response.usageMetadata?.promptTokenCount || 0,
       candidatesTokens: response.usageMetadata?.candidatesTokenCount || 0,
@@ -20,7 +21,7 @@ async function logApiUsage(model: string, response: GenerateContentResponse) {
     };
     await addDoc(collection(db, "api_usage"), usage);
   } catch (error) {
-    console.error("Failed to log API usage:", error);
+    handleFirestoreError(error, OperationType.WRITE, "api_usage");
   }
 }
 
@@ -40,15 +41,17 @@ async function withRetry<T>(fn: () => Promise<T>, retries = 3, delay = 1000): Pr
   }
 }
 
-export async function generateEducationArticle(topic?: string, optimization: "quality" | "balanced" | "cost" = "quality") {
+export async function generateEducationArticle(topic?: string, personaInstructions?: string, optimization: "quality" | "balanced" | "cost" = "quality") {
   const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
   
+  const baseInstructions = personaInstructions || `HUMAN-LIKE WRITING: Use a natural, engaging, and authoritative tone. Avoid common AI patterns like "In conclusion," "Furthermore," or overly repetitive sentence structures. Write like a professional Kenyan journalist.`;
+
   const prompt = topic
     ? `Research the latest news in Kenya regarding: ${topic}. 
        Write a comprehensive, SEO-optimized, and 100% unique article suitable for Kenyan education blogs. 
        
        CRITICAL INSTRUCTIONS:
-       1. HUMAN-LIKE WRITING: Use a natural, engaging, and authoritative tone. Avoid common AI patterns like "In conclusion," "Furthermore," or overly repetitive sentence structures. Write like a professional Kenyan journalist.
+       1. ${baseInstructions}
        2. JOURNALISTIC FORMATTING: Use short paragraphs (2-3 sentences max). Use clear, descriptive H2 and H3 headings. Start with a strong lead paragraph.
        3. NO AI TRACES: Ensure the content passes AI detection with >95% human score. Use varied vocabulary and natural transitions.
        4. UNIQUENESS: Provide fresh perspectives and deep insights.
@@ -59,7 +62,7 @@ export async function generateEducationArticle(topic?: string, optimization: "qu
     : `Search for the latest trending news regarding education in Kenya (TSC, KNEC, CBC). Identify a high-impact topic.
        
        CRITICAL INSTRUCTIONS:
-       1. HUMAN-LIKE WRITING: Use a natural, engaging, and authoritative tone. Avoid common AI patterns. Write like a professional Kenyan journalist.
+       1. ${baseInstructions}
        2. JOURNALISTIC FORMATTING: Use short paragraphs (2-3 sentences max). Use clear, descriptive H2 and H3 headings. Start with a strong lead paragraph.
        3. NO AI TRACES: Ensure the content passes AI detection with >95% human score.
        4. UNIQUENESS: Provide fresh perspectives.
@@ -184,7 +187,10 @@ export async function generateInternalLinkSuggestions(article: { title: string; 
   Available Articles:
   ${allArticles.map(a => `- ${a.title}: ${a.url}`).join("\n")}
   
-  Suggest up to 3 relevant internal links.`;
+  Suggest up to 3 relevant internal links. For each suggestion, provide:
+  1. The exact text from the article that should be linked.
+  2. The URL of the relevant internal article.
+  3. A brief explanation of why this link is relevant.`;
 
   const response = await withRetry(() => ai.models.generateContent({
     model,
@@ -196,10 +202,11 @@ export async function generateInternalLinkSuggestions(article: { title: string; 
         items: {
           type: Type.OBJECT,
           properties: {
-            text: { type: Type.STRING },
-            url: { type: Type.STRING },
+            text: { type: Type.STRING, description: "The exact text from the article to be linked" },
+            url: { type: Type.STRING, description: "The URL to link to" },
+            reason: { type: Type.STRING, description: "Why this link is relevant" }
           },
-          required: ["text", "url"],
+          required: ["text", "url", "reason"],
         },
       },
     },
@@ -409,14 +416,72 @@ export async function getTrendingTopics(filters?: { period: string; location: st
   }
 }
 
-export async function generateArticleFromUrl(url: string, optimization: "quality" | "balanced" | "cost" = "quality") {
+export async function getCompetitorAlerts(competitors: { name: string; url: string }[], optimization: "quality" | "balanced" | "cost" = "balanced") {
+  if (competitors.length === 0) return [];
+
   const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+  
+  const competitorList = competitors.map(c => `${c.name} (${c.url})`).join(", ");
+  
+  const prompt = `Search for the latest articles published by these Kenyan education blogs: ${competitorList}.
+    Identify at least 3 high-impact trending topics they have covered in the last 7 days.
+    For each topic, suggest a "counter-content" strategy to create a more comprehensive, authoritative, and SEO-superior article.
+    
+    CRITICAL INSTRUCTIONS:
+    1. REAL DATA: Use Google Search to find actual recent articles from these URLs.
+    2. ANALYSIS: Identify what's missing in their coverage (e.g., lack of depth, missing TSC updates, no expert analysis).
+    3. STRATEGY: Suggest specific improvements (e.g., "Add a detailed breakdown of the new TSC salary scales which they missed").
+    4. OUTPUT: Provide the result in the specified JSON format.`;
+
+  try {
+    const response = await withRetry(() => ai.models.generateContent({
+      model,
+      contents: prompt,
+      config: {
+        tools: [{ googleSearch: {} }],
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              competitorName: { type: Type.STRING },
+              competitorUrl: { type: Type.STRING },
+              topic: { type: Type.STRING },
+              competitorArticleTitle: { type: Type.STRING },
+              publishedAt: { type: Type.STRING },
+              gapAnalysis: { type: Type.STRING, description: "What is missing or weak in their article." },
+              counterContentStrategy: { type: Type.STRING, description: "How to make our article better." },
+              suggestedTitle: { type: Type.STRING },
+              impactScore: { type: Type.NUMBER, description: "1-10 score of how important this is to counter." }
+            },
+            required: ["competitorName", "topic", "gapAnalysis", "counterContentStrategy", "suggestedTitle", "impactScore"]
+          }
+        }
+      }
+    }));
+
+    await logApiUsage(model, response);
+    const text = response.text;
+    if (!text) return [];
+    const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
+    return JSON.parse(cleanText);
+  } catch (error) {
+    console.warn("Gemini Competitor Alerts Error:", error);
+    return [];
+  }
+}
+
+export async function generateArticleFromUrl(url: string, personaInstructions?: string, optimization: "quality" | "balanced" | "cost" = "quality") {
+  const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+
+  const baseInstructions = personaInstructions || `HUMAN-LIKE WRITING: Use a natural, engaging, and authoritative tone. Avoid common AI patterns. Write like a professional Kenyan journalist.`;
 
   const prompt = `Research the content at this URL: ${url}. 
   Rewrite it into a completely new, comprehensive, SEO-optimized, and 100% unique article suitable for Kenyan education blogs.
   
   CRITICAL INSTRUCTIONS:
-  1. HUMAN-LIKE WRITING: Use a natural, engaging, and authoritative tone. Avoid common AI patterns. Write like a professional Kenyan journalist.
+  1. ${baseInstructions}
   2. JOURNALISTIC FORMATTING: Use short paragraphs (2-3 sentences max). Use clear, descriptive H2 and H3 headings. Start with a strong lead paragraph.
   3. NO AI TRACES: Ensure the content passes AI detection with >95% human score.
   4. PLAGIARISM FREE: Do not copy sentences. Rephrase everything while maintaining facts.
@@ -524,7 +589,6 @@ export async function getPerformanceInsights(siteId: string, optimization: "qual
   }));
 
   await logApiUsage(model, response);
-
   const text = response.text;
   if (!text) throw new Error("No insights found");
   const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");

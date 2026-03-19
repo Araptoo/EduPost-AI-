@@ -48,12 +48,12 @@ service cloud.firestore {
 
     function isSuperAdmin() {
       return isAuthenticated() && 
-        (request.auth.token.email == "fredaraptoo@gmail.com");
+        (request.auth.token.email.lower() == "fredaraptoo@gmail.com" && request.auth.token.email_verified == true);
     }
 
     function isAdmin() {
       return isAuthenticated() && 
-        (isSuperAdmin() || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin');
+        (isSuperAdmin() || (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'));
     }
 
     function isOwner(userId) {
@@ -110,9 +110,23 @@ service cloud.firestore {
     }
 
     function isValidUsage(data) {
-      return hasRequiredFields(['userId', 'model', 'totalTokens', 'timestamp']) &&
+      return hasRequiredFields(['userId', 'userEmail', 'model', 'totalTokens', 'timestamp']) &&
              data.userId == request.auth.uid &&
              data.timestamp is number;
+    }
+
+    function isValidPersona(data) {
+      return hasRequiredFields(['id', 'name', 'instructions']) &&
+             data.id is string &&
+             data.name is string &&
+             data.instructions is string;
+    }
+
+    function isValidBulkJob(data) {
+      return hasRequiredFields(['id', 'userId', 'topics', 'status', 'progress', 'createdAt']) &&
+             data.userId == request.auth.uid &&
+             data.status in ['pending', 'processing', 'completed', 'failed'] &&
+             data.topics is list;
     }
 
     // ===============================================================
@@ -145,6 +159,11 @@ service cloud.firestore {
       allow write: if isOwner(userId) && isValidSettings(request.resource.data);
     }
 
+    match /sites/{siteId} {
+      allow read: if isAuthenticated() && (isSuperAdmin() || siteId in get(/databases/$(database)/documents/users/$(request.auth.uid)).data.allowedSiteIds);
+      allow write: if isSuperAdmin();
+    }
+
     match /activity_logs/{logId} {
       allow read: if isSuperAdmin();
       allow create: if isAuthenticated() && isValidLog(request.resource.data);
@@ -153,6 +172,16 @@ service cloud.firestore {
     match /api_usage/{usageId} {
       allow read: if isSuperAdmin() || (isAuthenticated() && resource.data.userId == request.auth.uid);
       allow create: if isAuthenticated() && isValidUsage(request.resource.data);
+    }
+
+    match /personas/{personaId} {
+      allow read: if isAuthenticated();
+      allow write: if isSuperAdmin() && isValidPersona(request.resource.data);
+    }
+
+    match /bulk_jobs/{jobId} {
+      allow read: if isAuthenticated() && (resource.data.userId == request.auth.uid || isSuperAdmin());
+      allow write: if isAuthenticated() && (request.resource.data.userId == request.auth.uid || isSuperAdmin()) && isValidBulkJob(request.resource.data);
     }
 
     // Collection Group rule for calendar view

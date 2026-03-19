@@ -1,5 +1,5 @@
 import { collection, addDoc } from "firebase/firestore";
-import { db, auth } from "./firebase";
+import { db, auth, handleFirestoreError, OperationType } from "./firebase";
 import { ActivityLog } from "../types";
 
 export async function logActivity(action: string, details: string) {
@@ -16,6 +16,6 @@ export async function logActivity(action: string, details: string) {
     };
     await addDoc(collection(db, "activity_logs"), log);
   } catch (error) {
-    console.error("Failed to log activity:", error);
+    handleFirestoreError(error, OperationType.WRITE, "activity_logs");
   }
 }

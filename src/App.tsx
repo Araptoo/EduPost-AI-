@@ -17,7 +17,8 @@ import {
   BarChart3,
   History,
   Activity,
-  Download
+  Download,
+  Upload
 } from "lucide-react";
 import { 
   onAuthStateChanged, 
@@ -39,7 +40,7 @@ import {
   orderBy,
   limit
 } from "firebase/firestore";
-import { auth, db, googleProvider } from "./lib/firebase";
+import { auth, db, googleProvider, handleFirestoreError, OperationType } from "./lib/firebase";
 import Dashboard from "./components/Dashboard";
 import CalendarView from "./components/CalendarView";
 import Settings from "./components/Settings";
@@ -49,7 +50,9 @@ import TeamCollaboration from "./components/TeamCollaboration";
 import PerformanceAnalytics from "./components/PerformanceAnalytics";
 import ActivityLogView from "./components/ActivityLogView";
 import ApiUsageView from "./components/ApiUsageView";
-import { ArticleDraft, WPSettings, TeamMember, AppUser, ArticleVersion } from "./types";
+import PersonaManagement from "./components/PersonaManagement";
+import BulkGenerator from "./components/BulkGenerator";
+import { ArticleDraft, WPSettings, TeamMember, AppUser, ArticleVersion, WPSite, Persona } from "./types";
 import { logActivity } from "./lib/activity";
 
 class ErrorBoundary extends Component<
@@ -102,64 +105,17 @@ class ErrorBoundary extends Component<
   }
 }
 
-enum OperationType {
-  CREATE = 'create',
-  UPDATE = 'update',
-  DELETE = 'delete',
-  LIST = 'list',
-  GET = 'get',
-  WRITE = 'write',
-}
-
-interface FirestoreErrorInfo {
-  error: string;
-  operationType: OperationType;
-  path: string | null;
-  authInfo: {
-    userId: string | undefined;
-    email: string | null | undefined;
-    emailVerified: boolean | undefined;
-    isAnonymous: boolean | undefined;
-    tenantId: string | null | undefined;
-    providerInfo: {
-      providerId: string;
-      displayName: string | null;
-      email: string | null;
-      photoUrl: string | null;
-    }[];
-  }
-}
-
-function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
-  const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
-    authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo: auth.currentUser?.providerData.map(provider => ({
-        providerId: provider.providerId,
-        displayName: provider.displayName,
-        email: provider.email,
-        photoUrl: provider.photoURL
-      })) || []
-    },
-    operationType,
-    path
-  }
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-}
+// Error handling logic moved to lib/firebase.ts
 
 export default function App() {
   const [user, setUser] = useState<FirebaseUser | null>(null);
   const [appUser, setAppUser] = useState<AppUser | null>(null);
   const [isAuthReady, setIsAuthReady] = useState(false);
   const [activeTab, setActiveTab] = useState<
-    "dashboard" | "settings" | "editor" | "calendar" | "competitors" | "team" | "analytics" | "activity" | "usage"
+    "dashboard" | "settings" | "editor" | "calendar" | "competitors" | "team" | "analytics" | "activity" | "usage" | "personas" | "bulk"
   >("dashboard");
   const [drafts, setDrafts] = useState<ArticleDraft[]>([]);
+  const [personas, setPersonas] = useState<Persona[]>([]);
   const [settings, setSettings] = useState<WPSettings>({
     sites: [],
   });
@@ -168,6 +124,38 @@ export default function App() {
   const [editingDraft, setEditingDraft] = useState<ArticleDraft | null>(null);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
+  const [showExitConfirmation, setShowExitConfirmation] = useState(false);
+
+  // Accidental Page Exit Prevention
+  useEffect(() => {
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (editingDraft) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    };
+
+    const handlePopState = (e: PopStateEvent) => {
+      if (editingDraft) {
+        // Intercept back button when editing
+        window.history.pushState(null, "", window.location.pathname);
+        setShowExitConfirmation(true);
+      }
+    };
+
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    window.addEventListener("popstate", handlePopState);
+
+    // Initial history state to enable popstate interception
+    if (window.history.state === null) {
+      window.history.pushState({ app: "eduauto" }, "", window.location.pathname);
+    }
+
+    return () => {
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+      window.removeEventListener("popstate", handlePopState);
+    };
+  }, [editingDraft]);
 
   useEffect(() => {
     const handleBeforeInstallPrompt = (e: any) => {
@@ -198,27 +186,38 @@ export default function App() {
     const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
       setUser(currentUser);
       if (currentUser) {
-        // Sync App User Role
+        // Sync App User Role with onSnapshot for real-time updates
         const userDoc = doc(db, "users", currentUser.uid);
-        const uSnap = await getDoc(userDoc);
-        if (uSnap.exists()) {
-          setAppUser(uSnap.data() as AppUser);
-        } else {
-          // Create default user if not exists
-          const newUser: AppUser = {
-            id: currentUser.uid,
-            email: currentUser.email || "",
-            role: currentUser.email === SUPER_ADMIN_EMAIL ? "superadmin" : "writer",
-            name: currentUser.displayName || "User",
-            createdAt: Date.now()
-          };
-          await setDoc(userDoc, newUser);
-          setAppUser(newUser);
-        }
+        const unsubscribeUser = onSnapshot(userDoc, async (uSnap) => {
+          if (uSnap.exists()) {
+            setAppUser(uSnap.data() as AppUser);
+          } else {
+            // Create default user if not exists
+            const newUser: AppUser = {
+              id: currentUser.uid,
+              email: currentUser.email || "",
+              role: currentUser.email === SUPER_ADMIN_EMAIL ? "superadmin" : "writer",
+              name: currentUser.displayName || "User",
+              allowedSiteIds: [],
+              createdAt: Date.now()
+            };
+            try {
+              await setDoc(userDoc, newUser);
+              setAppUser(newUser);
+            } catch (error) {
+              handleFirestoreError(error, OperationType.WRITE, "users");
+            }
+          }
+          setIsAuthReady(true);
+        }, (error) => {
+          handleFirestoreError(error, OperationType.GET, "user_sync");
+          setIsAuthReady(true);
+        });
+        return () => unsubscribeUser();
       } else {
         setAppUser(null);
+        setIsAuthReady(true);
       }
-      setIsAuthReady(true);
     });
     return () => unsubscribe();
   }, []);
@@ -274,10 +273,23 @@ export default function App() {
     const settingsDoc = doc(db, "settings", user.uid);
     const unsubscribeSettings = onSnapshot(settingsDoc, (doc) => {
       if (doc.exists()) {
-        setSettings(doc.data() as WPSettings);
+        const data = doc.data() as WPSettings;
+        setSettings(prev => ({ ...data, sites: prev.sites })); // Keep current sites
       }
     }, (error) => {
       handleFirestoreError(error, OperationType.GET, "settings_sync");
+    });
+
+    // Sync Sites (Shared Collection)
+    const sitesQuery = isSuperAdmin
+      ? query(collection(db, "sites"))
+      : query(collection(db, "sites")); // Rules will handle filtering
+    
+    const unsubscribeSites = onSnapshot(sitesQuery, (snap) => {
+      const sites = snap.docs.map(doc => doc.data() as WPSite);
+      setSettings(prev => ({ ...prev, sites }));
+    }, (error) => {
+      handleFirestoreError(error, OperationType.GET, "sites_sync");
     });
 
     // Sync Team Members (Superadmin sees all)
@@ -288,13 +300,26 @@ export default function App() {
     const unsubscribeTeam = onSnapshot(teamQuery, (snap) => {
       const members = snap.docs.map(doc => doc.data() as AppUser);
       setTeamMembers(members);
+    }, (error) => {
+      handleFirestoreError(error, OperationType.GET, "team_sync");
+    });
+
+    // Sync Personas
+    const personasQuery = query(collection(db, "personas"));
+    const unsubscribePersonas = onSnapshot(personasQuery, (snap) => {
+      const data = snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as Persona));
+      setPersonas(data);
+    }, (error) => {
+      handleFirestoreError(error, OperationType.GET, "personas_sync");
     });
 
     return () => {
       unsubscribeDrafts();
       unsubscribeVersions();
       unsubscribeSettings();
+      unsubscribeSites();
       unsubscribeTeam();
+      unsubscribePersonas();
     };
   }, [user, appUser]);
 
@@ -307,49 +332,50 @@ export default function App() {
       const duePosts = drafts.filter(d => d.status === "scheduled" && d.scheduledAt && d.scheduledAt <= now);
 
       for (const draft of duePosts) {
-        try {
-          const activeVersion = draft.versions.find(v => v.id === draft.activeVersionId) || draft.versions[0];
-          const targetSite = settings.sites.find(s => s.id === draft.targetSiteId);
-          
-          if (!activeVersion || !targetSite) continue;
-
-          console.log(`Auto-publishing scheduled post: ${draft.id}`);
-          
-          const res = await fetch("/api/publish", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              wpUrl: targetSite.wpUrl,
-              username: targetSite.username,
-              password: targetSite.appPassword,
-              title: activeVersion.title,
-              content: activeVersion.content,
-              excerpt: activeVersion.excerpt,
-              status: "publish",
-              tags: activeVersion.tags,
-              categories: activeVersion.categories,
-              wpPostId: draft.wpPostId,
-              featuredImageUrl: draft.featuredImageUrl,
-              socialMedia: settings.socialMedia,
-              socialMediaSnippets: draft.socialMediaSnippets,
-            }),
-          });
-
-          if (res.ok) {
-            const data = await res.json();
-            await setDoc(doc(db, "drafts", draft.id), {
-              ...draft,
-              status: "published",
-              publishedUrl: data.postUrl,
-              wpPostId: data.wpPostId,
-              scheduledAt: null
-            }, { merge: true });
+          try {
+            const activeVersion = draft.versions.find(v => v.id === draft.activeVersionId) || draft.versions[0];
+            const targetSite = settings.sites.find(s => s.id === draft.targetSiteId);
             
-            await logActivity("auto_publish", `Auto-published scheduled post: ${activeVersion.title}`);
+            if (!activeVersion || !targetSite) continue;
+  
+            console.log(`Auto-publishing scheduled post: ${draft.id}`);
+            
+            const res = await fetch("/api/publish", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                wpUrl: targetSite.wpUrl,
+                username: targetSite.username,
+                password: targetSite.appPassword,
+                title: activeVersion.title,
+                content: activeVersion.content,
+                excerpt: activeVersion.excerpt,
+                status: "publish",
+                tags: activeVersion.tags,
+                categories: activeVersion.categories,
+                wpPostId: draft.wpPostId,
+                featuredImageUrl: draft.featuredImageUrl,
+                socialMedia: settings.socialMedia,
+                socialMediaSnippets: draft.socialMediaSnippets,
+              }),
+            });
+  
+            if (res.ok) {
+              const data = await res.json();
+              await setDoc(doc(db, "drafts", draft.id), {
+                ...draft,
+                status: "published",
+                publishedUrl: data.postUrl,
+                wpPostId: data.wpPostId,
+                scheduledAt: null
+              }, { merge: true });
+              
+              await logActivity("auto_publish", `Auto-published scheduled post: ${activeVersion.title}`);
+            }
+          } catch (error) {
+            handleFirestoreError(error, OperationType.WRITE, `drafts/${draft.id}`);
+            console.error(`Failed to auto-publish draft ${draft.id}:`, error);
           }
-        } catch (error) {
-          console.error(`Failed to auto-publish draft ${draft.id}:`, error);
-        }
       }
     };
 
@@ -388,7 +414,7 @@ export default function App() {
       });
       await logActivity("settings_update", "Updated WordPress settings");
     } catch (error) {
-      console.error("Failed to save settings", error);
+      handleFirestoreError(error, OperationType.WRITE, `settings/${user.uid}`);
     }
   };
 
@@ -505,6 +531,27 @@ export default function App() {
             {!isSidebarCollapsed && <span className="font-medium">Analytics</span>}
           </button>
 
+          <div className="h-px bg-slate-800 my-4 mx-2" />
+          <p className={`text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-2 px-4 ${isSidebarCollapsed ? "hidden" : ""}`}>Content Engine</p>
+          
+          <button
+            onClick={() => setActiveTab("personas")}
+            title="Personas"
+            className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${activeTab === "personas" ? "bg-emerald-500/10 text-emerald-400" : "hover:bg-slate-800 text-slate-300"} ${isSidebarCollapsed ? "justify-center" : ""}`}
+          >
+            <UserIcon className="w-5 h-5 shrink-0" />
+            {!isSidebarCollapsed && <span className="font-medium">Personas</span>}
+          </button>
+
+          <button
+            onClick={() => setActiveTab("bulk")}
+            title="Bulk Generator"
+            className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${activeTab === "bulk" ? "bg-emerald-500/10 text-emerald-400" : "hover:bg-slate-800 text-slate-300"} ${isSidebarCollapsed ? "justify-center" : ""}`}
+          >
+            <Upload className="w-5 h-5 shrink-0" />
+            {!isSidebarCollapsed && <span className="font-medium">Bulk Generator</span>}
+          </button>
+
           {isSuperAdmin && (
             <>
               <div className="h-px bg-slate-800 my-4 mx-2" />
@@ -583,6 +630,7 @@ export default function App() {
             drafts={drafts}
             setDrafts={async () => {}} // Handled by ArticleEditor onSave
             onEdit={handleEditDraft}
+            competitors={settings.competitors}
             isSuperAdmin={isSuperAdmin}
             optimization={settings.apiOptimization}
           />
@@ -614,15 +662,20 @@ export default function App() {
                 
                 if (!uSnap.empty) {
                   const userDoc = uSnap.docs[0];
-                  await setDoc(doc(db, "users", userDoc.id), {
-                    role: m.role,
-                    allowedSiteIds: m.allowedSiteIds
-                  }, { merge: true });
-                  await logActivity("team_update", `Updated member: ${m.email} with role ${m.role}`);
+                  try {
+                    await setDoc(doc(db, "users", userDoc.id), {
+                      role: m.role,
+                      allowedSiteIds: m.allowedSiteIds
+                    }, { merge: true });
+                    await logActivity("team_update", `Updated member: ${m.email} with role ${m.role}`);
+                  } catch (error) {
+                    handleFirestoreError(error, OperationType.WRITE, `users/${userDoc.id}`);
+                  }
                 } else {
                   alert("User must have logged in at least once to be managed.");
                 }
               } catch (error) {
+                handleFirestoreError(error, OperationType.GET, "users");
                 console.error("Failed to update team member", error);
               }
             }} 
@@ -636,6 +689,7 @@ export default function App() {
                 }, { merge: true });
                 await logActivity("team_update", `Updated member: ${m.email} with role ${m.role}`);
               } catch (error) {
+                handleFirestoreError(error, OperationType.WRITE, `users/${m.id}`);
                 console.error("Failed to update team member", error);
               }
             }}
@@ -650,6 +704,7 @@ export default function App() {
                   await deleteDoc(doc(db, "users", memberId));
                   await logActivity("team_delete", `Removed team member: ${memberId}`);
                 } catch (error) {
+                  handleFirestoreError(error, OperationType.DELETE, `users/${memberId}`);
                   console.error("Failed to delete team member", error);
                 }
               }
@@ -666,6 +721,12 @@ export default function App() {
         )}
         {activeTab === "usage" && isSuperAdmin && (
           <ApiUsageView />
+        )}
+        {activeTab === "personas" && (
+          <PersonaManagement isSuperAdmin={isSuperAdmin} />
+        )}
+        {activeTab === "bulk" && (
+          <BulkGenerator isSuperAdmin={isSuperAdmin} personas={personas} />
         )}
         {activeTab === "editor" && editingDraft && (
           <ArticleEditor
@@ -693,16 +754,21 @@ export default function App() {
                 // Update Versions (only the active one for simplicity in this turn)
                 const activeV = updated.versions.find(v => v.id === updated.activeVersionId);
                 if (activeV) {
-                  await setDoc(doc(db, "drafts", updated.id, "versions", activeV.id), {
-                    ...activeV,
-                    draftId: updated.id,
-                    userId: activeV.userId || user.uid
-                  });
+                  try {
+                    await setDoc(doc(db, "drafts", updated.id, "versions", activeV.id), {
+                      ...activeV,
+                      draftId: updated.id,
+                      userId: activeV.userId || user.uid
+                    });
+                  } catch (error) {
+                    handleFirestoreError(error, OperationType.WRITE, `drafts/${updated.id}/versions/${activeV.id}`);
+                  }
                 }
                 
                 await logActivity("draft_save", `Saved draft: ${updated.id}`);
                 setEditingDraft(updated);
               } catch (error) {
+                handleFirestoreError(error, OperationType.WRITE, `drafts/${updated.id}`);
                 console.error("Failed to save draft", error);
               }
             }}
@@ -714,6 +780,39 @@ export default function App() {
         )}
       </div>
     </div>
+
+    {/* Exit Confirmation Modal */}
+    {showExitConfirmation && (
+      <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
+        <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 p-8 max-w-md w-full animate-in fade-in zoom-in duration-200">
+          <div className="w-16 h-16 bg-amber-100 rounded-2xl flex items-center justify-center mx-auto mb-6">
+            <X className="w-8 h-8 text-amber-500" />
+          </div>
+          <h2 className="text-2xl font-bold text-slate-900 text-center mb-2">Unsaved Changes</h2>
+          <p className="text-slate-500 text-center mb-8 text-sm leading-relaxed">
+            You are currently editing a draft. Leaving now will cause you to lose any unsaved changes. Are you sure you want to exit the editor?
+          </p>
+          <div className="flex flex-col sm:flex-row gap-3">
+            <button
+              onClick={() => setShowExitConfirmation(false)}
+              className="flex-1 px-6 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-bold transition-all"
+            >
+              Stay & Edit
+            </button>
+            <button
+              onClick={() => {
+                setShowExitConfirmation(false);
+                setEditingDraft(null);
+                setActiveTab("dashboard");
+              }}
+              className="flex-1 px-6 py-3 bg-red-500 hover:bg-red-600 text-white rounded-xl font-bold transition-all shadow-lg shadow-red-500/20"
+            >
+              Exit Anyway
+            </button>
+          </div>
+        </div>
+      </div>
+    )}
     </ErrorBoundary>
   );
 }
