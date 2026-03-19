@@ -2,6 +2,8 @@ import express from "express";
 import { createServer as createViteServer } from "vite";
 import path from "path";
 
+import { google } from "googleapis";
+
 async function startServer() {
   const app = express();
   const PORT = 3000;
@@ -10,6 +12,40 @@ async function startServer() {
   app.use(express.urlencoded({ limit: "50mb", extended: true }));
 
   // API routes FIRST
+  app.post("/api/backup/drive", async (req, res) => {
+    const { token, data, fileName } = req.body;
+    if (!token || !data) {
+      return res.status(400).json({ error: "Missing token or backup data" });
+    }
+
+    try {
+      const auth = new google.auth.OAuth2();
+      auth.setCredentials({ access_token: token });
+      const drive = google.drive({ version: "v3", auth });
+
+      const fileMetadata = {
+        name: fileName || `eduauto-backup-${Date.now()}.json`,
+        parents: [], // Can specify a folder ID here if needed
+      };
+      
+      const media = {
+        mimeType: "application/json",
+        body: JSON.stringify(data, null, 2),
+      };
+
+      const driveRes = await drive.files.create({
+        requestBody: fileMetadata,
+        media: media,
+        fields: "id",
+      });
+
+      res.json({ success: true, fileId: driveRes.data.id });
+    } catch (error: any) {
+      console.error("Drive API Error:", error);
+      res.status(500).json({ error: error.message || "Failed to upload to Google Drive" });
+    }
+  });
+
   app.post("/api/publish", async (req, res) => {
     const { wpUrl, username, password, title, content, status, tags, categories, excerpt, wpPostId, featuredImageUrl } = req.body;
     if (!wpUrl || !username || !password) {
@@ -169,9 +205,94 @@ async function startServer() {
         throw new Error(data.message || `Failed to ${method === "PUT" ? "update" : "publish"} to WordPress`);
       }
 
+      // Social Media Sharing
+      const { socialMedia, socialMediaSnippets } = req.body;
+      if (socialMedia && status === "publish" && !req.body.scheduledAt) {
+        const postUrl = data.link;
+        
+        // Telegram
+        if (socialMedia.telegram?.botToken && socialMedia.telegram?.chatId) {
+          const snippet = socialMediaSnippets?.find((s: any) => s.platform === "telegram")?.content || `${title}\n\n${postUrl}`;
+          fetch(`https://api.telegram.org/bot${socialMedia.telegram.botToken}/sendMessage`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              chat_id: socialMedia.telegram.chatId,
+              text: snippet,
+            }),
+          }).catch(e => console.error("Telegram Share Error:", e));
+        }
+
+        // Facebook
+        if (socialMedia.facebook?.pageId && socialMedia.facebook?.accessToken) {
+          const snippet = socialMediaSnippets?.find((s: any) => s.platform === "facebook")?.content || `${title}\n\n${postUrl}`;
+          fetch(`https://graph.facebook.com/${socialMedia.facebook.pageId}/feed`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              message: snippet,
+              link: postUrl,
+              access_token: socialMedia.facebook.accessToken,
+            }),
+          }).catch(e => console.error("Facebook Share Error:", e));
+        }
+
+        // X (Twitter) - Requires more complex auth, placeholder for now
+        if (socialMedia.twitter?.apiKey) {
+          console.log("X (Twitter) sharing initiated (placeholder)");
+        }
+      }
+
       res.json({ success: true, postUrl: data.link, wpPostId: data.id });
     } catch (error: any) {
       console.error("WP Publish Error:", error);
+      res.status(500).json({ error: error.message || "Internal server error" });
+    }
+  });
+
+  app.post("/api/sync", async (req, res) => {
+    const { wpUrl, username, password, wpPostId } = req.body;
+    if (!wpUrl || !username || !password || !wpPostId) {
+      return res.status(400).json({ error: "Missing WordPress credentials or post ID" });
+    }
+
+    try {
+      const cleanUrl = wpUrl.replace(/\/$/, "");
+      const auth = Buffer.from(`${username}:${password}`).toString("base64");
+      const headers = {
+        "Content-Type": "application/json",
+        Authorization: `Basic ${auth}`,
+      };
+
+      const wpRes = await fetch(`${cleanUrl}/wp-json/wp/v2/posts/${wpPostId}?_embed`, {
+        headers,
+      });
+
+      const data = await wpRes.json();
+      if (!wpRes.ok) {
+        throw new Error(data.message || "Failed to fetch post from WordPress");
+      }
+
+      // Extract categories and tags names from embedded data
+      const categories = data._embedded?.["wp:term"]?.[0]?.map((t: any) => t.name) || [];
+      const tags = data._embedded?.["wp:term"]?.[1]?.map((t: any) => t.name) || [];
+      
+      // Extract featured image URL
+      const featuredImageUrl = data._embedded?.["wp:featuredmedia"]?.[0]?.source_url || null;
+
+      res.json({
+        success: true,
+        title: data.title.rendered,
+        content: data.content.rendered,
+        excerpt: data.excerpt.rendered.replace(/<[^>]*>?/gm, ""), // Strip HTML from excerpt
+        categories,
+        tags,
+        featuredImageUrl,
+        status: data.status,
+        publishedUrl: data.link,
+      });
+    } catch (error: any) {
+      console.error("WP Sync Error:", error);
       res.status(500).json({ error: error.message || "Internal server error" });
     }
   });

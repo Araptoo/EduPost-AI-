@@ -1,19 +1,25 @@
 {
-  "name": "EduAuto Post",
-  "short_name": "EduAuto",
-  "description": "AI-powered content generation and publishing for Kenyan education blogs.",
+  "name": "Fred ArapToo - Teacher.co.ke AI Assistant",
+  "short_name": "Teacher AI",
+  "description": "AI-powered WordPress content management and automation assistant.",
   "start_url": "/",
   "display": "standalone",
-  "background_color": "#f8fafc",
+  "background_color": "#ffffff",
   "theme_color": "#10b981",
   "icons": [
     {
-      "src": "https://picsum.photos/seed/edu/192/192",
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-192.png",
       "sizes": "192x192",
       "type": "image/png"
     },
     {
-      "src": "https://picsum.photos/seed/edu/512/512",
+      "src": "/icon-512.png",
       "sizes": "512x512",
       "type": "image/png"
     }

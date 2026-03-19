@@ -14,13 +14,16 @@ import {
   Calendar,
   Target,
   Users,
-  BarChart3
+  BarChart3,
+  History,
+  Activity,
+  Download
 } from "lucide-react";
 import { 
   onAuthStateChanged, 
   signInWithPopup, 
   signOut, 
-  User 
+  User as FirebaseUser 
 } from "firebase/auth";
 import { 
   collection, 
@@ -31,7 +34,10 @@ import {
   setDoc, 
   deleteDoc,
   collectionGroup,
-  getDoc
+  getDoc,
+  getDocs,
+  orderBy,
+  limit
 } from "firebase/firestore";
 import { auth, db, googleProvider } from "./lib/firebase";
 import Dashboard from "./components/Dashboard";
@@ -41,7 +47,10 @@ import ArticleEditor from "./components/ArticleEditor";
 import CompetitorGapAnalysis from "./components/CompetitorGapAnalysis";
 import TeamCollaboration from "./components/TeamCollaboration";
 import PerformanceAnalytics from "./components/PerformanceAnalytics";
-import { ArticleDraft, WPSettings, TeamMember } from "./types";
+import ActivityLogView from "./components/ActivityLogView";
+import ApiUsageView from "./components/ApiUsageView";
+import { ArticleDraft, WPSettings, TeamMember, AppUser, ArticleVersion } from "./types";
+import { logActivity } from "./lib/activity";
 
 class ErrorBoundary extends Component<
   { children: React.ReactNode },
@@ -141,27 +150,74 @@ function handleFirestoreError(error: unknown, operationType: OperationType, path
     path
   }
   console.error('Firestore Error: ', JSON.stringify(errInfo));
-  // In a real app, you might show a toast or throw to an Error Boundary
 }
 
 export default function App() {
-  const [user, setUser] = useState<User | null>(null);
+  const [user, setUser] = useState<FirebaseUser | null>(null);
+  const [appUser, setAppUser] = useState<AppUser | null>(null);
   const [isAuthReady, setIsAuthReady] = useState(false);
   const [activeTab, setActiveTab] = useState<
-    "dashboard" | "settings" | "editor" | "calendar" | "competitors" | "team" | "analytics"
+    "dashboard" | "settings" | "editor" | "calendar" | "competitors" | "team" | "analytics" | "activity" | "usage"
   >("dashboard");
   const [drafts, setDrafts] = useState<ArticleDraft[]>([]);
   const [settings, setSettings] = useState<WPSettings>({
     sites: [],
   });
-  const [teamMembers, setTeamMembers] = useState<TeamMember[]>([]);
+  const [teamMembers, setTeamMembers] = useState<AppUser[]>([]);
+  const [superAdminSettings, setSuperAdminSettings] = useState<WPSettings | null>(null);
   const [editingDraft, setEditingDraft] = useState<ArticleDraft | null>(null);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
+  const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
+
+  useEffect(() => {
+    const handleBeforeInstallPrompt = (e: any) => {
+      e.preventDefault();
+      setDeferredPrompt(e);
+    };
+
+    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+
+    return () => {
+      window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
+    };
+  }, []);
+
+  const handleInstallClick = async () => {
+    if (!deferredPrompt) return;
+    deferredPrompt.prompt();
+    const { outcome } = await deferredPrompt.userChoice;
+    if (outcome === 'accepted') {
+      setDeferredPrompt(null);
+    }
+  };
+
+  const SUPER_ADMIN_EMAIL = "fredaraptoo@gmail.com";
 
   // Auth Listener
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+    const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
       setUser(currentUser);
+      if (currentUser) {
+        // Sync App User Role
+        const userDoc = doc(db, "users", currentUser.uid);
+        const uSnap = await getDoc(userDoc);
+        if (uSnap.exists()) {
+          setAppUser(uSnap.data() as AppUser);
+        } else {
+          // Create default user if not exists
+          const newUser: AppUser = {
+            id: currentUser.uid,
+            email: currentUser.email || "",
+            role: currentUser.email === SUPER_ADMIN_EMAIL ? "superadmin" : "writer",
+            name: currentUser.displayName || "User",
+            createdAt: Date.now()
+          };
+          await setDoc(userDoc, newUser);
+          setAppUser(newUser);
+        }
+      } else {
+        setAppUser(null);
+      }
       setIsAuthReady(true);
     });
     return () => unsubscribe();
@@ -169,79 +225,144 @@ export default function App() {
 
   // Data Sync
   useEffect(() => {
-    if (!user) {
+    if (!user || !appUser) {
       setDrafts([]);
       setSettings({ sites: [] });
       return;
     }
 
+    const isSuperAdmin = appUser.role === "superadmin";
+
     // Sync Drafts
-    const draftsQuery = query(
-      collection(db, "drafts"),
-      where("userId", "==", user.uid)
-    );
+    const draftsQuery = isSuperAdmin 
+      ? query(collection(db, "drafts"))
+      : query(collection(db, "drafts"), where("userId", "==", user.uid));
 
-    const unsubscribeDrafts = onSnapshot(draftsQuery, async (snapshot) => {
-      const draftsData: ArticleDraft[] = [];
-      
-      for (const draftDoc of snapshot.docs) {
-        const draft = draftDoc.data() as ArticleDraft;
-        draftsData.push(draft);
-      }
-    }, (error) => {
-      handleFirestoreError(error, OperationType.GET, "drafts");
-    });
-
-    // Better Data Sync: Listen to all versions owned by user
-    const versionsQuery = query(
-      collectionGroup(db, "versions"),
-      where("userId", "==", user.uid)
-    );
-
-    const unsubscribeAll = onSnapshot(draftsQuery, (dSnap) => {
-      const dMap = new Map<string, ArticleDraft>();
-      dSnap.docs.forEach(doc => {
-        const data = doc.data() as ArticleDraft;
-        dMap.set(doc.id, { ...data, versions: data.versions || [] });
-      });
-
-      const unsubscribeVersions = onSnapshot(versionsQuery, (vSnap) => {
-        const updatedDrafts = Array.from(dMap.values()).map(draft => {
-          const draftVersions = vSnap.docs
-            .map(vDoc => vDoc.data() as any)
-            .filter(v => v.draftId === draft.id)
-            .sort((a, b) => b.createdAt - a.createdAt);
-          
-          return { ...draft, versions: draftVersions };
+    const unsubscribeDrafts = onSnapshot(draftsQuery, (snapshot) => {
+      const draftsData = snapshot.docs.map(doc => ({ ...doc.data(), versions: [] } as ArticleDraft));
+      setDrafts(prev => {
+        // Merge with existing versions if any
+        return draftsData.map(d => {
+          const existing = prev.find(p => p.id === d.id);
+          return { ...d, versions: existing?.versions || [] };
         });
-        setDrafts(updatedDrafts);
-      }, (error) => {
-        handleFirestoreError(error, OperationType.GET, "versions_group");
       });
-
-      return () => unsubscribeVersions();
     }, (error) => {
       handleFirestoreError(error, OperationType.GET, "drafts_sync");
     });
 
-    // Sync Settings
+    // Sync Versions
+    const versionsQuery = isSuperAdmin
+      ? query(collectionGroup(db, "versions"))
+      : query(collectionGroup(db, "versions"), where("userId", "==", user.uid));
+
+    const unsubscribeVersions = onSnapshot(versionsQuery, (vSnap) => {
+      const allVersions = vSnap.docs.map(vDoc => vDoc.data() as ArticleVersion);
+      setDrafts(prev => {
+        return prev.map(draft => {
+          const draftVersions = allVersions
+            .filter(v => v.draftId === draft.id)
+            .sort((a, b) => b.createdAt - a.createdAt);
+          return { ...draft, versions: draftVersions };
+        });
+      });
+    }, (error) => {
+      handleFirestoreError(error, OperationType.GET, "versions_group");
+    });
+
+    // Sync Settings (Current User)
     const settingsDoc = doc(db, "settings", user.uid);
     const unsubscribeSettings = onSnapshot(settingsDoc, (doc) => {
       if (doc.exists()) {
-        const data = doc.data() as WPSettings;
-        setSettings({ ...data, sites: data.sites || [] });
+        setSettings(doc.data() as WPSettings);
       }
+    }, (error) => {
+      handleFirestoreError(error, OperationType.GET, "settings_sync");
+    });
+
+    // Sync Team Members (Superadmin sees all)
+    const teamQuery = isSuperAdmin 
+      ? query(collection(db, "users"))
+      : query(collection(db, "users"), where("id", "==", user.uid));
+    
+    const unsubscribeTeam = onSnapshot(teamQuery, (snap) => {
+      const members = snap.docs.map(doc => doc.data() as AppUser);
+      setTeamMembers(members);
     });
 
     return () => {
-      unsubscribeAll();
+      unsubscribeDrafts();
+      unsubscribeVersions();
       unsubscribeSettings();
+      unsubscribeTeam();
     };
-  }, [user]);
+  }, [user, appUser]);
+
+  // Check Scheduled Posts
+  useEffect(() => {
+    if (!user || drafts.length === 0) return;
+
+    const checkScheduled = async () => {
+      const now = Date.now();
+      const duePosts = drafts.filter(d => d.status === "scheduled" && d.scheduledAt && d.scheduledAt <= now);
+
+      for (const draft of duePosts) {
+        try {
+          const activeVersion = draft.versions.find(v => v.id === draft.activeVersionId) || draft.versions[0];
+          const targetSite = settings.sites.find(s => s.id === draft.targetSiteId);
+          
+          if (!activeVersion || !targetSite) continue;
+
+          console.log(`Auto-publishing scheduled post: ${draft.id}`);
+          
+          const res = await fetch("/api/publish", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              wpUrl: targetSite.wpUrl,
+              username: targetSite.username,
+              password: targetSite.appPassword,
+              title: activeVersion.title,
+              content: activeVersion.content,
+              excerpt: activeVersion.excerpt,
+              status: "publish",
+              tags: activeVersion.tags,
+              categories: activeVersion.categories,
+              wpPostId: draft.wpPostId,
+              featuredImageUrl: draft.featuredImageUrl,
+              socialMedia: settings.socialMedia,
+              socialMediaSnippets: draft.socialMediaSnippets,
+            }),
+          });
+
+          if (res.ok) {
+            const data = await res.json();
+            await setDoc(doc(db, "drafts", draft.id), {
+              ...draft,
+              status: "published",
+              publishedUrl: data.postUrl,
+              wpPostId: data.wpPostId,
+              scheduledAt: null
+            }, { merge: true });
+            
+            await logActivity("auto_publish", `Auto-published scheduled post: ${activeVersion.title}`);
+          }
+        } catch (error) {
+          console.error(`Failed to auto-publish draft ${draft.id}:`, error);
+        }
+      }
+    };
+
+    const interval = setInterval(checkScheduled, 60000); // Check every minute
+    checkScheduled(); // Initial check
+    
+    return () => clearInterval(interval);
+  }, [user, drafts, settings]);
 
   const handleLogin = async () => {
     try {
       await signInWithPopup(auth, googleProvider);
+      await logActivity("login", "User logged in via Google");
     } catch (error) {
       console.error("Login failed", error);
     }
@@ -249,20 +370,13 @@ export default function App() {
 
   const handleLogout = async () => {
     try {
+      await logActivity("logout", "User logged out");
       await signOut(auth);
       setActiveTab("dashboard");
       setEditingDraft(null);
     } catch (error) {
       console.error("Logout failed", error);
     }
-  };
-
-  const saveDrafts = async (newDrafts: ArticleDraft[]) => {
-    if (!user) return;
-    
-    // In a real app, we'd only save the specific changed draft
-    // For simplicity with the existing onSave prop, we'll find the diff
-    // But it's better to update the specific component to handle its own Firestore save
   };
 
   const saveSettings = async (newSettings: WPSettings) => {
@@ -272,6 +386,7 @@ export default function App() {
         ...newSettings,
         userId: user.uid
       });
+      await logActivity("settings_update", "Updated WordPress settings");
     } catch (error) {
       console.error("Failed to save settings", error);
     }
@@ -316,6 +431,8 @@ export default function App() {
     );
   }
 
+  const isSuperAdmin = appUser?.role === "superadmin";
+
   return (
     <ErrorBoundary>
       <div className="flex h-screen bg-slate-50 text-slate-900 font-sans overflow-hidden">
@@ -346,7 +463,7 @@ export default function App() {
           )}
         </div>
 
-        <nav className="flex-1 px-4 space-y-2 mt-4">
+        <nav className="flex-1 px-4 space-y-2 mt-4 overflow-y-auto custom-scrollbar">
           <button
             onClick={() => setActiveTab("dashboard")}
             title="Dashboard"
@@ -387,6 +504,30 @@ export default function App() {
             <BarChart3 className="w-5 h-5 shrink-0" />
             {!isSidebarCollapsed && <span className="font-medium">Analytics</span>}
           </button>
+
+          {isSuperAdmin && (
+            <>
+              <div className="h-px bg-slate-800 my-4 mx-2" />
+              <p className={`text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-2 px-4 ${isSidebarCollapsed ? "hidden" : ""}`}>Superadmin</p>
+              <button
+                onClick={() => setActiveTab("activity")}
+                title="Activity Log"
+                className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${activeTab === "activity" ? "bg-emerald-500/10 text-emerald-400" : "hover:bg-slate-800 text-slate-300"} ${isSidebarCollapsed ? "justify-center" : ""}`}
+              >
+                <History className="w-5 h-5 shrink-0" />
+                {!isSidebarCollapsed && <span className="font-medium">Activity Log</span>}
+              </button>
+              <button
+                onClick={() => setActiveTab("usage")}
+                title="API Usage"
+                className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${activeTab === "usage" ? "bg-emerald-500/10 text-emerald-400" : "hover:bg-slate-800 text-slate-300"} ${isSidebarCollapsed ? "justify-center" : ""}`}
+              >
+                <Activity className="w-5 h-5 shrink-0" />
+                {!isSidebarCollapsed && <span className="font-medium">API Usage</span>}
+              </button>
+            </>
+          )}
+
           <button
             onClick={() => setActiveTab("settings")}
             title="Settings"
@@ -395,6 +536,17 @@ export default function App() {
             <SettingsIcon className="w-5 h-5 shrink-0" />
             {!isSidebarCollapsed && <span className="font-medium">Settings</span>}
           </button>
+
+          {deferredPrompt && (
+            <button
+              onClick={handleInstallClick}
+              title="Install App"
+              className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors bg-emerald-500/20 text-emerald-400 hover:bg-emerald-500/30 ${isSidebarCollapsed ? "justify-center" : ""}`}
+            >
+              <Download className="w-5 h-5 shrink-0" />
+              {!isSidebarCollapsed && <span className="font-medium">Install App</span>}
+            </button>
+          )}
         </nav>
 
         <div className="p-4 border-t border-slate-800">
@@ -408,7 +560,10 @@ export default function App() {
             )}
             {!isSidebarCollapsed && (
               <div className="overflow-hidden flex-1">
-                <p className="text-xs font-bold truncate">{user.displayName || "User"}</p>
+                <div className="flex items-center gap-1.5">
+                  <p className="text-xs font-bold truncate">{user.displayName || "User"}</p>
+                  {isSuperAdmin && <span className="text-[8px] bg-emerald-500/20 text-emerald-400 px-1 rounded uppercase font-bold">SA</span>}
+                </div>
                 <button 
                   onClick={handleLogout}
                   className="text-[10px] text-slate-500 hover:text-red-400 transition-colors flex items-center gap-1"
@@ -426,37 +581,106 @@ export default function App() {
         {activeTab === "dashboard" && (
           <Dashboard
             drafts={drafts}
-            setDrafts={saveDrafts}
+            setDrafts={async () => {}} // Handled by ArticleEditor onSave
             onEdit={handleEditDraft}
+            isSuperAdmin={isSuperAdmin}
+            optimization={settings.apiOptimization}
           />
         )}
         {activeTab === "calendar" && (
           <CalendarView drafts={drafts} onEdit={handleEditDraft} />
         )}
         {activeTab === "settings" && (
-          <Settings settings={settings} onSave={saveSettings} />
+          <Settings settings={settings} onSave={saveSettings} isSuperAdmin={isSuperAdmin} />
         )}
         {activeTab === "competitors" && (
           <CompetitorGapAnalysis siteUrl={settings.sites[0]?.wpUrl || ""} />
         )}
         {activeTab === "team" && (
-          <TeamCollaboration members={teamMembers} onAddMember={(m) => setTeamMembers([...teamMembers, m])} />
+          <TeamCollaboration 
+            members={teamMembers.map(m => ({
+              id: m.id,
+              name: m.name,
+              email: m.email,
+              role: m.role as any,
+              allowedSiteIds: m.allowedSiteIds || []
+            }))} 
+            onAddMember={async (m) => {
+              if (!isSuperAdmin) return;
+              try {
+                // Find existing user by email
+                const userQuery = query(collection(db, "users"), where("email", "==", m.email));
+                const uSnap = await getDocs(userQuery);
+                
+                if (!uSnap.empty) {
+                  const userDoc = uSnap.docs[0];
+                  await setDoc(doc(db, "users", userDoc.id), {
+                    role: m.role,
+                    allowedSiteIds: m.allowedSiteIds
+                  }, { merge: true });
+                  await logActivity("team_update", `Updated member: ${m.email} with role ${m.role}`);
+                } else {
+                  alert("User must have logged in at least once to be managed.");
+                }
+              } catch (error) {
+                console.error("Failed to update team member", error);
+              }
+            }} 
+            onUpdateMember={async (m) => {
+              if (!isSuperAdmin) return;
+              try {
+                await setDoc(doc(db, "users", m.id), {
+                  role: m.role,
+                  allowedSiteIds: m.allowedSiteIds,
+                  name: m.name
+                }, { merge: true });
+                await logActivity("team_update", `Updated member: ${m.email} with role ${m.role}`);
+              } catch (error) {
+                console.error("Failed to update team member", error);
+              }
+            }}
+            onDeleteMember={async (memberId) => {
+              if (!isSuperAdmin) return;
+              if (memberId === user.uid) {
+                alert("You cannot delete yourself.");
+                return;
+              }
+              if (window.confirm("Are you sure you want to remove this team member?")) {
+                try {
+                  await deleteDoc(doc(db, "users", memberId));
+                  await logActivity("team_delete", `Removed team member: ${memberId}`);
+                } catch (error) {
+                  console.error("Failed to delete team member", error);
+                }
+              }
+            }}
+            isSuperAdmin={isSuperAdmin}
+            sites={settings.sites}
+          />
         )}
         {activeTab === "analytics" && (
           <PerformanceAnalytics siteId={settings.sites[0]?.id || ""} />
+        )}
+        {activeTab === "activity" && isSuperAdmin && (
+          <ActivityLogView />
+        )}
+        {activeTab === "usage" && isSuperAdmin && (
+          <ApiUsageView />
         )}
         {activeTab === "editor" && editingDraft && (
           <ArticleEditor
             draft={editingDraft}
             allDrafts={drafts}
             settings={settings}
+            isSuperAdmin={isSuperAdmin}
+            allowedSiteIds={appUser?.allowedSiteIds || []}
             onSave={async (updated) => {
               if (!user) return;
               try {
                 // Update Draft
                 await setDoc(doc(db, "drafts", updated.id), {
                   id: updated.id,
-                  userId: user.uid,
+                  userId: updated.userId || user.uid, // Keep original userId if exists
                   activeVersionId: updated.activeVersionId,
                   status: updated.status,
                   createdAt: updated.createdAt,
@@ -472,10 +696,11 @@ export default function App() {
                   await setDoc(doc(db, "drafts", updated.id, "versions", activeV.id), {
                     ...activeV,
                     draftId: updated.id,
-                    userId: user.uid
+                    userId: activeV.userId || user.uid
                   });
                 }
                 
+                await logActivity("draft_save", `Saved draft: ${updated.id}`);
                 setEditingDraft(updated);
               } catch (error) {
                 console.error("Failed to save draft", error);
@@ -489,6 +714,6 @@ export default function App() {
         )}
       </div>
     </div>
-  </ErrorBoundary>
-);
+    </ErrorBoundary>
+  );
 }

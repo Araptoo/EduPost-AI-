@@ -25,10 +25,14 @@ export default function Dashboard({
   drafts,
   setDrafts,
   onEdit,
+  isSuperAdmin = false,
+  optimization = "balanced",
 }: {
   drafts: ArticleDraft[];
   setDrafts: (d: ArticleDraft[]) => void;
   onEdit: (d: ArticleDraft) => void;
+  isSuperAdmin?: boolean;
+  optimization?: "quality" | "balanced" | "cost";
 }) {
   const [topic, setTopic] = useState("");
   const [url, setUrl] = useState("");
@@ -40,7 +44,8 @@ export default function Dashboard({
   const [trendingFilters, setTrendingFilters] = useState({
     period: "24h",
     location: "Kenya",
-    keywords: ""
+    keywords: "",
+    sortBy: "recent" as "recent" | "hits" | "traffic"
   });
   const [showFilters, setShowFilters] = useState(false);
 
@@ -51,7 +56,7 @@ export default function Dashboard({
   const fetchTrending = async () => {
     setIsLoadingTrending(true);
     try {
-      const data = await getTrendingTopics(trendingFilters);
+      const data = await getTrendingTopics(trendingFilters, optimization);
       setTrending(data);
     } catch (err) {
       console.error("Failed to fetch trending topics", err);
@@ -66,10 +71,10 @@ export default function Dashboard({
     try {
       let result;
       if (genMode === "topic") {
-        result = await generateEducationArticle(topic);
+        result = await generateEducationArticle(topic, optimization);
       } else {
         if (!url) throw new Error("Please enter a valid URL");
-        result = await generateArticleFromUrl(url);
+        result = await generateArticleFromUrl(url, optimization);
       }
 
       const versionId = crypto.randomUUID();
@@ -131,14 +136,23 @@ export default function Dashboard({
       <div className="flex flex-col lg:flex-row gap-8">
         {/* Main Content */}
         <div className="flex-1">
-          <div className="mb-8">
-            <h2 className="text-3xl font-bold text-slate-900 tracking-tight">
-              Content Pipeline
-            </h2>
-            <p className="text-slate-500 mt-2">
-              Generate, review, and publish articles to teacher.co.ke
-            </p>
-          </div>
+            <div className="mb-8 flex items-center justify-between">
+              <div>
+                <h2 className="text-3xl font-bold text-slate-900 tracking-tight">
+                  {isSuperAdmin ? "Global Content Pipeline" : "Content Pipeline"}
+                </h2>
+                <p className="text-slate-500 mt-2">
+                  {isSuperAdmin 
+                    ? "Monitor and manage all articles across the platform" 
+                    : "Generate, review, and publish articles to teacher.co.ke"}
+                </p>
+              </div>
+              {isSuperAdmin && (
+                <div className="px-4 py-2 bg-emerald-50 text-emerald-700 rounded-2xl text-xs font-bold uppercase tracking-widest border border-emerald-100">
+                  Superadmin View
+                </div>
+              )}
+            </div>
 
           <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden mb-8">
             <div className="flex border-b border-slate-100">
@@ -240,6 +254,10 @@ export default function Dashboard({
                           <span className="flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded uppercase tracking-wider">
                             <CheckCircle className="w-3 h-3" /> Published
                           </span>
+                        ) : draft.status === "scheduled" ? (
+                          <span className="flex items-center gap-1 text-[10px] font-bold text-blue-700 bg-blue-100 px-2 py-0.5 rounded uppercase tracking-wider">
+                            <Clock className="w-3 h-3" /> Scheduled
+                          </span>
                         ) : (
                           <span className="flex items-center gap-1 text-[10px] font-bold text-amber-700 bg-amber-100 px-2 py-0.5 rounded uppercase tracking-wider">
                             <Clock className="w-3 h-3" /> Draft
@@ -248,11 +266,16 @@ export default function Dashboard({
                         <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
                           {new Date(draft.createdAt).toLocaleDateString()}
                         </span>
+                        {draft.scheduledAt && (
+                          <span className="text-[10px] font-bold text-blue-500 uppercase tracking-wider">
+                            📅 {new Date(draft.scheduledAt).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}
+                          </span>
+                        )}
                         <span className="text-[10px] font-bold text-slate-300 uppercase">
                           {(draft.versions || []).length} {(draft.versions || []).length === 1 ? 'Version' : 'Versions'}
                         </span>
                       </div>
-                      <h4 className="text-lg font-bold text-slate-900 mb-1 line-clamp-1 group-hover:text-emerald-600 transition-colors">
+                      <h4 className="text-lg font-bold text-slate-900 mb-1 group-hover:text-emerald-600 transition-colors break-words">
                         {activeVersion.title}
                       </h4>
                       <p className="text-sm text-slate-500 line-clamp-2 leading-relaxed">
@@ -337,6 +360,20 @@ export default function Dashboard({
                     onChange={(e) => setTrendingFilters({...trendingFilters, keywords: e.target.value})}
                     className="w-full bg-slate-900 text-white text-xs border border-slate-700 rounded-lg px-2 py-1.5 focus:ring-1 focus:ring-emerald-500 outline-none"
                   />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-[10px] font-bold text-slate-400 uppercase flex items-center gap-1">
+                    <TrendingUp className="w-3 h-3" /> Sort By
+                  </label>
+                  <select 
+                    value={trendingFilters.sortBy}
+                    onChange={(e) => setTrendingFilters({...trendingFilters, sortBy: e.target.value as any})}
+                    className="w-full bg-slate-900 text-white text-xs border border-slate-700 rounded-lg px-2 py-1.5 focus:ring-1 focus:ring-emerald-500 outline-none"
+                  >
+                    <option value="recent">Most Recent</option>
+                    <option value="hits">Most Hits</option>
+                    <option value="traffic">Highest Traffic</option>
+                  </select>
                 </div>
                 <button 
                   onClick={() => {

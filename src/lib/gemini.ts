@@ -1,6 +1,28 @@
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI, Type, GenerateContentResponse } from "@google/genai";
+import { collection, addDoc } from "firebase/firestore";
+import { db, auth } from "./firebase";
+import { ApiUsage } from "../types";
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+
+async function logApiUsage(model: string, response: GenerateContentResponse) {
+  const user = auth.currentUser;
+  if (!user) return;
+
+  try {
+    const usage: Omit<ApiUsage, "id"> = {
+      userId: user.uid,
+      model,
+      promptTokens: response.usageMetadata?.promptTokenCount || 0,
+      candidatesTokens: response.usageMetadata?.candidatesTokenCount || 0,
+      totalTokens: response.usageMetadata?.totalTokenCount || 0,
+      timestamp: Date.now(),
+    };
+    await addDoc(collection(db, "api_usage"), usage);
+  } catch (error) {
+    console.error("Failed to log API usage:", error);
+  }
+}
 
 async function withRetry<T>(fn: () => Promise<T>, retries = 3, delay = 1000): Promise<T> {
   try {
@@ -18,7 +40,9 @@ async function withRetry<T>(fn: () => Promise<T>, retries = 3, delay = 1000): Pr
   }
 }
 
-export async function generateEducationArticle(topic?: string) {
+export async function generateEducationArticle(topic?: string, optimization: "quality" | "balanced" | "cost" = "quality") {
+  const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+  
   const prompt = topic
     ? `Research the latest news in Kenya regarding: ${topic}. 
        Write a comprehensive, SEO-optimized, and 100% unique article suitable for Kenyan education blogs. 
@@ -30,7 +54,8 @@ export async function generateEducationArticle(topic?: string) {
        4. UNIQUENESS: Provide fresh perspectives and deep insights.
        5. EXTERNAL LINKS: Include natural, helpful external links to: teacher.co.ke, education.co.ke, teacher.ac.
        6. METADATA: Suggest 3-5 relevant categories and 5-10 tags.
-       7. IMAGES: Provide EXACTLY 3 image suggestions (one AI, one Search, one Screenshot) with detailed descriptions and prompts.`
+        7. IMAGES: Provide EXACTLY 3 image suggestions (one AI, one Search, one Screenshot) with detailed descriptions and prompts.
+        8. CONTENT: Do NOT include the title in the 'content' field. The title should only be in the 'title' field.`
     : `Search for the latest trending news regarding education in Kenya (TSC, KNEC, CBC). Identify a high-impact topic.
        
        CRITICAL INSTRUCTIONS:
@@ -40,10 +65,11 @@ export async function generateEducationArticle(topic?: string) {
        4. UNIQUENESS: Provide fresh perspectives.
        5. EXTERNAL LINKS: Include natural, helpful external links to: teacher.co.ke, education.co.ke, teacher.ac.
        6. METADATA: Suggest 3-5 relevant categories and 5-10 tags.
-       7. IMAGES: Provide EXACTLY 3 image suggestions (one AI, one Search, one Screenshot) with detailed descriptions and prompts.`;
+       7. IMAGES: Provide EXACTLY 3 image suggestions (one AI, one Search, one Screenshot) with detailed descriptions and prompts.
+       8. CONTENT: Do NOT include the title in the 'content' field. The title should only be in the 'title' field.`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.1-pro-preview",
+    model,
     contents: prompt,
     config: {
       tools: [{ googleSearch: {} }],
@@ -86,13 +112,17 @@ export async function generateEducationArticle(topic?: string) {
     },
   }));
 
+  await logApiUsage(model, response);
+
   const text = response.text;
   if (!text) throw new Error("No content generated");
   const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
   return JSON.parse(cleanText);
 }
 
-export async function generateArticleVariation(originalArticle: { title: string; content: string }, brandVoice?: string) {
+export async function generateArticleVariation(originalArticle: { title: string; content: string }, brandVoice?: string, optimization: "quality" | "balanced" | "cost" = "quality") {
+  const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+
   const prompt = `Rewrite the following article to be a completely new version (Version 2). 
   Maintain the core facts but change the entire structure, tone, and vocabulary.
   
@@ -103,11 +133,12 @@ export async function generateArticleVariation(originalArticle: { title: string;
   - JOURNALISTIC FORMATTING: Use short paragraphs (2-3 sentences max). Use clear, descriptive H2 and H3 headings.
   - No AI-typical transitions. 
   - Include external links to teacher.co.ke, education.co.ke, or teacher.ac.
+  - CONTENT: Do NOT include the title in the 'content' field. The title should only be in the 'title' field.
   
   Original: ${originalArticle.title} - ${originalArticle.content}`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.1-pro-preview",
+    model,
     contents: prompt,
     config: {
       responseMimeType: "application/json",
@@ -135,13 +166,17 @@ export async function generateArticleVariation(originalArticle: { title: string;
     },
   }));
 
+  await logApiUsage(model, response);
+
   const text = response.text;
   if (!text) throw new Error("No variation generated");
   const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
   return JSON.parse(cleanText);
 }
 
-export async function generateInternalLinkSuggestions(article: { title: string; content: string }, allArticles: { title: string; url: string }[]) {
+export async function generateInternalLinkSuggestions(article: { title: string; content: string }, allArticles: { title: string; url: string }[], optimization: "quality" | "balanced" | "cost" = "quality") {
+  const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+
   const prompt = `Suggest internal links for the following article:
   Title: ${article.title}
   Content: ${article.content}
@@ -152,7 +187,7 @@ export async function generateInternalLinkSuggestions(article: { title: string; 
   Suggest up to 3 relevant internal links.`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.1-pro-preview",
+    model,
     contents: prompt,
     config: {
       responseMimeType: "application/json",
@@ -170,13 +205,17 @@ export async function generateInternalLinkSuggestions(article: { title: string; 
     },
   }));
 
+  await logApiUsage(model, response);
+
   const text = response.text;
   if (!text) throw new Error("No internal links generated");
   const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
   return JSON.parse(cleanText);
 }
 
-export async function generateSEOAnalysis(article: { title: string; content: string }) {
+export async function generateSEOAnalysis(article: { title: string; content: string }, optimization: "quality" | "balanced" | "cost" = "quality") {
+  const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+
   const prompt = `Analyze the following article for SEO:
   Title: ${article.title}
   Content: ${article.content}
@@ -184,7 +223,7 @@ export async function generateSEOAnalysis(article: { title: string; content: str
   Provide keyword suggestions, meta description, and readability score.`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.1-pro-preview",
+    model,
     contents: prompt,
     config: {
       responseMimeType: "application/json",
@@ -201,13 +240,46 @@ export async function generateSEOAnalysis(article: { title: string; content: str
     },
   }));
 
+  await logApiUsage(model, response);
+
   const text = response.text;
   if (!text) throw new Error("No SEO analysis generated");
   const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
   return JSON.parse(cleanText);
 }
 
-export async function generateSocialMediaSnippets(article: { title: string; content: string }) {
+export async function tweakSEOTitle(title: string, content: string, optimization: "quality" | "balanced" | "cost" = "quality") {
+  const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+
+  const prompt = `Suggest 3 SEO-optimized titles for the following article content, based on the original title.
+  Original Title: ${title}
+  Content: ${content.substring(0, 2000)}...
+  
+  Make them catchy, keyword-rich, and suitable for Kenyan education blogs.`;
+
+  const response = await withRetry(() => ai.models.generateContent({
+    model,
+    contents: prompt,
+    config: {
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+      },
+    },
+  }));
+
+  await logApiUsage(model, response);
+
+  const text = response.text;
+  if (!text) throw new Error("No SEO titles generated");
+  const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
+  return JSON.parse(cleanText);
+}
+
+export async function generateSocialMediaSnippets(article: { title: string; content: string }, optimization: "quality" | "balanced" | "cost" = "quality") {
+  const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+
   const prompt = `Generate social media snippets for the following article:
   Title: ${article.title}
   Content: ${article.content}
@@ -215,7 +287,7 @@ export async function generateSocialMediaSnippets(article: { title: string; cont
   Generate one snippet each for Twitter (max 280 chars), LinkedIn (professional, engaging), and Facebook (conversational).`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.1-pro-preview",
+    model,
     contents: prompt,
     config: {
       responseMimeType: "application/json",
@@ -232,6 +304,8 @@ export async function generateSocialMediaSnippets(article: { title: string; cont
       },
     },
   }));
+
+  await logApiUsage(model, response);
 
   const text = response.text;
   if (!text) throw new Error("No snippets generated");
@@ -253,11 +327,14 @@ export async function generateImage(prompt: string) {
   throw new Error("No image generated");
 }
 
-export async function getTrendingTopics(filters?: { period: string; location: string; keywords: string }) {
+export async function getTrendingTopics(filters?: { period: string; location: string; keywords: string; sortBy?: "recent" | "hits" | "traffic" }, optimization: "quality" | "balanced" | "cost" = "quality") {
+  const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+
   const prompt = `Research and suggest 5-8 trending education topics right now. 
   ${filters?.location ? `Focus on location: ${filters.location}.` : "Focus on Kenya."}
   ${filters?.period ? `Period: last ${filters.period}.` : "Period: last 24h."}
   ${filters?.keywords ? `Specific keywords/interests: ${filters.keywords}.` : ""}
+  ${filters?.sortBy ? `Sort by: ${filters.sortBy}.` : ""}
   Include topics from various platforms (Twitter/X, Google Trends, News Sites).
   For each topic, provide:
   1. Title
@@ -267,7 +344,7 @@ export async function getTrendingTopics(filters?: { period: string; location: st
 
   try {
     const response = await withRetry(() => ai.models.generateContent({
-      model: "gemini-3.1-pro-preview",
+      model,
       contents: prompt,
       config: {
         tools: [{ googleSearch: {} }],
@@ -287,6 +364,8 @@ export async function getTrendingTopics(filters?: { period: string; location: st
         },
       },
     }));
+
+    await logApiUsage(model, response);
 
     const text = response.text;
     if (!text) throw new Error("No trending topics found");
@@ -330,7 +409,9 @@ export async function getTrendingTopics(filters?: { period: string; location: st
   }
 }
 
-export async function generateArticleFromUrl(url: string) {
+export async function generateArticleFromUrl(url: string, optimization: "quality" | "balanced" | "cost" = "quality") {
+  const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+
   const prompt = `Research the content at this URL: ${url}. 
   Rewrite it into a completely new, comprehensive, SEO-optimized, and 100% unique article suitable for Kenyan education blogs.
   
@@ -341,10 +422,11 @@ export async function generateArticleFromUrl(url: string) {
   4. PLAGIARISM FREE: Do not copy sentences. Rephrase everything while maintaining facts.
   5. EXTERNAL LINKS: Include natural, helpful external links to: teacher.co.ke, education.co.ke, teacher.ac.
   6. METADATA: Suggest 3-5 relevant categories and 5-10 tags.
-  7. IMAGES: Provide EXACTLY 3 image suggestions (one AI, one Search, one Screenshot) with detailed descriptions and prompts.`;
+  7. IMAGES: Provide EXACTLY 3 image suggestions (one AI, one Search, one Screenshot) with detailed descriptions and prompts.
+  8. CONTENT: Do NOT include the title in the 'content' field. The title should only be in the 'title' field.`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.1-pro-preview",
+    model,
     contents: prompt,
     config: {
       tools: [{ urlContext: {} }],
@@ -385,18 +467,22 @@ export async function generateArticleFromUrl(url: string) {
     },
   }));
 
+  await logApiUsage(model, response);
+
   const text = response.text;
   if (!text) throw new Error("No content generated from URL");
   const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
   return JSON.parse(cleanText);
 }
 
-export async function analyzeCompetitorGap(siteUrl: string, competitors: string[]) {
+export async function analyzeCompetitorGap(siteUrl: string, competitors: string[], optimization: "quality" | "balanced" | "cost" = "quality") {
+  const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+
   const prompt = `Analyze the content gap between ${siteUrl} and the following competitors: ${competitors.join(", ")}.
   Identify key topics they cover that ${siteUrl} is missing.`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.1-pro-preview",
+    model,
     contents: prompt,
     config: {
       tools: [{ googleSearch: {} }],
@@ -408,17 +494,21 @@ export async function analyzeCompetitorGap(siteUrl: string, competitors: string[
     },
   }));
 
+  await logApiUsage(model, response);
+
   const text = response.text;
   if (!text) throw new Error("No gaps found");
   const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
   return JSON.parse(cleanText);
 }
 
-export async function getPerformanceInsights(siteId: string) {
+export async function getPerformanceInsights(siteId: string, optimization: "quality" | "balanced" | "cost" = "quality") {
+  const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+
   const prompt = `Analyze performance metrics for site ${siteId} and provide actionable insights to improve views and clicks.`;
 
   const response = await withRetry(() => ai.models.generateContent({
-    model: "gemini-3.1-pro-preview",
+    model,
     contents: prompt,
     config: {
       responseMimeType: "application/json",
@@ -432,6 +522,8 @@ export async function getPerformanceInsights(siteId: string) {
       },
     },
   }));
+
+  await logApiUsage(model, response);
 
   const text = response.text;
   if (!text) throw new Error("No insights found");

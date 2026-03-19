@@ -11,7 +11,8 @@
         "status": { "type": "string", "enum": ["draft", "published"] },
         "createdAt": { "type": "number" },
         "publishedUrl": { "type": "string" },
-        "targetSiteId": { "type": "string" }
+        "targetSiteId": { "type": "string" },
+        "wpPostId": { "type": "string" }
       },
       "required": ["id", "userId", "activeVersionId", "status", "createdAt"]
     },
@@ -40,7 +41,9 @@
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
-        "sites": { "type": "array", "items": { "$ref": "WPSite" } }
+        "sites": { "type": "array", "items": { "$ref": "WPSite" } },
+        "brandVoice": { "type": "string" },
+        "apiOptimization": { "type": "string", "enum": ["quality", "balanced", "cost"] }
       },
       "required": ["userId", "sites"]
     },
@@ -53,12 +56,59 @@
         "name": { "type": "string" },
         "wpUrl": { "type": "string" },
         "username": { "type": "string" },
-        "appPassword": { "type": "string" }
+        "appPassword": { "type": "string" },
+        "allowedUserIds": { "type": "array", "items": { "type": "string" } }
       },
       "required": ["id", "name", "wpUrl", "username", "appPassword"]
+    },
+    "User": {
+      "title": "User",
+      "description": "App user profile and permissions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "email": { "type": "string" },
+        "name": { "type": "string" },
+        "role": { "type": "string", "enum": ["superadmin", "admin", "editor", "writer"] },
+        "allowedSiteIds": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["id", "email", "role"]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "A log of user actions.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "action": { "type": "string" },
+        "details": { "type": "string" },
+        "timestamp": { "type": "number" }
+      },
+      "required": ["userId", "userEmail", "action", "timestamp"]
+    },
+    "ApiUsage": {
+      "title": "ApiUsage",
+      "description": "Tracking of AI API usage.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "model": { "type": "string" },
+        "promptTokens": { "type": "number" },
+        "candidatesTokens": { "type": "number" },
+        "totalTokens": { "type": "number" },
+        "timestamp": { "type": "number" }
+      },
+      "required": ["userId", "model", "totalTokens", "timestamp"]
     }
   },
   "firestore": {
+    "/users/{userId}": {
+      "schema": "User",
+      "description": "User profiles and roles."
+    },
     "/drafts/{draftId}": {
       "schema": "ArticleDraft",
       "description": "Collection of article drafts."
@@ -70,6 +120,14 @@
     "/settings/{userId}": {
       "schema": "WPSettings",
       "description": "User specific settings."
+    },
+    "/activity_logs/{logId}": {
+      "schema": "ActivityLog",
+      "description": "Global activity logs."
+    },
+    "/api_usage/{usageId}": {
+      "schema": "ApiUsage",
+      "description": "Tracking of API usage."
     }
   }
 }

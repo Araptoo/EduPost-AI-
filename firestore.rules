@@ -46,12 +46,22 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isSuperAdmin() {
+      return isAuthenticated() && 
+        (request.auth.token.email == "fredaraptoo@gmail.com");
+    }
+
+    function isAdmin() {
+      return isAuthenticated() && 
+        (isSuperAdmin() || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin');
+    }
+
     function isOwner(userId) {
-      return isAuthenticated() && request.auth.uid == userId;
+      return isAuthenticated() && (request.auth.uid == userId || isSuperAdmin());
     }
 
     function isDocOwner() {
-      return isAuthenticated() && request.auth.uid == resource.data.userId;
+      return isAuthenticated() && (request.auth.uid == resource.data.userId || isSuperAdmin());
     }
 
     function hasRequiredFields(fields) {
@@ -65,9 +75,16 @@ service cloud.firestore {
     // ===============================================================
     // Domain Validators
     // ===============================================================
+    function isValidUser(data) {
+      return hasRequiredFields(['id', 'email', 'role']) &&
+             data.id is string &&
+             data.email is string &&
+             data.role in ['superadmin', 'admin', 'editor', 'writer'];
+    }
+
     function isValidDraft(data) {
       return hasRequiredFields(['id', 'userId', 'activeVersionId', 'status', 'createdAt']) &&
-             data.userId == request.auth.uid &&
+             (data.userId == request.auth.uid || isSuperAdmin()) &&
              data.status in ['draft', 'published'] &&
              data.id is string &&
              data.activeVersionId is string;
@@ -75,20 +92,39 @@ service cloud.firestore {
 
     function isValidVersion(data) {
       return hasRequiredFields(['id', 'draftId', 'userId', 'versionNumber', 'title', 'content', 'createdAt']) &&
-             data.userId == request.auth.uid &&
+             (data.userId == request.auth.uid || isSuperAdmin()) &&
              data.title is string && data.title.size() > 0 && data.title.size() < 500 &&
              data.content is string && data.content.size() < 1000000;
     }
 
     function isValidSettings(data) {
       return hasRequiredFields(['userId', 'sites']) &&
-             data.userId == request.auth.uid &&
+             (data.userId == request.auth.uid || isSuperAdmin()) &&
              data.sites is list;
+    }
+
+    function isValidLog(data) {
+      return hasRequiredFields(['userId', 'userEmail', 'action', 'timestamp']) &&
+             data.userId == request.auth.uid &&
+             data.timestamp is number;
+    }
+
+    function isValidUsage(data) {
+      return hasRequiredFields(['userId', 'model', 'totalTokens', 'timestamp']) &&
+             data.userId == request.auth.uid &&
+             data.timestamp is number;
     }
 
     // ===============================================================
     // Rules
     // ===============================================================
+
+    match /users/{userId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && isValidUser(request.resource.data) && (request.auth.uid == userId || isSuperAdmin());
+      allow update: if isAuthenticated() && isValidUser(request.resource.data) && (isSuperAdmin() || (request.auth.uid == userId && request.resource.data.role == resource.data.role));
+      allow delete: if isSuperAdmin() && request.auth.uid != userId;
+    }
 
     match /drafts/{draftId} {
       allow read: if isDocOwner();
@@ -97,21 +133,31 @@ service cloud.firestore {
       allow delete: if isDocOwner();
 
       match /versions/{versionId} {
-        allow read: if isAuthenticated() && (resource.data.userId == request.auth.uid || get(/databases/$(database)/documents/drafts/$(draftId)).data.userId == request.auth.uid);
-        allow create: if isAuthenticated() && isValidVersion(request.resource.data) && (request.resource.data.userId == request.auth.uid);
-        allow update: if isAuthenticated() && isValidVersion(request.resource.data) && (resource.data.userId == request.auth.uid);
-        allow delete: if isAuthenticated() && (resource.data.userId == request.auth.uid);
+        allow read: if isAuthenticated() && (resource.data.userId == request.auth.uid || isSuperAdmin() || get(/databases/$(database)/documents/drafts/$(draftId)).data.userId == request.auth.uid);
+        allow create: if isAuthenticated() && isValidVersion(request.resource.data) && (request.resource.data.userId == request.auth.uid || isSuperAdmin());
+        allow update: if isAuthenticated() && isValidVersion(request.resource.data) && (resource.data.userId == request.auth.uid || isSuperAdmin());
+        allow delete: if isAuthenticated() && (resource.data.userId == request.auth.uid || isSuperAdmin());
       }
-    }
-
-    // Collection Group Rule for versions
-    match /{path=**}/versions/{versionId} {
-      allow read: if isAuthenticated() && resource.data.userId == request.auth.uid;
     }
 
     match /settings/{userId} {
       allow read: if isOwner(userId);
       allow write: if isOwner(userId) && isValidSettings(request.resource.data);
+    }
+
+    match /activity_logs/{logId} {
+      allow read: if isSuperAdmin();
+      allow create: if isAuthenticated() && isValidLog(request.resource.data);
+    }
+
+    match /api_usage/{usageId} {
+      allow read: if isSuperAdmin() || (isAuthenticated() && resource.data.userId == request.auth.uid);
+      allow create: if isAuthenticated() && isValidUsage(request.resource.data);
+    }
+
+    // Collection Group rule for calendar view
+    match /{path=**}/versions/{versionId} {
+      allow read: if isAuthenticated() && (resource.data.userId == request.auth.uid || isSuperAdmin());
     }
   }
 }

@@ -9,6 +9,26 @@ export interface TrendingFilters {
   period: string;
   location: string;
   keywords: string;
+  sortBy: "recent" | "hits" | "traffic";
+}
+
+export interface ActivityLog {
+  id: string;
+  userId: string;
+  userEmail: string;
+  action: string;
+  details: string;
+  timestamp: number;
+}
+
+export interface ApiUsage {
+  id: string;
+  userId: string;
+  model: string;
+  promptTokens: number;
+  candidatesTokens: number;
+  totalTokens: number;
+  timestamp: number;
 }
 
 export interface ArticleVersion {
@@ -41,8 +61,11 @@ export interface ArticleDraft {
     id: string;
     url: string;
     name: string;
+    alt?: string;
+    caption?: string;
+    description?: string;
   }[];
-  status: "draft" | "published";
+  status: "draft" | "published" | "scheduled";
   featuredImageUrl?: string;
   createdAt: number;
   publishedUrl?: string;
@@ -70,12 +93,39 @@ export interface WPSite {
   wpUrl: string;
   username: string;
   appPassword: string;
+  allowedUserIds?: string[]; // IDs of users allowed to publish to this site
+}
+
+export interface SocialMediaConfig {
+  facebook?: {
+    pageId: string;
+    accessToken: string;
+  };
+  twitter?: {
+    apiKey: string;
+    apiSecret: string;
+    accessToken: string;
+    accessSecret: string;
+  };
+  telegram?: {
+    botToken: string;
+    chatId: string;
+  };
+}
+
+export interface BackupSettings {
+  autoBackup: boolean;
+  googleDriveEnabled: boolean;
+  lastBackupAt?: number;
 }
 
 export interface WPSettings {
   userId?: string;
   sites: WPSite[];
   brandVoice?: string;
+  apiOptimization?: "quality" | "balanced" | "cost";
+  socialMedia?: SocialMediaConfig;
+  backup?: BackupSettings;
 }
 
 export interface Competitor {
@@ -89,7 +139,8 @@ export interface TeamMember {
   id: string;
   name: string;
   email: string;
-  role: "admin" | "editor" | "writer";
+  role: "superadmin" | "admin" | "editor" | "writer";
+  allowedSiteIds?: string[]; // IDs of sites this user can access
 }
 
 export interface PerformanceMetric {
@@ -101,4 +152,13 @@ export interface PerformanceMetric {
 export interface AnalyticsData {
   siteId: string;
   metrics: PerformanceMetric[];
+}
+
+export interface AppUser {
+  id: string;
+  name: string;
+  email: string;
+  role: "superadmin" | "admin" | "editor" | "writer";
+  allowedSiteIds?: string[];
+  createdAt: number;
 }

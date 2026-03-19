@@ -1,4 +1,4 @@
-import { useState, useMemo, ChangeEvent } from "react";
+import { useState, useMemo, ChangeEvent, useRef } from "react";
 import {
   ArrowLeft,
   Send,
@@ -21,7 +21,8 @@ import {
   Plus
 } from "lucide-react";
 import { ArticleDraft, WPSettings, ArticleVersion } from "../types";
-import { generateArticleVariation, generateImage, generateSocialMediaSnippets, generateSEOAnalysis, generateInternalLinkSuggestions } from "../lib/gemini";
+import { auth } from "../lib/firebase";
+import { generateArticleVariation, generateImage, generateSocialMediaSnippets, generateSEOAnalysis, generateInternalLinkSuggestions, tweakSEOTitle } from "../lib/gemini";
 import SEOSuite from "./SEOSuite";
 import InternalLinker from "./InternalLinker";
 
@@ -31,19 +32,27 @@ export default function ArticleEditor({
   settings,
   onSave,
   onClose,
+  isSuperAdmin = false,
+  allowedSiteIds = [],
 }: {
   draft: ArticleDraft;
   allDrafts: ArticleDraft[];
   settings: WPSettings;
   onSave: (d: ArticleDraft) => void;
   onClose: () => void;
+  isSuperAdmin?: boolean;
+  allowedSiteIds?: string[];
 }) {
+  const contentRef = useRef<HTMLTextAreaElement>(null);
   const [localDraft, setLocalDraft] = useState(draft);
   const [activeVersionId, setActiveVersionId] = useState(draft.activeVersionId);
   const [viewMode, setViewMode] = useState<"edit" | "preview">("edit");
   const [isPublishing, setIsPublishing] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
   const [isGeneratingVariation, setIsGeneratingVariation] = useState(false);
   const [isGeneratingSnippets, setIsGeneratingSnippets] = useState(false);
+  const [isTweakingTitle, setIsTweakingTitle] = useState(false);
+  const [suggestedTitles, setSuggestedTitles] = useState<string[]>([]);
   const [isUploading, setIsUploading] = useState(false);
   const [generatingImageIndex, setGeneratingImageIndex] = useState<number | null>(
     null,
@@ -55,8 +64,15 @@ export default function ArticleEditor({
   const [scheduledAt, setScheduledAt] = useState<string>(
     draft.scheduledAt ? new Date(draft.scheduledAt).toISOString().slice(0, 16) : ""
   );
+
+  const filteredSites = useMemo(() => {
+    const allSites = settings.sites || [];
+    if (isSuperAdmin) return allSites;
+    return allSites.filter(site => allowedSiteIds.includes(site.id));
+  }, [settings.sites, isSuperAdmin, allowedSiteIds]);
+
   const [targetSiteId, setTargetSiteId] = useState(
-    draft.targetSiteId || (settings.sites || [])[0]?.id || "",
+    draft.targetSiteId || filteredSites[0]?.id || "",
   );
   const [publishError, setPublishError] = useState("");
 
@@ -134,10 +150,12 @@ export default function ArticleEditor({
       const variation = await generateArticleVariation({
         title: activeVersion.title,
         content: activeVersion.content,
-      }, settings.brandVoice);
+      }, settings.brandVoice, settings.apiOptimization);
       
       const newVersion: ArticleVersion = {
         id: crypto.randomUUID(),
+        draftId: localDraft.id,
+        userId: auth.currentUser?.uid || "",
         versionNumber: (localDraft.versions || []).length + 1,
         ...variation,
         createdAt: Date.now(),
@@ -164,7 +182,7 @@ export default function ArticleEditor({
       const snippets = await generateSocialMediaSnippets({
         title: activeVersion.title,
         content: activeVersion.content,
-      });
+      }, settings.apiOptimization);
       setLocalDraft({ ...localDraft, socialMediaSnippets: snippets });
     } catch (err: any) {
       setPublishError("Failed to generate snippets: " + err.message);
@@ -196,6 +214,21 @@ export default function ArticleEditor({
     return imgMatch ? imgMatch[1] : null;
   };
 
+  const handleTweakTitle = async () => {
+    setIsTweakingTitle(true);
+    setSuggestedTitles([]);
+    try {
+      const titles = await tweakSEOTitle(activeVersion.title, activeVersion.content, settings.apiOptimization);
+      setSuggestedTitles(titles);
+    } catch (err: any) {
+      setPublishError("Failed to tweak title: " + err.message);
+    } finally {
+      setIsTweakingTitle(false);
+    }
+  };
+
+  const [shareToSocial, setShareToSocial] = useState(true);
+
   const handlePublish = async () => {
     const targetSite = (settings.sites || []).find((s) => s.id === targetSiteId);
     if (!targetSite) {
@@ -226,6 +259,8 @@ export default function ArticleEditor({
           wpPostId: localDraft.wpPostId,
           featuredImageUrl,
           scheduledAt: scheduledAt ? new Date(scheduledAt).getTime() : undefined,
+          socialMedia: shareToSocial ? settings.socialMedia : undefined,
+          socialMediaSnippets: localDraft.socialMediaSnippets,
         }),
       });
 
@@ -234,21 +269,84 @@ export default function ArticleEditor({
         throw new Error(data.error || "Failed to publish");
       }
 
-      const updatedDraft = {
-        ...localDraft,
-        targetSiteId,
-        status: (publishStatus === "publish"
-          ? "published"
-          : "draft") as ArticleDraft["status"],
-        publishedUrl: data.postUrl,
-        wpPostId: data.wpPostId,
-      };
+    const isScheduled = Boolean(scheduledAt);
+    const finalStatus = isScheduled ? "scheduled" : (publishStatus === "publish" ? "published" : "draft");
+
+    const updatedDraft = {
+      ...localDraft,
+      targetSiteId,
+      status: finalStatus as ArticleDraft["status"],
+      scheduledAt: isScheduled ? new Date(scheduledAt).getTime() : undefined,
+      publishedUrl: data.postUrl,
+      wpPostId: data.wpPostId,
+    };
       setLocalDraft(updatedDraft);
       onSave(updatedDraft);
     } catch (err: any) {
       setPublishError(err.message || "An error occurred while publishing.");
     } finally {
       setIsPublishing(false);
+    }
+  };
+  
+  const handleSync = async () => {
+    const targetSite = (settings.sites || []).find((s) => s.id === targetSiteId);
+    if (!targetSite || !localDraft.wpPostId) {
+      setPublishError("Please select a target WordPress site and ensure the post is published.");
+      return;
+    }
+
+    setIsSyncing(true);
+    setPublishError("");
+
+    try {
+      const res = await fetch("/api/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          wpUrl: targetSite.wpUrl,
+          username: targetSite.username,
+          password: targetSite.appPassword,
+          wpPostId: localDraft.wpPostId,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to sync from WordPress");
+      }
+
+      const newVersion: ArticleVersion = {
+        id: crypto.randomUUID(),
+        draftId: localDraft.id,
+        userId: auth.currentUser?.uid || "",
+        versionNumber: (localDraft.versions || []).length + 1,
+        title: data.title,
+        content: data.content,
+        excerpt: data.excerpt,
+        seoKeywords: activeVersion.seoKeywords || [],
+        tags: data.tags,
+        categories: data.categories,
+        featuredImageUrl: data.featuredImageUrl,
+        createdAt: Date.now(),
+        scores: activeVersion.scores // Keep existing scores for now
+      };
+
+      const updatedDraft = {
+        ...localDraft,
+        status: (data.status === "publish" ? "published" : "draft") as ArticleDraft["status"],
+        publishedUrl: data.publishedUrl,
+        versions: [...(localDraft.versions || []), newVersion],
+        activeVersionId: newVersion.id,
+      };
+      
+      setLocalDraft(updatedDraft);
+      setActiveVersionId(newVersion.id);
+      onSave(updatedDraft);
+    } catch (err: any) {
+      setPublishError(err.message || "An error occurred while syncing.");
+    } finally {
+      setIsSyncing(false);
     }
   };
 
@@ -260,112 +358,152 @@ export default function ArticleEditor({
 
   return (
     <div className="flex flex-col h-full bg-slate-50">
-      <header className="bg-white border-b border-slate-200 px-6 py-4 flex items-center justify-between shrink-0 sticky top-0 z-10 shadow-sm">
-        <div className="flex items-center gap-4">
-          <button
-            onClick={onClose}
-            className="p-2 hover:bg-slate-100 rounded-full transition-colors text-slate-500"
-          >
-            <ArrowLeft className="w-5 h-5" />
-          </button>
-          <div>
-            <h2 className="font-bold text-slate-900">Review & Optimize</h2>
-            <p className="text-xs text-slate-500">
-              {localDraft.status === "published" ? "Published" : "Drafting"} •{" "}
-              Version {activeVersion.versionNumber}
-            </p>
+      <header className="bg-white border-b border-slate-200 flex flex-col shrink-0 sticky top-0 z-10 shadow-sm">
+        <div className="px-4 py-3 flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <button
+              onClick={onClose}
+              className="p-2 hover:bg-slate-100 rounded-full transition-colors text-slate-500"
+            >
+              <ArrowLeft className="w-5 h-5" />
+            </button>
+            <div className="hidden sm:block">
+              <h2 className="font-bold text-slate-900 text-sm">Review & Optimize</h2>
+              <p className="text-[10px] text-slate-500">
+                {localDraft.status === "published" ? "Published" : "Drafting"} •{" "}
+                Version {activeVersion.versionNumber}
+              </p>
+            </div>
+          </div>
+          
+          <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg">
+            <button
+              onClick={() => setViewMode("edit")}
+              className={`flex items-center gap-1.5 px-3 py-1 rounded-md text-[11px] font-bold transition-all ${viewMode === "edit" ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-700"}`}
+            >
+              <Edit3 className="w-3 h-3" /> Edit
+            </button>
+            <button
+              onClick={() => setViewMode("preview")}
+              className={`flex items-center gap-1.5 px-3 py-1 rounded-md text-[11px] font-bold transition-all ${viewMode === "preview" ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-700"}`}
+            >
+              <Eye className="w-3 h-3" /> Preview
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {localDraft.status === "published" && localDraft.publishedUrl && (
+              <a
+                href={localDraft.publishedUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 rounded-lg text-xs font-bold transition-all"
+              >
+                <ExternalLink className="w-3.5 h-3.5" /> View
+              </a>
+            )}
+            <button
+              onClick={handleSave}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-white border border-slate-200 text-slate-700 rounded-lg text-xs font-bold hover:bg-slate-50 transition-all"
+            >
+              <Save className="w-3.5 h-3.5" /> Save
+            </button>
+            {localDraft.wpPostId && (
+              <button
+                onClick={handleSync}
+                disabled={isSyncing || isPublishing}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-white border border-slate-200 text-slate-700 rounded-lg text-xs font-bold hover:bg-slate-50 transition-all disabled:opacity-50"
+              >
+                {isSyncing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5" />
+                )}
+                Sync
+              </button>
+            )}
+            <div className="flex items-center gap-2 mr-2">
+              <span className="text-[10px] text-slate-500 font-bold uppercase">Auto-Share</span>
+              <button 
+                onClick={() => setShareToSocial(!shareToSocial)}
+                className={`w-8 h-4 rounded-full relative transition-all ${shareToSocial ? "bg-emerald-500" : "bg-slate-300"}`}
+              >
+                <div className={`absolute top-0.5 w-3 h-3 bg-white rounded-full transition-all ${shareToSocial ? "right-0.5" : "left-0.5"}`} />
+              </button>
+            </div>
+            <button
+              onClick={handlePublish}
+              disabled={isPublishing || !targetSiteId}
+              className="flex items-center gap-1.5 px-4 py-1.5 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-xs font-bold transition-all disabled:opacity-50 shadow-lg shadow-slate-900/10"
+            >
+              {isPublishing ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Send className="w-3.5 h-3.5" />
+              )}
+              {publishStatus === "publish" ? (scheduledAt ? "Schedule" : "Publish") : "Send"}
+            </button>
           </div>
         </div>
-        
-        <div className="flex items-center gap-2 bg-slate-100 p-1 rounded-xl">
-          <button
-            onClick={() => setViewMode("edit")}
-            className={`flex items-center gap-2 px-4 py-1.5 rounded-lg text-xs font-bold transition-all ${viewMode === "edit" ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-700"}`}
-          >
-            <Edit3 className="w-3.5 h-3.5" /> Edit
-          </button>
-          <button
-            onClick={() => setViewMode("preview")}
-            className={`flex items-center gap-2 px-4 py-1.5 rounded-lg text-xs font-bold transition-all ${viewMode === "preview" ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-700"}`}
-          >
-            <Eye className="w-3.5 h-3.5" /> Preview
-          </button>
-        </div>
 
-        <div className="flex items-center gap-3">
-          {localDraft.status === "published" && localDraft.publishedUrl && (
-            <a
-              href={localDraft.publishedUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="flex items-center gap-2 px-4 py-2 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 rounded-lg text-sm font-bold transition-all"
-            >
-              <ExternalLink className="w-4 h-4" /> View Live
-            </a>
-          )}
-          <div className="flex items-center gap-2 bg-slate-100 p-1 rounded-lg border border-slate-200">
+        <div className="px-4 py-2 bg-slate-50 border-t border-slate-100 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
             <select
               value={targetSiteId}
               onChange={(e) => setTargetSiteId(e.target.value)}
-              className="bg-transparent text-slate-700 text-xs font-bold px-2 py-1 outline-none border-r border-slate-200"
+              className="bg-white text-slate-700 text-[10px] font-bold px-2 py-1 rounded-md border border-slate-200 outline-none"
               disabled={isPublishing}
             >
               <option value="">Select Site</option>
-              {(settings.sites || []).map((site) => (
-                <option key={site.id} value={site.id}>
-                  {site.name}
-                </option>
-              ))}
+              {filteredSites.map((site) => {
+                const domain = site.wpUrl ? site.wpUrl.replace(/^https?:\/\//, '').replace(/\/$/, '') : site.name;
+                return (
+                  <option key={site.id} value={site.id}>
+                    {site.username || "No User"} - {domain}
+                  </option>
+                );
+              })}
             </select>
             <select
               value={publishStatus}
               onChange={(e) =>
                 setPublishStatus(e.target.value as "publish" | "draft")
               }
-              className="bg-transparent text-slate-700 text-xs font-bold px-2 py-1 outline-none"
+              className="bg-white text-slate-700 text-[10px] font-bold px-2 py-1 rounded-md border border-slate-200 outline-none"
               disabled={isPublishing}
             >
               <option value="publish">Live</option>
               <option value="draft">Draft</option>
             </select>
+            {publishStatus === "publish" && (
+              <input 
+                type="datetime-local" 
+                value={scheduledAt}
+                onChange={(e) => setScheduledAt(e.target.value)}
+                className="bg-white text-slate-700 text-[10px] font-bold px-2 py-1 rounded-md border border-slate-200 outline-none"
+                disabled={isPublishing}
+              />
+            )}
           </div>
           <button
             onClick={handleGenerateVariation}
             disabled={isGeneratingVariation || isPublishing}
-            className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-200 text-slate-700 rounded-lg text-sm font-bold hover:bg-slate-50 transition-all disabled:opacity-50"
+            className="flex items-center gap-1.5 px-3 py-1 bg-white border border-slate-200 text-slate-700 rounded-md text-[10px] font-bold hover:bg-slate-50 transition-all disabled:opacity-50"
           >
             {isGeneratingVariation ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
+              <Loader2 className="w-3 h-3 animate-spin" />
             ) : (
-              <RefreshCw className="w-4 h-4" />
+              <RefreshCw className="w-3 h-3" />
             )}
             Variation
-          </button>
-          <button
-            onClick={handleSave}
-            className="flex items-center gap-2 px-4 py-2 bg-white border border-slate-200 text-slate-700 rounded-lg text-sm font-bold hover:bg-slate-50 transition-all"
-          >
-            <Save className="w-4 h-4" /> Save
-          </button>
-          <button
-            onClick={handlePublish}
-            disabled={isPublishing || !targetSiteId}
-            className="flex items-center gap-2 px-6 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-lg text-sm font-bold transition-all disabled:opacity-50 shadow-lg shadow-slate-900/10"
-          >
-            {isPublishing ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : (
-              <Send className="w-4 h-4" />
-            )}
-            {publishStatus === "publish" ? "Publish Now" : "Send to WP"}
           </button>
         </div>
       </header>
 
       <div className="flex-1 overflow-auto">
-        <div className="max-w-6xl mx-auto p-8 grid grid-cols-1 lg:grid-cols-3 gap-8">
+        <div className="w-full h-full p-4 grid grid-cols-1 xl:grid-cols-4 gap-6">
           {/* Main Content Area */}
-          <div className="lg:col-span-2 space-y-6">
+          <div className="xl:col-span-3 space-y-6">
             {publishError && (
               <div className="p-4 bg-red-50 text-red-700 rounded-xl border border-red-100 text-sm font-medium">
                 {publishError}
@@ -373,18 +511,55 @@ export default function ArticleEditor({
             )}
 
             {viewMode === "edit" ? (
-              <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 space-y-6">
+              <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 space-y-6 h-full">
                 <div>
-                  <label className="block text-xs font-bold text-slate-400 uppercase tracking-widest mb-2">
-                    Article Title
-                  </label>
+                  <div className="flex items-center justify-between mb-2">
+                    <label className="block text-xs font-bold text-slate-400 uppercase tracking-widest">
+                      Article Title
+                    </label>
+                    <button
+                      onClick={handleTweakTitle}
+                      disabled={isTweakingTitle}
+                      className="flex items-center gap-1.5 text-[10px] font-bold text-emerald-600 hover:text-emerald-700 transition-colors disabled:opacity-50"
+                    >
+                      {isTweakingTitle ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3 h-3" />
+                      )}
+                      Tweak SEO Title
+                    </button>
+                  </div>
                   <input
                     type="text"
                     className="w-full px-0 py-2 bg-transparent border-b-2 border-slate-100 focus:border-emerald-500 focus:outline-none font-bold text-2xl text-slate-900 transition-all"
                     value={activeVersion.title}
                     onChange={(e) => updateActiveVersion({ title: e.target.value })}
-                    disabled={localDraft.status === "published"}
                   />
+                  {suggestedTitles.length > 0 && (
+                    <div className="mt-3 p-4 bg-emerald-50 rounded-xl border border-emerald-100 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] font-bold text-emerald-700 uppercase tracking-wider">Suggested SEO Titles</span>
+                        <button onClick={() => setSuggestedTitles([])} className="text-emerald-400 hover:text-emerald-600">
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                      <div className="space-y-1.5">
+                        {suggestedTitles.map((title, i) => (
+                          <button
+                            key={i}
+                            onClick={() => {
+                              updateActiveVersion({ title });
+                              setSuggestedTitles([]);
+                            }}
+                            className="w-full text-left p-2 bg-white border border-emerald-200 rounded-lg text-xs text-slate-700 hover:border-emerald-400 hover:shadow-sm transition-all"
+                          >
+                            {title}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div>
@@ -395,24 +570,35 @@ export default function ArticleEditor({
                     className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 outline-none transition-all text-slate-600 text-sm leading-relaxed h-24 resize-none"
                     value={activeVersion.excerpt}
                     onChange={(e) => updateActiveVersion({ excerpt: e.target.value })}
-                    disabled={localDraft.status === "published"}
                   />
                 </div>
 
                 <div>
-                  <label className="block text-xs font-bold text-slate-400 uppercase tracking-widest mb-2">
+                  <label className="block text-xs font-bold text-slate-400 uppercase tracking-widest mb-2 flex justify-between">
                     Article Content (HTML)
+                    <button 
+                      onClick={() => {
+                        const title = activeVersion.title;
+                        const content = activeVersion.content;
+                        if (content.startsWith(title)) {
+                          updateActiveVersion({ content: content.replace(title, "").trim() });
+                        }
+                      }}
+                      className="text-emerald-600 hover:text-emerald-700"
+                    >
+                      Clean Title
+                    </button>
                   </label>
                   <textarea
-                    className="w-full px-4 py-4 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 outline-none transition-all font-mono text-sm h-[600px] leading-relaxed"
+                    ref={contentRef}
+                    className="w-full px-4 py-4 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 outline-none transition-all font-mono text-sm h-[calc(100vh-300px)] leading-relaxed"
                     value={activeVersion.content}
                     onChange={(e) => updateActiveVersion({ content: e.target.value })}
-                    disabled={localDraft.status === "published"}
                   />
                 </div>
               </div>
             ) : (
-              <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
+              <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden h-full">
                 <div className="bg-slate-50 border-b border-slate-200 px-6 py-3 flex items-center justify-between">
                   <div className="flex items-center gap-2">
                     <div className="flex gap-1">
@@ -421,16 +607,31 @@ export default function ArticleEditor({
                       <div className="w-2.5 h-2.5 rounded-full bg-emerald-400" />
                     </div>
                     <span className="text-[10px] font-bold text-slate-400 uppercase ml-2">
-                      Live Preview
+                      Live Preview (Editable)
                     </span>
                   </div>
                 </div>
-                <div className="p-12 max-w-3xl mx-auto journalist-content">
-                  <h1 className="text-4xl font-bold text-slate-900 mb-8">
-                    {activeVersion.title}
-                  </h1>
+                <div className="p-12 max-w-4xl mx-auto journalist-content">
+                  {activeVersion.featuredImageUrl && (
+                    <img 
+                      src={activeVersion.featuredImageUrl} 
+                      alt="Featured" 
+                      className="w-full aspect-video object-cover rounded-xl mb-8"
+                      referrerPolicy="no-referrer"
+                    />
+                  )}
+                  <h1 
+                    className="text-4xl font-bold text-slate-900 mb-8 outline-none"
+                    contentEditable
+                    suppressContentEditableWarning={true}
+                    onBlur={(e) => updateActiveVersion({ title: e.currentTarget.innerText })}
+                    dangerouslySetInnerHTML={{ __html: activeVersion.title }}
+                  />
                   <div 
-                    className="leading-relaxed space-y-6"
+                    className="leading-relaxed space-y-6 outline-none"
+                    contentEditable
+                    suppressContentEditableWarning={true}
+                    onBlur={(e) => updateActiveVersion({ content: e.currentTarget.innerHTML })}
                     dangerouslySetInnerHTML={{ __html: activeVersion.content }} 
                   />
                 </div>
@@ -439,7 +640,7 @@ export default function ArticleEditor({
           </div>
 
           {/* Sidebar - Metadata & Scores */}
-          <div className="space-y-6">
+          <div className="space-y-6 xl:col-span-1">
             {/* Version History */}
             <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
               <h3 className="text-sm font-bold text-slate-900 mb-4 flex items-center gap-2">
@@ -703,27 +904,39 @@ export default function ArticleEditor({
                       alt={img.name} 
                       className="w-full h-full object-cover rounded-xl border border-slate-200 shadow-sm"
                     />
-                    <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center gap-2 rounded-xl p-2">
-                      <input type="number" placeholder="Width" value={imageConfig.width} onChange={(e) => setImageConfig({...imageConfig, width: parseInt(e.target.value)})} className="w-full text-[9px] p-1 rounded" />
-                      <input type="number" placeholder="Height" value={imageConfig.height} onChange={(e) => setImageConfig({...imageConfig, height: parseInt(e.target.value)})} className="w-full text-[9px] p-1 rounded" />
-                      <input type="text" placeholder="Caption" value={imageConfig.caption} onChange={(e) => setImageConfig({...imageConfig, caption: e.target.value})} className="w-full text-[9px] p-1 rounded" />
-                      <select value={imageConfig.align} onChange={(e) => setImageConfig({...imageConfig, align: e.target.value as any})} className="w-full text-[9px] p-1 rounded">
-                        <option value="left">Left</option>
-                        <option value="center">Center</option>
-                        <option value="right">Right</option>
-                      </select>
+                    <div className="absolute inset-0 bg-black/80 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center gap-1 rounded-xl p-2 overflow-y-auto">
+                      <input type="text" placeholder="Alt Text" value={img.alt || ""} onChange={(e) => {
+                        const newImages = localDraft.uploadedImages.map(i => i.id === img.id ? {...i, alt: e.target.value} : i);
+                        setLocalDraft({...localDraft, uploadedImages: newImages});
+                      }} className="w-full text-[9px] p-1 rounded" />
+                      <input type="text" placeholder="Caption" value={img.caption || ""} onChange={(e) => {
+                        const newImages = localDraft.uploadedImages.map(i => i.id === img.id ? {...i, caption: e.target.value} : i);
+                        setLocalDraft({...localDraft, uploadedImages: newImages});
+                      }} className="w-full text-[9px] p-1 rounded" />
+                      <input type="text" placeholder="Description" value={img.description || ""} onChange={(e) => {
+                        const newImages = localDraft.uploadedImages.map(i => i.id === img.id ? {...i, description: e.target.value} : i);
+                        setLocalDraft({...localDraft, uploadedImages: newImages});
+                      }} className="w-full text-[9px] p-1 rounded" />
                       <button 
                         onClick={() => {
-                          const imgHtml = `<figure style="text-align: ${imageConfig.align};"><img src="${img.url}" alt="${img.name}" width="${imageConfig.width}" height="${imageConfig.height}" class="wp-image-custom" /><figcaption>${imageConfig.caption}</figcaption></figure>`;
-                          updateActiveVersion({ content: activeVersion.content + "\n\n" + imgHtml });
+                          const textarea = contentRef.current;
+                          if (textarea) {
+                            const start = textarea.selectionStart;
+                            const end = textarea.selectionEnd;
+                            const text = activeVersion.content;
+                            const imgHtml = `<figure style="text-align: center;"><img src="${img.url}" alt="${img.alt || img.name}" width="600" height="400" class="wp-image-custom" /><figcaption>${img.caption || ""}</figcaption></figure>`;
+                            const newContent = text.substring(0, start) + imgHtml + text.substring(end);
+                            updateActiveVersion({ content: newContent });
+                            textarea.focus();
+                          }
                         }}
-                        className="px-2 py-1 bg-white text-slate-900 text-[9px] font-bold rounded shadow-lg"
+                        className="px-2 py-1 bg-white text-slate-900 text-[9px] font-bold rounded shadow-lg w-full"
                       >
-                        Insert
+                        Insert at Cursor
                       </button>
                       <button 
                         onClick={() => updateActiveVersion({ featuredImageUrl: img.url })}
-                        className="px-2 py-1 bg-indigo-600 text-white text-[9px] font-bold rounded shadow-lg"
+                        className="px-2 py-1 bg-indigo-600 text-white text-[9px] font-bold rounded shadow-lg w-full"
                       >
                         Featured
                       </button>
