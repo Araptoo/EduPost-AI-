@@ -1,9 +1,54 @@
 import { GoogleGenAI, Type, GenerateContentResponse } from "@google/genai";
-import { collection, addDoc } from "firebase/firestore";
+import { collection, addDoc, query, where, getDocs, Timestamp } from "firebase/firestore";
 import { db, auth, handleFirestoreError, OperationType } from "./firebase";
-import { ApiUsage } from "../types";
+import { ApiUsage, ApiOptimizationSettings } from "../types";
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+
+// Optimization 1: Local Caching
+const getCacheKey = (fnName: string, params: any) => `gemini_cache_${fnName}_${JSON.stringify(params)}`;
+
+function getCachedResponse(key: string) {
+  const cached = localStorage.getItem(key);
+  if (cached) {
+    const { data, timestamp } = JSON.parse(cached);
+    // Cache valid for 24 hours
+    if (Date.now() - timestamp < 24 * 60 * 60 * 1000) {
+      return data;
+    }
+  }
+  return null;
+}
+
+function setCachedResponse(key: string, data: any) {
+  localStorage.setItem(key, JSON.stringify({ data, timestamp: Date.now() }));
+}
+
+// Optimization 2: Daily Budget Enforcement
+async function checkBudget(limit: number) {
+  if (limit <= 0) return true;
+  
+  const user = auth.currentUser;
+  if (!user) return false;
+
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  
+  try {
+    const q = query(
+      collection(db, "api_usage"),
+      where("userId", "==", user.uid),
+      where("timestamp", ">=", today.getTime())
+    );
+    const snap = await getDocs(q);
+    const totalToday = snap.docs.reduce((sum, doc) => sum + (doc.data().totalTokens || 0), 0);
+    
+    return totalToday < limit;
+  } catch (error) {
+    console.error("Budget check failed", error);
+    return true; // Fail open
+  }
+}
 
 async function logApiUsage(model: string, response: GenerateContentResponse) {
   const user = auth.currentUser;
@@ -25,51 +70,58 @@ async function logApiUsage(model: string, response: GenerateContentResponse) {
   }
 }
 
-async function withRetry<T>(fn: () => Promise<T>, retries = 3, delay = 1000): Promise<T> {
+async function withRetry<T>(fn: () => Promise<T>, retries = 5, delay = 2000): Promise<T> {
   try {
     return await fn();
   } catch (error: any) {
     if (retries === 0) throw error;
-    const isRateLimit = error?.status === 429 || error?.message?.includes("429") || error?.message?.includes("RESOURCE_EXHAUSTED");
-    const isServerError = error?.status >= 500 || error?.message?.includes("500") || error?.message?.includes("xhr error");
+    
+    // Check for rate limit errors (429) or server errors (5xx)
+    const isRateLimit = error?.status === 429 || 
+                       error?.message?.includes("429") || 
+                       error?.message?.includes("RESOURCE_EXHAUSTED") ||
+                       error?.message?.includes("quota");
+                       
+    const isServerError = error?.status >= 500 || 
+                         error?.message?.includes("500") || 
+                         error?.message?.includes("xhr error") ||
+                         error?.message?.includes("Internal Server Error");
     
     if (isRateLimit || isServerError) {
-      await new Promise(resolve => setTimeout(resolve, delay));
-      return withRetry(fn, retries - 1, delay * 2);
+      // For rate limits, use a longer initial delay and more aggressive backoff
+      const backoffDelay = isRateLimit ? delay * 2 : delay;
+      console.warn(`Gemini API Error (${isRateLimit ? 'Rate Limit' : 'Server Error'}). Retrying in ${backoffDelay}ms... (${retries} retries left)`);
+      await new Promise(resolve => setTimeout(resolve, backoffDelay));
+      return withRetry(fn, retries - 1, backoffDelay * 1.5);
     }
     throw error;
   }
 }
 
-export async function generateEducationArticle(topic?: string, personaInstructions?: string, optimization: "quality" | "balanced" | "cost" = "quality") {
-  const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+export async function generateEducationArticle(topic?: string, personaInstructions?: string, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
+  // Optimization 1: Caching
+  const cacheKey = getCacheKey("generateEducationArticle", { topic, personaInstructions, level: optimization.level });
+  if (optimization.enableCaching) {
+    const cached = getCachedResponse(cacheKey);
+    if (cached) return cached;
+  }
+
+  // Optimization 2: Budget
+  if (!(await checkBudget(optimization.dailyTokenBudget))) {
+    throw new Error("Daily AI budget exceeded. Please increase your limit in Settings.");
+  }
+
+  // Optimization 3: Dynamic Routing
+  const model = optimization.level === "quality" ? "gemini-3.1-pro-preview" : "gemini-3-flash-preview";
   
-  const baseInstructions = personaInstructions || `HUMAN-LIKE WRITING: Use a natural, engaging, and authoritative tone. Avoid common AI patterns like "In conclusion," "Furthermore," or overly repetitive sentence structures. Write like a professional Kenyan journalist.`;
+  // Optimization 4: Prompt Compression
+  const baseInstructions = personaInstructions || `Natural, authoritative Kenyan journalist style. No cliches.`;
 
   const prompt = topic
-    ? `Research the latest news in Kenya regarding: ${topic}. 
-       Write a comprehensive, SEO-optimized, and 100% unique article suitable for Kenyan education blogs. 
-       
-       CRITICAL INSTRUCTIONS:
-       1. ${baseInstructions}
-       2. JOURNALISTIC FORMATTING: Use short paragraphs (2-3 sentences max). Use clear, descriptive H2 and H3 headings. Start with a strong lead paragraph.
-       3. NO AI TRACES: Ensure the content passes AI detection with >95% human score. Use varied vocabulary and natural transitions.
-       4. UNIQUENESS: Provide fresh perspectives and deep insights.
-       5. EXTERNAL LINKS: Include natural, helpful external links to: teacher.co.ke, education.co.ke, teacher.ac.
-       6. METADATA: Suggest 3-5 relevant categories and 5-10 tags.
-        7. IMAGES: Provide EXACTLY 3 image suggestions (one AI, one Search, one Screenshot) with detailed descriptions and prompts.
-        8. CONTENT: Do NOT include the title in the 'content' field. The title should only be in the 'title' field.`
-    : `Search for the latest trending news regarding education in Kenya (TSC, KNEC, CBC). Identify a high-impact topic.
-       
-       CRITICAL INSTRUCTIONS:
-       1. ${baseInstructions}
-       2. JOURNALISTIC FORMATTING: Use short paragraphs (2-3 sentences max). Use clear, descriptive H2 and H3 headings. Start with a strong lead paragraph.
-       3. NO AI TRACES: Ensure the content passes AI detection with >95% human score.
-       4. UNIQUENESS: Provide fresh perspectives.
-       5. EXTERNAL LINKS: Include natural, helpful external links to: teacher.co.ke, education.co.ke, teacher.ac.
-       6. METADATA: Suggest 3-5 relevant categories and 5-10 tags.
-       7. IMAGES: Provide EXACTLY 3 image suggestions (one AI, one Search, one Screenshot) with detailed descriptions and prompts.
-       8. CONTENT: Do NOT include the title in the 'content' field. The title should only be in the 'title' field.`;
+    ? `Write SEO article for Kenyan education: ${topic}. 
+       RULES: ${baseInstructions}. Short paras. H2/H3. Links: teacher.co.ke, education.co.ke. 3 image prompts. JSON format.`
+    : `Trending Kenyan education news (TSC, CBC). High-impact article.
+       RULES: ${baseInstructions}. Short paras. H2/H3. Links: teacher.co.ke, education.co.ke. 3 image prompts. JSON format.`;
 
   const response = await withRetry(() => ai.models.generateContent({
     model,
@@ -77,6 +129,8 @@ export async function generateEducationArticle(topic?: string, personaInstructio
     config: {
       tools: [{ googleSearch: {} }],
       responseMimeType: "application/json",
+      // Optimization 5: Token Capping
+      maxOutputTokens: optimization.maxArticleTokens,
       responseSchema: {
         type: Type.OBJECT,
         properties: {
@@ -120,31 +174,29 @@ export async function generateEducationArticle(topic?: string, personaInstructio
   const text = response.text;
   if (!text) throw new Error("No content generated");
   const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
-  return JSON.parse(cleanText);
+  const result = JSON.parse(cleanText);
+  
+  if (optimization.enableCaching) {
+    setCachedResponse(cacheKey, result);
+  }
+  
+  return result;
 }
 
-export async function generateArticleVariation(originalArticle: { title: string; content: string }, brandVoice?: string, optimization: "quality" | "balanced" | "cost" = "quality") {
-  const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+export async function generateArticleVariation(originalArticle: { title: string; content: string }, brandVoice?: string, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
+  const model = optimization.level === "quality" ? "gemini-3.1-pro-preview" : "gemini-3-flash-preview";
 
-  const prompt = `Rewrite the following article to be a completely new version (Version 2). 
-  Maintain the core facts but change the entire structure, tone, and vocabulary.
-  
-  Brand Voice: ${brandVoice || "neutral"}
-  
-  CRITICAL: 
-  - Must be >95% humanized. 
-  - JOURNALISTIC FORMATTING: Use short paragraphs (2-3 sentences max). Use clear, descriptive H2 and H3 headings.
-  - No AI-typical transitions. 
-  - Include external links to teacher.co.ke, education.co.ke, or teacher.ac.
-  - CONTENT: Do NOT include the title in the 'content' field. The title should only be in the 'title' field.
-  
-  Original: ${originalArticle.title} - ${originalArticle.content}`;
+  // Optimization 6: Context Truncation
+  const truncatedContent = originalArticle.content.substring(0, optimization.contextLimit);
+
+  const prompt = `Rewrite article V2. Voice: ${brandVoice || "neutral"}. Original: ${originalArticle.title} - ${truncatedContent}`;
 
   const response = await withRetry(() => ai.models.generateContent({
     model,
     contents: prompt,
     config: {
       responseMimeType: "application/json",
+      maxOutputTokens: optimization.maxArticleTokens,
       responseSchema: {
         type: Type.OBJECT,
         properties: {
@@ -177,20 +229,20 @@ export async function generateArticleVariation(originalArticle: { title: string;
   return JSON.parse(cleanText);
 }
 
-export async function generateInternalLinkSuggestions(article: { title: string; content: string }, allArticles: { title: string; url: string }[], optimization: "quality" | "balanced" | "cost" = "quality") {
-  const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+export async function generateInternalLinkSuggestions(article: { title: string; content: string }, allArticles: { title: string; url: string }[], optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
+  // Optimization 7: Auto-Flash for Utilities
+  const model = optimization.autoFlashForUtilities ? "gemini-3-flash-preview" : (optimization.level === "quality" ? "gemini-3.1-pro-preview" : "gemini-3-flash-preview");
 
-  const prompt = `Suggest internal links for the following article:
+  const truncatedContent = article.content.substring(0, optimization.contextLimit);
+
+  const prompt = `Suggest internal links for:
   Title: ${article.title}
-  Content: ${article.content}
+  Content: ${truncatedContent}
   
-  Available Articles:
-  ${allArticles.map(a => `- ${a.title}: ${a.url}`).join("\n")}
+  Available:
+  ${allArticles.slice(0, 50).map(a => `- ${a.title}: ${a.url}`).join("\n")}
   
-  Suggest up to 3 relevant internal links. For each suggestion, provide:
-  1. The exact text from the article that should be linked.
-  2. The URL of the relevant internal article.
-  3. A brief explanation of why this link is relevant.`;
+  Suggest 3 relevant links. Provide: exact text to link, URL, and reason.`;
 
   const response = await withRetry(() => ai.models.generateContent({
     model,
@@ -220,20 +272,21 @@ export async function generateInternalLinkSuggestions(article: { title: string; 
   return JSON.parse(cleanText);
 }
 
-export async function generateSEOAnalysis(article: { title: string; content: string }, optimization: "quality" | "balanced" | "cost" = "quality") {
-  const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+export async function generateSEOAnalysis(article: { title: string; content: string }, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
+  const model = optimization.autoFlashForUtilities ? "gemini-3-flash-preview" : (optimization.level === "quality" ? "gemini-3.1-pro-preview" : "gemini-3-flash-preview");
 
-  const prompt = `Analyze the following article for SEO:
+  const truncatedContent = article.content.substring(0, optimization.contextLimit);
+
+  const prompt = `SEO Analysis for:
   Title: ${article.title}
-  Content: ${article.content}
-  
-  Provide keyword suggestions, meta description, and readability score.`;
+  Content: ${truncatedContent}`;
 
   const response = await withRetry(() => ai.models.generateContent({
     model,
     contents: prompt,
     config: {
       responseMimeType: "application/json",
+      maxOutputTokens: optimization.maxUtilityTokens,
       responseSchema: {
         type: Type.OBJECT,
         properties: {
@@ -255,20 +308,17 @@ export async function generateSEOAnalysis(article: { title: string; content: str
   return JSON.parse(cleanText);
 }
 
-export async function tweakSEOTitle(title: string, content: string, optimization: "quality" | "balanced" | "cost" = "quality") {
-  const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+export async function tweakSEOTitle(title: string, content: string, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
+  const model = optimization.autoFlashForUtilities ? "gemini-3-flash-preview" : (optimization.level === "quality" ? "gemini-3.1-pro-preview" : "gemini-3-flash-preview");
 
-  const prompt = `Suggest 3 SEO-optimized titles for the following article content, based on the original title.
-  Original Title: ${title}
-  Content: ${content.substring(0, 2000)}...
-  
-  Make them catchy, keyword-rich, and suitable for Kenyan education blogs.`;
+  const prompt = `SEO titles for: ${title}. Content: ${content.substring(0, optimization.contextLimit)}`;
 
   const response = await withRetry(() => ai.models.generateContent({
     model,
     contents: prompt,
     config: {
       responseMimeType: "application/json",
+      maxOutputTokens: optimization.maxUtilityTokens,
       responseSchema: {
         type: Type.ARRAY,
         items: { type: Type.STRING },
@@ -284,20 +334,17 @@ export async function tweakSEOTitle(title: string, content: string, optimization
   return JSON.parse(cleanText);
 }
 
-export async function generateSocialMediaSnippets(article: { title: string; content: string }, optimization: "quality" | "balanced" | "cost" = "quality") {
-  const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+export async function generateSocialMediaSnippets(article: { title: string; content: string }, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
+  const model = optimization.autoFlashForUtilities ? "gemini-3-flash-preview" : (optimization.level === "quality" ? "gemini-3.1-pro-preview" : "gemini-3-flash-preview");
 
-  const prompt = `Generate social media snippets for the following article:
-  Title: ${article.title}
-  Content: ${article.content}
-  
-  Generate one snippet each for Twitter (max 280 chars), LinkedIn (professional, engaging), and Facebook (conversational).`;
+  const prompt = `Social snippets for: ${article.title}. Content: ${article.content.substring(0, optimization.contextLimit)}`;
 
   const response = await withRetry(() => ai.models.generateContent({
     model,
     contents: prompt,
     config: {
       responseMimeType: "application/json",
+      maxOutputTokens: optimization.maxUtilityTokens,
       responseSchema: {
         type: Type.ARRAY,
         items: {
@@ -334,20 +381,10 @@ export async function generateImage(prompt: string) {
   throw new Error("No image generated");
 }
 
-export async function getTrendingTopics(filters?: { period: string; location: string; keywords: string; sortBy?: "recent" | "hits" | "traffic" }, optimization: "quality" | "balanced" | "cost" = "quality") {
-  const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+export async function getTrendingTopics(filters?: { period: string; location: string; keywords: string; sortBy?: "recent" | "hits" | "traffic" }, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
+  const model = "gemini-3-flash-preview"; // Always Flash for research
 
-  const prompt = `Research and suggest 5-8 trending education topics right now. 
-  ${filters?.location ? `Focus on location: ${filters.location}.` : "Focus on Kenya."}
-  ${filters?.period ? `Period: last ${filters.period}.` : "Period: last 24h."}
-  ${filters?.keywords ? `Specific keywords/interests: ${filters.keywords}.` : ""}
-  ${filters?.sortBy ? `Sort by: ${filters.sortBy}.` : ""}
-  Include topics from various platforms (Twitter/X, Google Trends, News Sites).
-  For each topic, provide:
-  1. Title
-  2. Platform where it's trending
-  3. Relevance score/reason
-  4. Brief description of why it's trending.`;
+  const prompt = `Trending Kenyan education topics. ${filters?.location || ""} ${filters?.period || ""} ${filters?.keywords || ""}`;
 
   try {
     const response = await withRetry(() => ai.models.generateContent({
@@ -356,6 +393,7 @@ export async function getTrendingTopics(filters?: { period: string; location: st
       config: {
         tools: [{ googleSearch: {} }],
         responseMimeType: "application/json",
+        maxOutputTokens: optimization.maxUtilityTokens,
         responseSchema: {
           type: Type.ARRAY,
           items: {
@@ -416,22 +454,14 @@ export async function getTrendingTopics(filters?: { period: string; location: st
   }
 }
 
-export async function getCompetitorAlerts(competitors: { name: string; url: string }[], optimization: "quality" | "balanced" | "cost" = "balanced") {
+export async function getCompetitorAlerts(competitors: { name: string; url: string }[], optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
   if (competitors.length === 0) return [];
 
-  const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+  const model = "gemini-3-flash-preview"; // Always Flash for research
   
   const competitorList = competitors.map(c => `${c.name} (${c.url})`).join(", ");
   
-  const prompt = `Search for the latest articles published by these Kenyan education blogs: ${competitorList}.
-    Identify at least 3 high-impact trending topics they have covered in the last 7 days.
-    For each topic, suggest a "counter-content" strategy to create a more comprehensive, authoritative, and SEO-superior article.
-    
-    CRITICAL INSTRUCTIONS:
-    1. REAL DATA: Use Google Search to find actual recent articles from these URLs.
-    2. ANALYSIS: Identify what's missing in their coverage (e.g., lack of depth, missing TSC updates, no expert analysis).
-    3. STRATEGY: Suggest specific improvements (e.g., "Add a detailed breakdown of the new TSC salary scales which they missed").
-    4. OUTPUT: Provide the result in the specified JSON format.`;
+  const prompt = `Search latest from: ${competitorList}. 3 topics. Strategy.`;
 
   try {
     const response = await withRetry(() => ai.models.generateContent({
@@ -440,6 +470,7 @@ export async function getCompetitorAlerts(competitors: { name: string; url: stri
       config: {
         tools: [{ googleSearch: {} }],
         responseMimeType: "application/json",
+        maxOutputTokens: optimization.maxUtilityTokens,
         responseSchema: {
           type: Type.ARRAY,
           items: {
@@ -472,23 +503,13 @@ export async function getCompetitorAlerts(competitors: { name: string; url: stri
   }
 }
 
-export async function generateArticleFromUrl(url: string, personaInstructions?: string, optimization: "quality" | "balanced" | "cost" = "quality") {
-  const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+export async function generateArticleFromUrl(url: string, personaInstructions?: string, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
+  const model = optimization.level === "quality" ? "gemini-3.1-pro-preview" : "gemini-3-flash-preview";
 
-  const baseInstructions = personaInstructions || `HUMAN-LIKE WRITING: Use a natural, engaging, and authoritative tone. Avoid common AI patterns. Write like a professional Kenyan journalist.`;
+  const baseInstructions = personaInstructions || `Professional Kenyan journalist style. No AI traces.`;
 
-  const prompt = `Research the content at this URL: ${url}. 
-  Rewrite it into a completely new, comprehensive, SEO-optimized, and 100% unique article suitable for Kenyan education blogs.
-  
-  CRITICAL INSTRUCTIONS:
-  1. ${baseInstructions}
-  2. JOURNALISTIC FORMATTING: Use short paragraphs (2-3 sentences max). Use clear, descriptive H2 and H3 headings. Start with a strong lead paragraph.
-  3. NO AI TRACES: Ensure the content passes AI detection with >95% human score.
-  4. PLAGIARISM FREE: Do not copy sentences. Rephrase everything while maintaining facts.
-  5. EXTERNAL LINKS: Include natural, helpful external links to: teacher.co.ke, education.co.ke, teacher.ac.
-  6. METADATA: Suggest 3-5 relevant categories and 5-10 tags.
-  7. IMAGES: Provide EXACTLY 3 image suggestions (one AI, one Search, one Screenshot) with detailed descriptions and prompts.
-  8. CONTENT: Do NOT include the title in the 'content' field. The title should only be in the 'title' field.`;
+  const prompt = `Rewrite URL: ${url}. 
+  RULES: ${baseInstructions}. Short paras. H2/H3. Links: teacher.co.ke. 3 image prompts. JSON format.`;
 
   const response = await withRetry(() => ai.models.generateContent({
     model,
@@ -496,6 +517,7 @@ export async function generateArticleFromUrl(url: string, personaInstructions?: 
     config: {
       tools: [{ urlContext: {} }],
       responseMimeType: "application/json",
+      maxOutputTokens: optimization.maxArticleTokens,
       responseSchema: {
         type: Type.OBJECT,
         properties: {
@@ -540,43 +562,49 @@ export async function generateArticleFromUrl(url: string, personaInstructions?: 
   return JSON.parse(cleanText);
 }
 
-export async function analyzeCompetitorGap(siteUrl: string, competitors: string[], optimization: "quality" | "balanced" | "cost" = "quality") {
-  const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+export async function analyzeCompetitorGap(siteUrl: string, competitors: string[], optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
+  const model = optimization.autoFlashForUtilities ? "gemini-3-flash-preview" : (optimization.level === "quality" ? "gemini-3.1-pro-preview" : "gemini-3-flash-preview");
 
-  const prompt = `Analyze the content gap between ${siteUrl} and the following competitors: ${competitors.join(", ")}.
-  Identify key topics they cover that ${siteUrl} is missing.`;
+  const prompt = `Gap analysis: ${siteUrl} vs ${competitors.join(", ")}. Missing topics.`;
 
-  const response = await withRetry(() => ai.models.generateContent({
-    model,
-    contents: prompt,
-    config: {
-      tools: [{ googleSearch: {} }],
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.ARRAY,
-        items: { type: Type.STRING },
+  try {
+    const response = await withRetry(() => ai.models.generateContent({
+      model,
+      contents: prompt,
+      config: {
+        tools: [{ googleSearch: {} }],
+        responseMimeType: "application/json",
+        maxOutputTokens: optimization.maxUtilityTokens,
+        responseSchema: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+        },
       },
-    },
-  }));
+    }));
 
-  await logApiUsage(model, response);
+    await logApiUsage(model, response);
 
-  const text = response.text;
-  if (!text) throw new Error("No gaps found");
-  const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
-  return JSON.parse(cleanText);
+    const text = response.text;
+    if (!text) throw new Error("No gaps found");
+    const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
+    return JSON.parse(cleanText);
+  } catch (error) {
+    console.error("Gemini Competitor Gap Analysis Error:", error);
+    return [];
+  }
 }
 
-export async function getPerformanceInsights(siteId: string, optimization: "quality" | "balanced" | "cost" = "quality") {
-  const model = optimization === "cost" ? "gemini-3-flash-preview" : "gemini-3.1-pro-preview";
+export async function getPerformanceInsights(siteId: string, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
+  const model = optimization.autoFlashForUtilities ? "gemini-3-flash-preview" : (optimization.level === "quality" ? "gemini-3.1-pro-preview" : "gemini-3-flash-preview");
 
-  const prompt = `Analyze performance metrics for site ${siteId} and provide actionable insights to improve views and clicks.`;
+  const prompt = `Insights for site ${siteId}. Actionable views/clicks recommendations.`;
 
   const response = await withRetry(() => ai.models.generateContent({
     model,
     contents: prompt,
     config: {
       responseMimeType: "application/json",
+      maxOutputTokens: optimization.maxUtilityTokens,
       responseSchema: {
         type: Type.OBJECT,
         properties: {

@@ -1,20 +1,32 @@
 import React, { useState, useEffect } from "react";
-import { collection, query, orderBy, limit, onSnapshot } from "firebase/firestore";
-import { db, handleFirestoreError, OperationType } from "../lib/firebase";
+import { collection, query, orderBy, limit, onSnapshot, where } from "firebase/firestore";
+import { db, auth, handleFirestoreError, OperationType } from "../lib/firebase";
 import { ApiUsage } from "../types";
 import { Activity, Search, Filter, Calendar, BarChart3, TrendingUp, DollarSign } from "lucide-react";
 
-export default function ApiUsageView() {
+export default function ApiUsageView({ isSuperAdmin = false }: { isSuperAdmin?: boolean }) {
   const [usage, setUsage] = useState<ApiUsage[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState("");
 
   useEffect(() => {
-    const q = query(
+    const user = auth.currentUser;
+    if (!user) return;
+
+    let q = query(
       collection(db, "api_usage"),
       orderBy("timestamp", "desc"),
       limit(100)
     );
+
+    if (!isSuperAdmin) {
+      q = query(
+        collection(db, "api_usage"),
+        where("userId", "==", user.uid),
+        orderBy("timestamp", "desc"),
+        limit(100)
+      );
+    }
 
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const usageData = snapshot.docs.map(doc => ({

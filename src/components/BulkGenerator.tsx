@@ -25,16 +25,17 @@ import {
   limit
 } from "firebase/firestore";
 import { db, auth, handleFirestoreError, OperationType } from "../lib/firebase";
-import { BulkJob, Persona, ArticleDraft, ArticleVersion } from "../types";
+import { BulkJob, Persona, ArticleDraft, ArticleVersion, ApiOptimizationSettings } from "../types";
 import { logActivity } from "../lib/activity";
 import { generateEducationArticle } from "../lib/gemini";
 
 interface BulkGeneratorProps {
   isSuperAdmin: boolean;
   personas: Persona[];
+  optimization?: ApiOptimizationSettings;
 }
 
-export default function BulkGenerator({ isSuperAdmin, personas }: BulkGeneratorProps) {
+export default function BulkGenerator({ isSuperAdmin, personas, optimization }: BulkGeneratorProps) {
   const [jobs, setJobs] = useState<BulkJob[]>([]);
   const [isAdding, setIsAdding] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -127,7 +128,7 @@ export default function BulkGenerator({ isSuperAdmin, personas }: BulkGeneratorP
           }
 
           // Generate Article
-          const article = await generateEducationArticle(topic, personaInstructions);
+          const article = await generateEducationArticle(topic, personaInstructions, optimization);
           
           if (article) {
             const draftId = `draft_${Date.now()}_${i}`;

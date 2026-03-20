@@ -18,7 +18,8 @@ import {
   History,
   Activity,
   Download,
-  Upload
+  Upload,
+  HelpCircle
 } from "lucide-react";
 import { 
   onAuthStateChanged, 
@@ -52,6 +53,7 @@ import ActivityLogView from "./components/ActivityLogView";
 import ApiUsageView from "./components/ApiUsageView";
 import PersonaManagement from "./components/PersonaManagement";
 import BulkGenerator from "./components/BulkGenerator";
+import Help from "./components/Help";
 import { ArticleDraft, WPSettings, TeamMember, AppUser, ArticleVersion, WPSite, Persona } from "./types";
 import { logActivity } from "./lib/activity";
 
@@ -112,7 +114,7 @@ export default function App() {
   const [appUser, setAppUser] = useState<AppUser | null>(null);
   const [isAuthReady, setIsAuthReady] = useState(false);
   const [activeTab, setActiveTab] = useState<
-    "dashboard" | "settings" | "editor" | "calendar" | "competitors" | "team" | "analytics" | "activity" | "usage" | "personas" | "bulk"
+    "dashboard" | "settings" | "editor" | "calendar" | "competitors" | "team" | "analytics" | "activity" | "usage" | "personas" | "bulk" | "help"
   >("dashboard");
   const [drafts, setDrafts] = useState<ArticleDraft[]>([]);
   const [personas, setPersonas] = useState<Persona[]>([]);
@@ -283,7 +285,9 @@ export default function App() {
     // Sync Sites (Shared Collection)
     const sitesQuery = isSuperAdmin
       ? query(collection(db, "sites"))
-      : query(collection(db, "sites")); // Rules will handle filtering
+      : (appUser.allowedSiteIds && appUser.allowedSiteIds.length > 0)
+        ? query(collection(db, "sites"), where("id", "in", appUser.allowedSiteIds))
+        : query(collection(db, "sites"), where("id", "==", "none")); // Fallback for no sites
     
     const unsubscribeSites = onSnapshot(sitesQuery, (snap) => {
       const sites = snap.docs.map(doc => doc.data() as WPSite);
@@ -576,6 +580,15 @@ export default function App() {
           )}
 
           <button
+            onClick={() => setActiveTab("help")}
+            title="Help"
+            className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${activeTab === "help" ? "bg-emerald-500/10 text-emerald-400" : "hover:bg-slate-800 text-slate-300"} ${isSidebarCollapsed ? "justify-center" : ""}`}
+          >
+            <HelpCircle className="w-5 h-5 shrink-0" />
+            {!isSidebarCollapsed && <span className="font-medium">Help</span>}
+          </button>
+
+          <button
             onClick={() => setActiveTab("settings")}
             title="Settings"
             className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${activeTab === "settings" ? "bg-emerald-500/10 text-emerald-400" : "hover:bg-slate-800 text-slate-300"} ${isSidebarCollapsed ? "justify-center" : ""}`}
@@ -632,7 +645,7 @@ export default function App() {
             onEdit={handleEditDraft}
             competitors={settings.competitors}
             isSuperAdmin={isSuperAdmin}
-            optimization={settings.apiOptimization}
+            optimization={settings.apiOptimizationSettings}
           />
         )}
         {activeTab === "calendar" && (
@@ -642,7 +655,10 @@ export default function App() {
           <Settings settings={settings} onSave={saveSettings} isSuperAdmin={isSuperAdmin} />
         )}
         {activeTab === "competitors" && (
-          <CompetitorGapAnalysis siteUrl={settings.sites[0]?.wpUrl || ""} />
+          <CompetitorGapAnalysis 
+            siteUrl={settings.sites[0]?.wpUrl || ""} 
+            optimization={settings.apiOptimizationSettings}
+          />
         )}
         {activeTab === "team" && (
           <TeamCollaboration 
@@ -714,19 +730,29 @@ export default function App() {
           />
         )}
         {activeTab === "analytics" && (
-          <PerformanceAnalytics siteId={settings.sites[0]?.id || ""} />
+          <PerformanceAnalytics 
+            siteId={settings.sites[0]?.id || ""} 
+            optimization={settings.apiOptimizationSettings}
+          />
         )}
         {activeTab === "activity" && isSuperAdmin && (
-          <ActivityLogView />
+          <ActivityLogView isSuperAdmin={isSuperAdmin} />
         )}
         {activeTab === "usage" && isSuperAdmin && (
-          <ApiUsageView />
+          <ApiUsageView isSuperAdmin={isSuperAdmin} />
         )}
         {activeTab === "personas" && (
           <PersonaManagement isSuperAdmin={isSuperAdmin} />
         )}
         {activeTab === "bulk" && (
-          <BulkGenerator isSuperAdmin={isSuperAdmin} personas={personas} />
+          <BulkGenerator 
+            isSuperAdmin={isSuperAdmin} 
+            personas={personas} 
+            optimization={settings.apiOptimizationSettings}
+          />
+        )}
+        {activeTab === "help" && (
+          <Help />
         )}
         {activeTab === "editor" && editingDraft && (
           <ArticleEditor

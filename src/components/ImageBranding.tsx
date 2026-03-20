@@ -21,6 +21,7 @@ export default function ImageBranding({ imageUrl, brandAssets, onBranded }: Imag
   const [isProcessing, setIsProcessing] = useState(false);
   const [textOverlay, setTextOverlay] = useState("");
   const [position, setPosition] = useState<"bottom" | "top" | "center">("bottom");
+  const [brandedResult, setBrandedResult] = useState<string | null>(null);
 
   const processImage = async () => {
     if (!canvasRef.current) return;
@@ -36,7 +37,13 @@ export default function ImageBranding({ imageUrl, brandAssets, onBranded }: Imag
 
     await new Promise((resolve) => {
       img.onload = resolve;
+      img.onerror = resolve;
     });
+
+    if (!img.complete || img.naturalWidth === 0) {
+      setIsProcessing(false);
+      return;
+    }
 
     // Set canvas size to image size
     canvas.width = img.width;
@@ -87,7 +94,7 @@ export default function ImageBranding({ imageUrl, brandAssets, onBranded }: Imag
     }
 
     const brandedUrl = canvas.toDataURL("image/jpeg", 0.9);
-    onBranded(brandedUrl);
+    setBrandedResult(brandedUrl);
     setIsProcessing(false);
   };
 
@@ -135,11 +142,24 @@ export default function ImageBranding({ imageUrl, brandAssets, onBranded }: Imag
         </div>
       </div>
 
-      <div className="flex items-center gap-2 p-3 bg-emerald-50 rounded-xl border border-emerald-100">
-        <Check className="w-4 h-4 text-emerald-500" />
-        <p className="text-[10px] text-emerald-700 font-medium">
-          Branding applied automatically based on your assets in Settings.
-        </p>
+      <div className="flex items-center justify-between p-3 bg-emerald-50 rounded-xl border border-emerald-100">
+        <div className="flex items-center gap-2">
+          <Check className="w-4 h-4 text-emerald-500" />
+          <p className="text-[10px] text-emerald-700 font-medium">
+            Preview branding based on your assets in Settings.
+          </p>
+        </div>
+        <button
+          onClick={() => {
+            if (brandedResult) {
+              onBranded(brandedResult);
+            }
+          }}
+          disabled={!brandedResult || isProcessing}
+          className="bg-emerald-600 text-white px-4 py-1.5 rounded-lg text-xs font-bold hover:bg-emerald-700 disabled:opacity-50 transition-colors"
+        >
+          Apply Branding
+        </button>
       </div>
     </div>
   );

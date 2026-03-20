@@ -1,15 +1,16 @@
 import { useState } from "react";
 import { BarChart3, Loader2 } from "lucide-react";
 import { getPerformanceInsights } from "../lib/gemini";
+import { ApiOptimizationSettings } from "../types";
 
-export default function PerformanceAnalytics({ siteId }: { siteId: string }) {
+export default function PerformanceAnalytics({ siteId, optimization }: { siteId: string, optimization?: ApiOptimizationSettings }) {
   const [insights, setInsights] = useState<any>(null);
   const [isGenerating, setIsGenerating] = useState(false);
 
   const handleAnalyze = async () => {
     setIsGenerating(true);
     try {
-      const result = await getPerformanceInsights(siteId);
+      const result = await getPerformanceInsights(siteId, optimization);
       setInsights(result);
     } catch (err) {
       console.error("Failed to get insights", err);

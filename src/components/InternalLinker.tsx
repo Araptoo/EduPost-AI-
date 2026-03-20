@@ -1,16 +1,18 @@
 import { useState } from "react";
 import { Sparkles, Loader2, Link } from "lucide-react";
 import { generateInternalLinkSuggestions } from "../lib/gemini";
-import { ArticleDraft } from "../types";
+import { ArticleDraft, ApiOptimizationSettings } from "../types";
 
 export default function InternalLinker({ 
   article, 
   allDrafts, 
-  onInsertLink 
+  onInsertLink,
+  optimization
 }: { 
   article: { title: string; content: string }; 
   allDrafts: ArticleDraft[]; 
   onInsertLink: (text: string, url: string) => void;
+  optimization?: ApiOptimizationSettings;
 }) {
   const [suggestions, setSuggestions] = useState<any[]>([]);
   const [isGenerating, setIsGenerating] = useState(false);
@@ -25,7 +27,7 @@ export default function InternalLinker({
           return { title: activeVersion?.title || "Untitled", url: d.publishedUrl! };
         });
       
-      const result = await generateInternalLinkSuggestions(article, allArticles);
+      const result = await generateInternalLinkSuggestions(article, allArticles, optimization);
       setSuggestions(result);
     } catch (err) {
       console.error("Failed to generate internal links", err);

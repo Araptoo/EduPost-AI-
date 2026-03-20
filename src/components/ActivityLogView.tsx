@@ -1,20 +1,32 @@
 import React, { useState, useEffect } from "react";
-import { collection, query, orderBy, limit, onSnapshot } from "firebase/firestore";
-import { db, handleFirestoreError, OperationType } from "../lib/firebase";
+import { collection, query, orderBy, limit, onSnapshot, where } from "firebase/firestore";
+import { db, auth, handleFirestoreError, OperationType } from "../lib/firebase";
 import { ActivityLog } from "../types";
 import { History, Search, Filter, Calendar } from "lucide-react";
 
-export default function ActivityLogView() {
+export default function ActivityLogView({ isSuperAdmin = false }: { isSuperAdmin?: boolean }) {
   const [logs, setLogs] = useState<ActivityLog[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchTerm, setSearchTerm] = useState("");
 
   useEffect(() => {
-    const q = query(
+    const user = auth.currentUser;
+    if (!user) return;
+
+    let q = query(
       collection(db, "activity_logs"),
       orderBy("timestamp", "desc"),
       limit(100)
     );
+
+    if (!isSuperAdmin) {
+      q = query(
+        collection(db, "activity_logs"),
+        where("userId", "==", user.uid),
+        orderBy("timestamp", "desc"),
+        limit(100)
+      );
+    }
 
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const logsData = snapshot.docs.map(doc => ({

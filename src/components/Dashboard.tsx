@@ -17,9 +17,9 @@ import {
   Calendar,
   Bell
 } from "lucide-react";
-import { ArticleDraft, TrendingTopic, Competitor } from "../types";
+import { ArticleDraft, TrendingTopic, Competitor, ApiOptimizationSettings } from "../types";
 import { generateEducationArticle, getTrendingTopics, generateArticleFromUrl, getCompetitorAlerts } from "../lib/gemini";
-import { doc, setDoc } from "firebase/firestore";
+import { doc, setDoc, getDoc } from "firebase/firestore";
 import { auth, db, handleFirestoreError, OperationType } from "../lib/firebase";
 
 export default function Dashboard({
@@ -28,14 +28,14 @@ export default function Dashboard({
   onEdit,
   competitors = [],
   isSuperAdmin = false,
-  optimization = "balanced",
+  optimization,
 }: {
   drafts: ArticleDraft[];
   setDrafts: (d: ArticleDraft[]) => void;
   onEdit: (d: ArticleDraft) => void;
   competitors?: Competitor[];
   isSuperAdmin?: boolean;
-  optimization?: "quality" | "balanced" | "cost";
+  optimization?: ApiOptimizationSettings;
 }) {
   const [topic, setTopic] = useState("");
   const [url, setUrl] = useState("");
@@ -53,22 +53,64 @@ export default function Dashboard({
   const [showFilters, setShowFilters] = useState(false);
   const [competitorAlerts, setCompetitorAlerts] = useState<any[]>([]);
   const [isLoadingAlerts, setIsLoadingAlerts] = useState(false);
+  const [alertsError, setAlertsError] = useState("");
 
   useEffect(() => {
-    fetchTrending();
-    if (competitors && competitors.length > 0) {
-      fetchCompetitorAlerts();
-    }
+    loadCachedData();
   }, [competitors]);
+
+  const loadCachedData = async () => {
+    if (!auth.currentUser) return;
+
+    // Load Trending Cache
+    const trendingRef = doc(db, "cache", "trending");
+    const trendingSnap = await getDoc(trendingRef);
+    if (trendingSnap.exists()) {
+      const data = trendingSnap.data();
+      // Cache valid for 12 hours
+      if (Date.now() - data.timestamp < 12 * 60 * 60 * 1000) {
+        setTrending(data.topics);
+      } else {
+        fetchTrending();
+      }
+    } else {
+      fetchTrending();
+    }
+
+    // Load Alerts Cache
+    if (competitors && competitors.length > 0) {
+      const alertsRef = doc(db, "cache", "alerts");
+      const alertsSnap = await getDoc(alertsRef);
+      if (alertsSnap.exists()) {
+        const data = alertsSnap.data();
+        // Cache valid for 6 hours
+        if (Date.now() - data.timestamp < 6 * 60 * 60 * 1000) {
+          setCompetitorAlerts(data.alerts);
+        } else {
+          fetchCompetitorAlerts();
+        }
+      } else {
+        fetchCompetitorAlerts();
+      }
+    }
+  };
 
   const fetchCompetitorAlerts = async () => {
     if (!competitors || competitors.length === 0) return;
     setIsLoadingAlerts(true);
+    setAlertsError("");
     try {
       const alerts = await getCompetitorAlerts(competitors, optimization);
       setCompetitorAlerts(alerts);
+      
+      // Save to cache
+      await setDoc(doc(db, "cache", "alerts"), {
+        alerts,
+        timestamp: Date.now()
+      });
     } catch (err) {
       console.error("Failed to fetch competitor alerts", err);
+      setAlertsError("Failed to load competitor alerts. API quota might be exceeded.");
     } finally {
       setIsLoadingAlerts(false);
     }
@@ -79,6 +121,12 @@ export default function Dashboard({
     try {
       const data = await getTrendingTopics(trendingFilters, optimization);
       setTrending(data);
+
+      // Save to cache
+      await setDoc(doc(db, "cache", "trending"), {
+        topics: data,
+        timestamp: Date.now()
+      });
     } catch (err) {
       console.error("Failed to fetch trending topics", err);
     } finally {
@@ -92,10 +140,10 @@ export default function Dashboard({
     try {
       let result;
       if (genMode === "topic") {
-        result = await generateEducationArticle(topic, optimization);
+        result = await generateEducationArticle(topic, undefined, optimization);
       } else {
         if (!url) throw new Error("Please enter a valid URL");
-        result = await generateArticleFromUrl(url, optimization);
+        result = await generateArticleFromUrl(url, undefined, optimization);
       }
 
       const versionId = crypto.randomUUID();
@@ -271,6 +319,12 @@ export default function Dashboard({
                     <RefreshCw className={`w-4 h-4 text-slate-400 ${isLoadingAlerts ? "animate-spin" : ""}`} />
                   </button>
                 </div>
+
+                {alertsError && (
+                  <div className="mb-4 p-3 bg-red-50 border border-red-100 rounded-xl">
+                    <p className="text-xs text-red-600 font-medium">{alertsError}</p>
+                  </div>
+                )}
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   {isLoadingAlerts ? (

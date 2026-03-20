@@ -160,7 +160,7 @@ export default function ArticleEditor({
       const variation = await generateArticleVariation({
         title: activeVersion.title,
         content: activeVersion.content,
-      }, personaInstructions || settings.brandVoice, settings.apiOptimization);
+      }, personaInstructions || settings.brandVoice, settings.apiOptimizationSettings);
       
       const newVersion: ArticleVersion = {
         id: crypto.randomUUID(),
@@ -192,7 +192,7 @@ export default function ArticleEditor({
       const snippets = await generateSocialMediaSnippets({
         title: activeVersion.title,
         content: activeVersion.content,
-      }, settings.apiOptimization);
+      }, settings.apiOptimizationSettings);
       setLocalDraft({ ...localDraft, socialMediaSnippets: snippets });
     } catch (err: any) {
       setPublishError("Failed to generate snippets: " + err.message);
@@ -228,7 +228,7 @@ export default function ArticleEditor({
     setIsTweakingTitle(true);
     setSuggestedTitles([]);
     try {
-      const titles = await tweakSEOTitle(activeVersion.title, activeVersion.content, settings.apiOptimization);
+      const titles = await tweakSEOTitle(activeVersion.title, activeVersion.content, settings.apiOptimizationSettings);
       setSuggestedTitles(titles);
     } catch (err: any) {
       setPublishError("Failed to tweak title: " + err.message);
@@ -985,7 +985,11 @@ export default function ArticleEditor({
             </div>
 
             {/* SEO Suite */}
-            <SEOSuite title={activeVersion.title} content={activeVersion.content} />
+            <SEOSuite 
+              title={activeVersion.title} 
+              content={activeVersion.content} 
+              optimization={settings.apiOptimizationSettings}
+            />
 
             {/* Internal Linker */}
             <InternalLinker 
@@ -1012,6 +1016,7 @@ export default function ArticleEditor({
                   updateActiveVersion({ content: activeVersion.content + "\n\n" + linkHtml });
                 }
               }}
+              optimization={settings.apiOptimizationSettings}
             />
 
             {/* Social Media Snippets */}
@@ -1052,11 +1057,12 @@ export default function ArticleEditor({
             <div className="p-6">
               <ImageBranding 
                 imageUrl={localDraft.imageSuggestions[brandingImageIndex].url!} 
-                brandAssets={settings.brandAssets}
+                brandAssets={settings.sites.find(s => s.id === localDraft.targetSiteId)?.brandAssets || settings.brandAssets}
                 onBranded={(brandedUrl) => {
                   const newSuggestions = [...localDraft.imageSuggestions];
                   newSuggestions[brandingImageIndex] = { ...newSuggestions[brandingImageIndex], url: brandedUrl };
                   setLocalDraft({ ...localDraft, imageSuggestions: newSuggestions });
+                  setBrandingImageIndex(null);
                 }}
               />
             </div>

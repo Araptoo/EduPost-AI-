@@ -1,15 +1,16 @@
 import { useState } from "react";
 import { Sparkles, Loader2, CheckCircle2 } from "lucide-react";
 import { generateSEOAnalysis } from "../lib/gemini";
+import { ApiOptimizationSettings } from "../types";
 
-export default function SEOSuite({ title, content }: { title: string; content: string }) {
+export default function SEOSuite({ title, content, optimization }: { title: string; content: string; optimization?: ApiOptimizationSettings }) {
   const [analysis, setAnalysis] = useState<any>(null);
   const [isGenerating, setIsGenerating] = useState(false);
 
   const handleGenerate = async () => {
     setIsGenerating(true);
     try {
-      const result = await generateSEOAnalysis({ title, content });
+      const result = await generateSEOAnalysis({ title, content }, optimization);
       setAnalysis(result);
     } catch (err) {
       console.error("Failed to generate SEO analysis", err);

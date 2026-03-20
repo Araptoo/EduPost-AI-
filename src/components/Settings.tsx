@@ -24,9 +24,10 @@ import {
   Bell
 } from "lucide-react";
 import { GoogleAuthProvider, signInWithPopup } from "firebase/auth";
-import { WPSettings, WPSite, SocialMediaConfig, BackupSettings, BrandAssets, Competitor } from "../types";
+import { WPSettings, WPSite, SocialMediaConfig, BackupSettings, BrandAssets, Competitor, ApiOptimizationSettings } from "../types";
+import UsageBillingView from "./UsageBillingView";
 import { auth, db, handleFirestoreError, OperationType } from "../lib/firebase";
-import { doc, getDocs, collection, query, where } from "firebase/firestore";
+import { collection, query, where, getDocs } from "firebase/firestore";
 
 export default function Settings({
   settings,
@@ -40,12 +41,51 @@ export default function Settings({
   const [sites, setSites] = useState<WPSite[]>(settings.sites || []);
   const [brandVoice, setBrandVoice] = useState<string>(settings.brandVoice || "");
   const [apiOptimization, setApiOptimization] = useState<"quality" | "balanced" | "cost">(settings.apiOptimization || "balanced");
+  const [optSettings, setOptSettings] = useState<ApiOptimizationSettings>(settings.apiOptimizationSettings || {
+    level: settings.apiOptimization || "balanced",
+    dailyTokenBudget: 0,
+    autoFlashForUtilities: true,
+    enableCaching: true,
+    maxArticleTokens: 1500,
+    maxUtilityTokens: 300,
+    contextLimit: 2000
+  });
   const [socialMedia, setSocialMedia] = useState<SocialMediaConfig>(settings.socialMedia || {});
   const [backup, setBackup] = useState<BackupSettings>(settings.backup || { autoBackup: false, googleDriveEnabled: false });
   const [brandAssets, setBrandAssets] = useState<BrandAssets>(settings.brandAssets || { primaryColor: "#10b981", fontFamily: "sans-serif", borderStyle: "none" });
   const [competitors, setCompetitors] = useState<Competitor[]>(settings.competitors || []);
-  const [activeTab, setActiveTab] = useState<"general" | "sites" | "branding" | "social" | "data" | "competitors">("general");
+  const [activeTab, setActiveTab] = useState<"general" | "ai" | "branding" | "sites" | "social" | "data" | "competitors" | "usage">("general");
   const [saved, setSaved] = useState(false);
+  const [selectedBrandSiteId, setSelectedBrandSiteId] = useState<string>("global");
+
+  const currentBrandAssets = selectedBrandSiteId === "global" 
+    ? brandAssets 
+    : (sites.find(s => s.id === selectedBrandSiteId)?.brandAssets || { primaryColor: "#10b981", fontFamily: "sans-serif", borderStyle: "none" });
+
+  const handleUpdateBrandAssets = (updates: Partial<BrandAssets>) => {
+    if (selectedBrandSiteId === "global") {
+      setBrandAssets({ ...brandAssets, ...updates });
+    } else {
+      setSites(sites.map(s => s.id === selectedBrandSiteId ? { ...s, brandAssets: { ...(s.brandAssets || { primaryColor: "#10b981", fontFamily: "sans-serif", borderStyle: "none" }), ...updates } } : s));
+    }
+  };
+
+  const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+
+    if (file.size > 1024 * 1024) { // 1MB limit
+      alert("Logo file size must be less than 1MB.");
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = (event) => {
+      const base64 = event.target?.result as string;
+      handleUpdateBrandAssets({ logoUrl: base64 });
+    };
+    reader.readAsDataURL(file);
+  };
 
   const handleAddSite = () => {
     const newSite: WPSite = {
@@ -91,6 +131,7 @@ export default function Settings({
         sites, 
         brandVoice, 
         apiOptimization, 
+        apiOptimizationSettings: optSettings,
         socialMedia, 
         backup,
         brandAssets,
@@ -286,10 +327,10 @@ export default function Settings({
       </div>
 
       <div className="flex items-center gap-1 mb-8 bg-slate-100 p-1 rounded-xl w-fit overflow-x-auto max-w-full">
-        {(["general", "branding", "sites", "social", "data", "competitors"] as const).map((tab) => (
+        {(["general", "ai", "branding", "sites", "social", "data", "competitors", "usage"] as const).map((tab) => (
           <button
             key={tab}
-            onClick={() => setActiveTab(tab)}
+            onClick={() => setActiveTab(tab as any)}
             className={`px-4 py-2 rounded-lg text-[10px] font-bold uppercase tracking-widest transition-all whitespace-nowrap ${activeTab === tab ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-700"}`}
           >
             {tab}
@@ -318,50 +359,6 @@ export default function Settings({
                   placeholder="Describe your brand voice (e.g., professional, witty, educational, authoritative)..."
                 />
               </div>
-
-              <div className="space-y-4">
-                <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">API Usage Optimization</label>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                  <button
-                    onClick={() => setApiOptimization("quality")}
-                    className={`p-4 rounded-2xl border-2 transition-all text-left ${apiOptimization === "quality" ? "border-emerald-500 bg-emerald-50" : "border-slate-100 hover:border-slate-200"}`}
-                  >
-                    <div className="flex items-center gap-2 mb-2">
-                      <ShieldCheck className={`w-5 h-5 ${apiOptimization === "quality" ? "text-emerald-500" : "text-slate-400"}`} />
-                      <span className="font-bold text-sm">Quality First</span>
-                    </div>
-                    <p className="text-[10px] text-slate-500 leading-relaxed">
-                      Uses Gemini 1.5 Pro for maximum accuracy and depth.
-                    </p>
-                  </button>
-                  
-                  <button
-                    onClick={() => setApiOptimization("balanced")}
-                    className={`p-4 rounded-2xl border-2 transition-all text-left ${apiOptimization === "balanced" ? "border-blue-500 bg-blue-50" : "border-slate-100 hover:border-slate-200"}`}
-                  >
-                    <div className="flex items-center gap-2 mb-2">
-                      <Zap className={`w-5 h-5 ${apiOptimization === "balanced" ? "text-blue-500" : "text-slate-400"}`} />
-                      <span className="font-bold text-sm">Balanced</span>
-                    </div>
-                    <p className="text-[10px] text-slate-500 leading-relaxed">
-                      Optimized for speed and quality.
-                    </p>
-                  </button>
-
-                  <button
-                    onClick={() => setApiOptimization("cost")}
-                    className={`p-4 rounded-2xl border-2 transition-all text-left ${apiOptimization === "cost" ? "border-amber-500 bg-amber-50" : "border-slate-100 hover:border-slate-200"}`}
-                  >
-                    <div className="flex items-center gap-2 mb-2">
-                      <Coins className={`w-5 h-5 ${apiOptimization === "cost" ? "text-amber-500" : "text-slate-400"}`} />
-                      <span className="font-bold text-sm">Cost Saver</span>
-                    </div>
-                    <p className="text-[10px] text-slate-500 leading-relaxed">
-                      Uses Gemini 1.5 Flash for all tasks.
-                    </p>
-                  </button>
-                </div>
-              </div>
             </div>
           </div>
 
@@ -384,6 +381,157 @@ export default function Settings({
         </div>
       )}
 
+      {activeTab === "ai" && (
+        <div className="space-y-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
+          <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
+            <div className="flex items-center gap-2 mb-6">
+              <div className="w-8 h-8 rounded-lg bg-amber-100 flex items-center justify-center">
+                <Zap className="w-4 h-4 text-amber-600" />
+              </div>
+              <h3 className="font-bold text-slate-900">AI Optimization Pipeline</h3>
+            </div>
+
+            <div className="space-y-8">
+              <div className="space-y-4">
+                <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Optimization Strategy</label>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                  <button
+                    onClick={() => setOptSettings({ ...optSettings, level: "quality" })}
+                    className={`p-4 rounded-2xl border-2 transition-all text-left ${optSettings.level === "quality" ? "border-emerald-500 bg-emerald-50" : "border-slate-100 hover:border-slate-200"}`}
+                  >
+                    <div className="flex items-center gap-2 mb-2">
+                      <ShieldCheck className={`w-5 h-5 ${optSettings.level === "quality" ? "text-emerald-500" : "text-slate-400"}`} />
+                      <span className="font-bold text-sm">Quality First</span>
+                    </div>
+                    <p className="text-[10px] text-slate-500 leading-relaxed">
+                      Uses Gemini 1.5 Pro for maximum accuracy.
+                    </p>
+                  </button>
+                  
+                  <button
+                    onClick={() => setOptSettings({ ...optSettings, level: "balanced" })}
+                    className={`p-4 rounded-2xl border-2 transition-all text-left ${optSettings.level === "balanced" ? "border-blue-500 bg-blue-50" : "border-slate-100 hover:border-slate-200"}`}
+                  >
+                    <div className="flex items-center gap-2 mb-2">
+                      <Zap className={`w-5 h-5 ${optSettings.level === "balanced" ? "text-blue-500" : "text-slate-400"}`} />
+                      <span className="font-bold text-sm">Balanced</span>
+                    </div>
+                    <p className="text-[10px] text-slate-500 leading-relaxed">
+                      Mixed model usage for speed and cost.
+                    </p>
+                  </button>
+
+                  <button
+                    onClick={() => setOptSettings({ ...optSettings, level: "cost" })}
+                    className={`p-4 rounded-2xl border-2 transition-all text-left ${optSettings.level === "cost" ? "border-amber-500 bg-amber-50" : "border-slate-100 hover:border-slate-200"}`}
+                  >
+                    <div className="flex items-center gap-2 mb-2">
+                      <Coins className={`w-5 h-5 ${optSettings.level === "cost" ? "text-amber-500" : "text-slate-400"}`} />
+                      <span className="font-bold text-sm">Cost Saver</span>
+                    </div>
+                    <p className="text-[10px] text-slate-500 leading-relaxed">
+                      Uses Gemini 1.5 Flash for everything.
+                    </p>
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+                <div className="space-y-4">
+                  <div className="flex items-center justify-between p-4 bg-slate-50 rounded-xl border border-slate-100">
+                    <div>
+                      <p className="font-bold text-slate-900 text-sm">Auto-Flash for Utilities</p>
+                      <p className="text-[10px] text-slate-500">Force Flash for SEO, tags, and research</p>
+                    </div>
+                    <button 
+                      onClick={() => setOptSettings({...optSettings, autoFlashForUtilities: !optSettings.autoFlashForUtilities})}
+                      className={`w-10 h-5 rounded-full relative transition-all ${optSettings.autoFlashForUtilities ? "bg-emerald-500" : "bg-slate-300"}`}
+                    >
+                      <div className={`absolute top-1 w-3 h-3 bg-white rounded-full transition-all ${optSettings.autoFlashForUtilities ? "right-1" : "left-1"}`} />
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between p-4 bg-slate-50 rounded-xl border border-slate-100">
+                    <div>
+                      <p className="font-bold text-slate-900 text-sm">Response Caching</p>
+                      <p className="text-[10px] text-slate-500">Cache results to avoid duplicate calls</p>
+                    </div>
+                    <button 
+                      onClick={() => setOptSettings({...optSettings, enableCaching: !optSettings.enableCaching})}
+                      className={`w-10 h-5 rounded-full relative transition-all ${optSettings.enableCaching ? "bg-emerald-500" : "bg-slate-300"}`}
+                    >
+                      <div className={`absolute top-1 w-3 h-3 bg-white rounded-full transition-all ${optSettings.enableCaching ? "right-1" : "left-1"}`} />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-4">
+                  <div className="space-y-2">
+                    <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Daily Token Budget</label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        value={optSettings.dailyTokenBudget}
+                        onChange={(e) => setOptSettings({ ...optSettings, dailyTokenBudget: parseInt(e.target.value) || 0 })}
+                        className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm outline-none"
+                        placeholder="0 for unlimited"
+                      />
+                      <span className="text-[10px] text-slate-400 font-bold">TOKENS</span>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Context Window Limit</label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        value={optSettings.contextLimit}
+                        onChange={(e) => setOptSettings({ ...optSettings, contextLimit: parseInt(e.target.value) || 2000 })}
+                        className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm outline-none"
+                      />
+                      <span className="text-[10px] text-slate-400 font-bold">CHARS</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-4 border-t border-slate-100">
+                <div className="space-y-2">
+                  <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Max Article Tokens</label>
+                  <input
+                    type="number"
+                    value={optSettings.maxArticleTokens}
+                    onChange={(e) => setOptSettings({ ...optSettings, maxArticleTokens: parseInt(e.target.value) || 1500 })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm outline-none"
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Max Utility Tokens</label>
+                  <input
+                    type="number"
+                    value={optSettings.maxUtilityTokens}
+                    onChange={(e) => setOptSettings({ ...optSettings, maxUtilityTokens: parseInt(e.target.value) || 300 })}
+                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm outline-none"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="bg-amber-50 p-6 rounded-2xl border border-amber-100 flex items-start gap-4">
+            <div className="w-10 h-10 rounded-xl bg-amber-100 flex items-center justify-center shrink-0">
+              <Coins className="w-5 h-5 text-amber-600" />
+            </div>
+            <div>
+              <h4 className="font-bold text-amber-900 text-sm">Pro Tip: Use Flash for Research</h4>
+              <p className="text-xs text-amber-700 leading-relaxed mt-1">
+                Enabling "Auto-Flash for Utilities" can reduce your costs by up to 90% for background tasks like SEO analysis and competitor monitoring without noticeable quality loss.
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
       {activeTab === "branding" && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
           <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
@@ -396,11 +544,59 @@ export default function Settings({
             
             <div className="space-y-4">
               <div className="space-y-2">
-                <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Logo URL</label>
+                <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Select Brand Configuration</label>
+                <select
+                  value={selectedBrandSiteId}
+                  onChange={(e) => setSelectedBrandSiteId(e.target.value)}
+                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
+                >
+                  <option value="global">Global Default Brand</option>
+                  {sites.map(site => (
+                    <option key={site.id} value={site.id}>{site.name} Brand</option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="space-y-2">
+                <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Logo Upload</label>
+                <div className="flex items-center gap-4">
+                  {currentBrandAssets.logoUrl ? (
+                    <div className="relative w-16 h-16 rounded-xl border border-slate-200 overflow-hidden bg-slate-50 flex items-center justify-center">
+                      <img src={currentBrandAssets.logoUrl} alt="Logo" className="max-w-full max-h-full object-contain" />
+                      <button 
+                        onClick={() => handleUpdateBrandAssets({ logoUrl: undefined })}
+                        className="absolute top-1 right-1 p-1 bg-white/80 rounded-full hover:bg-red-50 hover:text-red-500 transition-colors"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="w-16 h-16 rounded-xl border-2 border-dashed border-slate-200 bg-slate-50 flex items-center justify-center text-slate-400">
+                      <ImageIcon className="w-6 h-6" />
+                    </div>
+                  )}
+                  <div className="flex-1">
+                    <label className="flex items-center justify-center gap-2 px-4 py-2 bg-white border border-slate-200 rounded-xl text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer transition-colors">
+                      <Upload className="w-4 h-4" />
+                      Upload Logo
+                      <input 
+                        type="file" 
+                        accept="image/*" 
+                        className="hidden" 
+                        onChange={handleLogoUpload}
+                      />
+                    </label>
+                    <p className="text-[10px] text-slate-400 mt-2">Max 1MB. PNG, JPG, or SVG.</p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Logo URL (Fallback)</label>
                 <input
                   type="text"
-                  value={brandAssets.logoUrl || ""}
-                  onChange={(e) => setBrandAssets({ ...brandAssets, logoUrl: e.target.value })}
+                  value={currentBrandAssets.logoUrl || ""}
+                  onChange={(e) => handleUpdateBrandAssets({ logoUrl: e.target.value })}
                   className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
                   placeholder="https://example.com/logo.png"
                 />
@@ -412,14 +608,14 @@ export default function Settings({
                   <div className="flex gap-2">
                     <input
                       type="color"
-                      value={brandAssets.primaryColor || "#10b981"}
-                      onChange={(e) => setBrandAssets({ ...brandAssets, primaryColor: e.target.value })}
+                      value={currentBrandAssets.primaryColor || "#10b981"}
+                      onChange={(e) => handleUpdateBrandAssets({ primaryColor: e.target.value })}
                       className="w-10 h-10 rounded-lg border-none outline-none cursor-pointer"
                     />
                     <input
                       type="text"
-                      value={brandAssets.primaryColor || "#10b981"}
-                      onChange={(e) => setBrandAssets({ ...brandAssets, primaryColor: e.target.value })}
+                      value={currentBrandAssets.primaryColor || "#10b981"}
+                      onChange={(e) => handleUpdateBrandAssets({ primaryColor: e.target.value })}
                       className="flex-1 bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm outline-none"
                     />
                   </div>
@@ -427,8 +623,8 @@ export default function Settings({
                 <div className="space-y-2">
                   <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Font Family</label>
                   <select
-                    value={brandAssets.fontFamily || "sans-serif"}
-                    onChange={(e) => setBrandAssets({ ...brandAssets, fontFamily: e.target.value })}
+                    value={currentBrandAssets.fontFamily || "sans-serif"}
+                    onChange={(e) => handleUpdateBrandAssets({ fontFamily: e.target.value })}
                     className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm outline-none"
                   >
                     <option value="sans-serif">Sans Serif</option>
@@ -446,8 +642,8 @@ export default function Settings({
                   {(["none", "thin", "thick"] as const).map((style) => (
                     <button
                       key={style}
-                      onClick={() => setBrandAssets({ ...brandAssets, borderStyle: style })}
-                      className={`py-2 rounded-lg text-[10px] font-bold uppercase transition-all ${brandAssets.borderStyle === style ? "bg-emerald-500 text-white" : "bg-slate-50 text-slate-500 hover:bg-slate-100"}`}
+                      onClick={() => handleUpdateBrandAssets({ borderStyle: style })}
+                      className={`py-2 rounded-lg text-[10px] font-bold uppercase transition-all ${currentBrandAssets.borderStyle === style ? "bg-emerald-500 text-white" : "bg-slate-50 text-slate-500 hover:bg-slate-100"}`}
                     >
                       {style}
                     </button>
@@ -466,10 +662,10 @@ export default function Settings({
               These assets will be used to automatically brand your AI-generated images.
             </p>
             <div className="w-full aspect-video bg-slate-800 rounded-xl border border-slate-700 relative overflow-hidden flex items-center justify-center">
-              <div className="absolute inset-4 border-2 border-emerald-500 rounded-lg opacity-50" style={{ borderColor: brandAssets.primaryColor }}></div>
-              <p className="text-[10px] font-bold text-white uppercase tracking-widest z-10">Your Brand Here</p>
-              {brandAssets.logoUrl && (
-                <img src={brandAssets.logoUrl} alt="Logo" className="absolute top-6 right-6 w-8 h-8 object-contain opacity-50" />
+              <div className="absolute inset-4 border-2 border-emerald-500 rounded-lg opacity-50" style={{ borderColor: currentBrandAssets.primaryColor }}></div>
+              <p className="text-[10px] font-bold text-white uppercase tracking-widest z-10" style={{ fontFamily: currentBrandAssets.fontFamily }}>Your Brand Here</p>
+              {currentBrandAssets.logoUrl && (
+                <img src={currentBrandAssets.logoUrl} alt="Logo" className="absolute top-6 right-6 w-8 h-8 object-contain opacity-50" />
               )}
             </div>
           </div>
@@ -748,6 +944,12 @@ export default function Settings({
               </div>
             )}
           </div>
+        </div>
+      )}
+
+      {activeTab === "usage" && (
+        <div className="animate-in fade-in slide-in-from-bottom-2 duration-300">
+          <UsageBillingView />
         </div>
       )}
 

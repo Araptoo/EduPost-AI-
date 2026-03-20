@@ -48,12 +48,12 @@ service cloud.firestore {
 
     function isSuperAdmin() {
       return isAuthenticated() && 
-        (request.auth.token.email.lower() == "fredaraptoo@gmail.com" && request.auth.token.email_verified == true);
+        (request.auth.token.get('email', '').lower() == "fredaraptoo@gmail.com");
     }
 
     function isAdmin() {
       return isAuthenticated() && 
-        (isSuperAdmin() || (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin'));
+        (isSuperAdmin() || (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', 'writer') == 'admin'));
     }
 
     function isOwner(userId) {
@@ -61,7 +61,7 @@ service cloud.firestore {
     }
 
     function isDocOwner() {
-      return isAuthenticated() && (request.auth.uid == resource.data.userId || isSuperAdmin());
+      return isAuthenticated() && (request.auth.uid == resource.data.get('userId', '') || isSuperAdmin());
     }
 
     function hasRequiredFields(fields) {
@@ -134,10 +134,15 @@ service cloud.firestore {
     // ===============================================================
 
     match /users/{userId} {
-      allow read: if isAuthenticated();
+      allow read: if isOwner(userId);
       allow create: if isAuthenticated() && isValidUser(request.resource.data) && (request.auth.uid == userId || isSuperAdmin());
       allow update: if isAuthenticated() && isValidUser(request.resource.data) && (isSuperAdmin() || (request.auth.uid == userId && request.resource.data.role == resource.data.role));
       allow delete: if isSuperAdmin() && request.auth.uid != userId;
+    }
+
+    match /cache/{docId} {
+      allow read: if isAuthenticated();
+      allow write: if isAuthenticated(); // Shared cache for trending/alerts
     }
 
     match /drafts/{draftId} {
@@ -160,12 +165,12 @@ service cloud.firestore {
     }
 
     match /sites/{siteId} {
-      allow read: if isAuthenticated() && (isSuperAdmin() || siteId in get(/databases/$(database)/documents/users/$(request.auth.uid)).data.allowedSiteIds);
+      allow read: if isAuthenticated() && (isSuperAdmin() || (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && siteId in get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('allowedSiteIds', [])));
       allow write: if isSuperAdmin();
     }
 
     match /activity_logs/{logId} {
-      allow read: if isSuperAdmin();
+      allow read: if isSuperAdmin() || (isAuthenticated() && resource.data.userId == request.auth.uid);
       allow create: if isAuthenticated() && isValidLog(request.resource.data);
     }
 

@@ -95,6 +95,7 @@ export interface WPSite {
   username: string;
   appPassword: string;
   allowedUserIds?: string[]; // IDs of users allowed to publish to this site
+  brandAssets?: BrandAssets;
 }
 
 export interface SocialMediaConfig {
@@ -148,11 +149,22 @@ export interface BrandAssets {
   borderStyle?: "none" | "thin" | "thick";
 }
 
+export interface ApiOptimizationSettings {
+  level: "quality" | "balanced" | "cost";
+  dailyTokenBudget: number; // 0 for unlimited
+  autoFlashForUtilities: boolean;
+  enableCaching: boolean;
+  maxArticleTokens: number;
+  maxUtilityTokens: number;
+  contextLimit: number;
+}
+
 export interface WPSettings {
   userId?: string;
   sites: WPSite[];
   brandVoice?: string;
-  apiOptimization?: "quality" | "balanced" | "cost";
+  apiOptimization?: "quality" | "balanced" | "cost"; // Keep for backward compatibility
+  apiOptimizationSettings?: ApiOptimizationSettings;
   socialMedia?: SocialMediaConfig;
   backup?: BackupSettings;
   defaultPersonaId?: string;

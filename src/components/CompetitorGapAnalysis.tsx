@@ -1,20 +1,31 @@
 import { useState } from "react";
 import { Sparkles, Loader2, Target } from "lucide-react";
 import { analyzeCompetitorGap } from "../lib/gemini";
+import { ApiOptimizationSettings } from "../types";
 
-export default function CompetitorGapAnalysis({ siteUrl }: { siteUrl: string }) {
+export default function CompetitorGapAnalysis({ siteUrl, optimization }: { siteUrl: string, optimization?: ApiOptimizationSettings }) {
   const [competitors, setCompetitors] = useState("");
   const [gaps, setGaps] = useState<string[]>([]);
   const [isGenerating, setIsGenerating] = useState(false);
+  const [error, setError] = useState("");
 
   const handleAnalyze = async () => {
     setIsGenerating(true);
+    setError("");
     try {
-      const compList = competitors.split(",").map(c => c.trim());
-      const result = await analyzeCompetitorGap(siteUrl, compList);
-      setGaps(result);
-    } catch (err) {
+      const compList = competitors.split(",").map(c => c.trim()).filter(Boolean);
+      if (compList.length === 0) {
+        throw new Error("Please enter at least one competitor URL");
+      }
+      const result = await analyzeCompetitorGap(siteUrl, compList, optimization);
+      if (result.length === 0) {
+        setError("No gaps found or API limit reached. Please try again later.");
+      } else {
+        setGaps(result);
+      }
+    } catch (err: any) {
       console.error("Failed to analyze competitor gap", err);
+      setError(err.message || "Failed to analyze competitor gap. Please check your API quota.");
     } finally {
       setIsGenerating(false);
     }
@@ -27,11 +38,12 @@ export default function CompetitorGapAnalysis({ siteUrl }: { siteUrl: string }) 
       </h3>
       <input
         type="text"
-        className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-lg mb-4 text-sm"
+        className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-lg mb-2 text-sm"
         placeholder="Competitor URLs (comma separated)"
         value={competitors}
         onChange={(e) => setCompetitors(e.target.value)}
       />
+      {error && <p className="text-[10px] text-red-500 mb-4 font-medium">{error}</p>}
       <button
         onClick={handleAnalyze}
         disabled={isGenerating}
