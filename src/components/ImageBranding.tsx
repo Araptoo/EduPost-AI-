@@ -104,10 +104,10 @@ export default function ImageBranding({ imageUrl, brandAssets, onBranded }: Imag
 
   return (
     <div className="space-y-4">
-      <div className="bg-slate-900 rounded-2xl overflow-hidden relative aspect-video flex items-center justify-center">
+      <div className="bg-primary rounded-2xl overflow-hidden relative aspect-video flex items-center justify-center">
         <canvas ref={canvasRef} className="max-w-full max-h-full object-contain" />
         {isProcessing && (
-          <div className="absolute inset-0 bg-slate-900/50 flex items-center justify-center">
+          <div className="absolute inset-0 bg-primary/50 flex items-center justify-center">
             <Loader2 className="w-8 h-8 text-emerald-500 animate-spin" />
           </div>
         )}
@@ -115,25 +115,25 @@ export default function ImageBranding({ imageUrl, brandAssets, onBranded }: Imag
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div className="space-y-3">
-          <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Text Overlay</label>
+          <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Text Overlay</label>
           <div className="flex gap-2">
             <input
               type="text"
               value={textOverlay}
               onChange={(e) => setTextOverlay(e.target.value)}
               placeholder="Add a brand message..."
-              className="flex-1 bg-white border border-slate-200 rounded-lg px-3 py-2 text-xs focus:ring-2 focus:ring-emerald-500/20 outline-none"
+              className="flex-1 bg-card border border-border rounded-lg px-3 py-2 text-xs focus:ring-2 focus:ring-emerald-500/20 outline-none"
             />
           </div>
         </div>
         <div className="space-y-3">
-          <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Text Position</label>
+          <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Text Position</label>
           <div className="flex gap-2">
             {(["top", "center", "bottom"] as const).map((p) => (
               <button
                 key={p}
                 onClick={() => setPosition(p)}
-                className={`flex-1 py-2 rounded-lg text-[10px] font-bold uppercase transition-all ${position === p ? "bg-emerald-500 text-white" : "bg-white text-slate-500 border border-slate-200 hover:bg-slate-50"}`}
+                className={`flex-1 py-2 rounded-lg text-[10px] font-bold uppercase transition-all ${position === p ? "bg-emerald-500 text-white" : "bg-card text-muted-foreground border border-border hover:bg-background"}`}
               >
                 {p}
               </button>

@@ -26,8 +26,10 @@ import {
 import { GoogleAuthProvider, signInWithPopup } from "firebase/auth";
 import { WPSettings, WPSite, SocialMediaConfig, BackupSettings, BrandAssets, Competitor, ApiOptimizationSettings } from "../types";
 import UsageBillingView from "./UsageBillingView";
-import { auth, db, handleFirestoreError, OperationType } from "../lib/firebase";
-import { collection, query, where, getDocs } from "firebase/firestore";
+import { auth, db, handleFirestoreError, OperationType, sanitizeForFirestore } from "../lib/firebase";
+import { collection, query, where, getDocs, doc, setDoc } from "firebase/firestore";
+import localforage from "localforage";
+import LZString from "lz-string";
 
 export default function Settings({
   settings,
@@ -48,7 +50,8 @@ export default function Settings({
     enableCaching: true,
     maxArticleTokens: 1500,
     maxUtilityTokens: 300,
-    contextLimit: 2000
+    contextLimit: 2000,
+    enableSearchGrounding: false
   });
   const [socialMedia, setSocialMedia] = useState<SocialMediaConfig>(settings.socialMedia || {});
   const [backup, setBackup] = useState<BackupSettings>(settings.backup || { autoBackup: false, googleDriveEnabled: false });
@@ -224,15 +227,21 @@ export default function Settings({
     }
 
     try {
-      let draftsSnap;
+      let drafts = [];
       try {
-        draftsSnap = await getDocs(query(collection(db, "drafts"), where("userId", "==", auth.currentUser?.uid)));
+        const compressedDrafts = await localforage.getItem<string>(`drafts_${auth.currentUser?.uid}`);
+        if (compressedDrafts) {
+          let decompressed = LZString.decompressFromUTF16(compressedDrafts);
+          if (!decompressed) {
+            decompressed = LZString.decompress(compressedDrafts);
+          }
+          if (decompressed) {
+            drafts = JSON.parse(decompressed);
+          }
+        }
       } catch (error) {
-        handleFirestoreError(error, OperationType.GET, "drafts");
-        throw error;
+        console.error("Failed to load local drafts for backup", error);
       }
-      
-      const drafts = draftsSnap.docs.map(doc => doc.data());
       
       const data = {
         settings: { sites, brandVoice, apiOptimization, socialMedia, backup, brandAssets },
@@ -285,7 +294,25 @@ export default function Settings({
           setBackup(data.settings.backup || { autoBackup: false, googleDriveEnabled: false });
           setBrandAssets(data.settings.brandAssets || { primaryColor: "#10b981", fontFamily: "sans-serif", borderStyle: "none" });
           
-          alert("Settings restored successfully! Click Save to apply.");
+          if (data.drafts && Array.isArray(data.drafts) && auth.currentUser) {
+            // Restore drafts to local storage and sync to Firestore
+            const compressed = LZString.compressToUTF16(JSON.stringify(data.drafts));
+            await localforage.setItem(`drafts_${auth.currentUser.uid}`, compressed);
+            
+            // Sync to Firestore
+            for (const draft of data.drafts) {
+              const draftRef = doc(db, "drafts", draft.id);
+              const activeVersion = draft.versions?.find((v: any) => v.id === draft.activeVersionId) || draft.versions?.[0];
+              await setDoc(draftRef, sanitizeForFirestore({
+                ...draft,
+                userId: auth.currentUser.uid,
+                status: draft.status || activeVersion?.status || "draft",
+              }));
+            }
+            alert("Settings and drafts restored successfully! Click Save to apply.");
+          } else {
+            alert("Settings restored successfully! Click Save to apply.");
+          }
         } catch (err: any) {
           alert("Failed to restore data: " + err.message);
         }
@@ -318,20 +345,20 @@ export default function Settings({
   return (
     <div className="max-w-4xl mx-auto py-8 px-6 pb-24">
       <div className="mb-8">
-        <h2 className="text-3xl font-bold text-slate-900 tracking-tight">
+        <h2 className="text-3xl font-bold text-foreground tracking-tight">
           Settings
         </h2>
-        <p className="text-slate-500 mt-2">
+        <p className="text-muted-foreground mt-2">
           Configure your sites, social media, and data safety.
         </p>
       </div>
 
-      <div className="flex items-center gap-1 mb-8 bg-slate-100 p-1 rounded-xl w-fit overflow-x-auto max-w-full">
+      <div className="flex items-center gap-1 mb-8 bg-muted p-1 rounded-xl w-fit overflow-x-auto max-w-full">
         {(["general", "ai", "branding", "sites", "social", "data", "competitors", "usage"] as const).map((tab) => (
           <button
             key={tab}
             onClick={() => setActiveTab(tab as any)}
-            className={`px-4 py-2 rounded-lg text-[10px] font-bold uppercase tracking-widest transition-all whitespace-nowrap ${activeTab === tab ? "bg-white text-slate-900 shadow-sm" : "text-slate-500 hover:text-slate-700"}`}
+            className={`px-4 py-2 rounded-lg text-[10px] font-bold uppercase tracking-widest transition-all whitespace-nowrap ${activeTab === tab ? "bg-card text-foreground shadow-sm" : "text-muted-foreground hover:text-muted-foreground"}`}
           >
             {tab}
           </button>
@@ -340,19 +367,19 @@ export default function Settings({
 
       {activeTab === "general" && (
         <div className="space-y-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
-          <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
+          <div className="bg-card rounded-2xl shadow-sm border border-border p-6">
             <div className="flex items-center gap-2 mb-6">
               <div className="w-8 h-8 rounded-lg bg-emerald-100 flex items-center justify-center">
                 <Globe className="w-4 h-4 text-emerald-600" />
               </div>
-              <h3 className="font-bold text-slate-900">General Configuration</h3>
+              <h3 className="font-bold text-foreground">General Configuration</h3>
             </div>
 
             <div className="space-y-6">
               <div className="space-y-2">
-                <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Default Brand Voice</label>
+                <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Default Brand Voice</label>
                 <textarea
-                  className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:bg-white focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 outline-none transition-all text-sm"
+                  className="w-full px-4 py-3 bg-background border border-border rounded-xl focus:bg-card focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 outline-none transition-all text-sm"
                   rows={4}
                   value={brandVoice}
                   onChange={(e) => setBrandVoice(e.target.value)}
@@ -362,18 +389,18 @@ export default function Settings({
             </div>
           </div>
 
-          <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+          <div className="bg-card p-6 rounded-2xl border border-border shadow-sm space-y-4">
             <div className="flex items-center gap-2 mb-2">
-              <div className="w-8 h-8 rounded-lg bg-blue-100 flex items-center justify-center">
-                <Shield className="w-4 h-4 text-blue-600" />
+              <div className="w-8 h-8 rounded-lg bg-info/20 flex items-center justify-center">
+                <Shield className="w-4 h-4 text-info" />
               </div>
-              <h3 className="font-bold text-slate-900">Security & Roles</h3>
+              <h3 className="font-bold text-foreground">Security & Roles</h3>
             </div>
-            <p className="text-xs text-slate-500">
+            <p className="text-xs text-muted-foreground">
               Manage who can access specific sites and features. Only Super Admins can add new sites.
             </p>
-            <div className="p-4 bg-blue-50 rounded-xl border border-blue-100">
-              <p className="text-[10px] text-blue-700 font-medium">
+            <div className="p-4 bg-info/10 rounded-xl border border-info/20">
+              <p className="text-[10px] text-info font-medium">
                 Your current role: <span className="font-bold uppercase">{isSuperAdmin ? "Super Admin" : "Editor"}</span>
               </p>
             </div>
@@ -383,53 +410,53 @@ export default function Settings({
 
       {activeTab === "ai" && (
         <div className="space-y-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
-          <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
+          <div className="bg-card rounded-2xl shadow-sm border border-border p-6">
             <div className="flex items-center gap-2 mb-6">
-              <div className="w-8 h-8 rounded-lg bg-amber-100 flex items-center justify-center">
-                <Zap className="w-4 h-4 text-amber-600" />
+              <div className="w-8 h-8 rounded-lg bg-warning/10 flex items-center justify-center">
+                <Zap className="w-4 h-4 text-warning" />
               </div>
-              <h3 className="font-bold text-slate-900">AI Optimization Pipeline</h3>
+              <h3 className="font-bold text-foreground">AI Optimization Pipeline</h3>
             </div>
 
             <div className="space-y-8">
               <div className="space-y-4">
-                <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Optimization Strategy</label>
+                <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Optimization Strategy</label>
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                   <button
                     onClick={() => setOptSettings({ ...optSettings, level: "quality" })}
-                    className={`p-4 rounded-2xl border-2 transition-all text-left ${optSettings.level === "quality" ? "border-emerald-500 bg-emerald-50" : "border-slate-100 hover:border-slate-200"}`}
+                    className={`p-4 rounded-2xl border-2 transition-all text-left ${optSettings.level === "quality" ? "border-emerald-500 bg-emerald-50" : "border-border hover:border-border"}`}
                   >
                     <div className="flex items-center gap-2 mb-2">
-                      <ShieldCheck className={`w-5 h-5 ${optSettings.level === "quality" ? "text-emerald-500" : "text-slate-400"}`} />
+                      <ShieldCheck className={`w-5 h-5 ${optSettings.level === "quality" ? "text-emerald-500" : "text-primary-foreground/70"}`} />
                       <span className="font-bold text-sm">Quality First</span>
                     </div>
-                    <p className="text-[10px] text-slate-500 leading-relaxed">
+                    <p className="text-[10px] text-muted-foreground leading-relaxed">
                       Uses Gemini 1.5 Pro for maximum accuracy.
                     </p>
                   </button>
                   
                   <button
                     onClick={() => setOptSettings({ ...optSettings, level: "balanced" })}
-                    className={`p-4 rounded-2xl border-2 transition-all text-left ${optSettings.level === "balanced" ? "border-blue-500 bg-blue-50" : "border-slate-100 hover:border-slate-200"}`}
+                    className={`p-4 rounded-2xl border-2 transition-all text-left ${optSettings.level === "balanced" ? "border-info bg-info/10" : "border-border hover:border-border"}`}
                   >
                     <div className="flex items-center gap-2 mb-2">
-                      <Zap className={`w-5 h-5 ${optSettings.level === "balanced" ? "text-blue-500" : "text-slate-400"}`} />
+                      <Zap className={`w-5 h-5 ${optSettings.level === "balanced" ? "text-info" : "text-primary-foreground/70"}`} />
                       <span className="font-bold text-sm">Balanced</span>
                     </div>
-                    <p className="text-[10px] text-slate-500 leading-relaxed">
+                    <p className="text-[10px] text-muted-foreground leading-relaxed">
                       Mixed model usage for speed and cost.
                     </p>
                   </button>
 
                   <button
                     onClick={() => setOptSettings({ ...optSettings, level: "cost" })}
-                    className={`p-4 rounded-2xl border-2 transition-all text-left ${optSettings.level === "cost" ? "border-amber-500 bg-amber-50" : "border-slate-100 hover:border-slate-200"}`}
+                    className={`p-4 rounded-2xl border-2 transition-all text-left ${optSettings.level === "cost" ? "border-warning bg-warning/10" : "border-border hover:border-border"}`}
                   >
                     <div className="flex items-center gap-2 mb-2">
-                      <Coins className={`w-5 h-5 ${optSettings.level === "cost" ? "text-amber-500" : "text-slate-400"}`} />
+                      <Coins className={`w-5 h-5 ${optSettings.level === "cost" ? "text-warning" : "text-primary-foreground/70"}`} />
                       <span className="font-bold text-sm">Cost Saver</span>
                     </div>
-                    <p className="text-[10px] text-slate-500 leading-relaxed">
+                    <p className="text-[10px] text-muted-foreground leading-relaxed">
                       Uses Gemini 1.5 Flash for everything.
                     </p>
                   </button>
@@ -438,93 +465,106 @@ export default function Settings({
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 <div className="space-y-4">
-                  <div className="flex items-center justify-between p-4 bg-slate-50 rounded-xl border border-slate-100">
+                  <div className="flex items-center justify-between p-4 bg-background rounded-xl border border-border">
                     <div>
-                      <p className="font-bold text-slate-900 text-sm">Auto-Flash for Utilities</p>
-                      <p className="text-[10px] text-slate-500">Force Flash for SEO, tags, and research</p>
+                      <p className="font-bold text-foreground text-sm">Auto-Flash for Utilities</p>
+                      <p className="text-[10px] text-muted-foreground">Force Flash for SEO, tags, and research</p>
                     </div>
                     <button 
                       onClick={() => setOptSettings({...optSettings, autoFlashForUtilities: !optSettings.autoFlashForUtilities})}
-                      className={`w-10 h-5 rounded-full relative transition-all ${optSettings.autoFlashForUtilities ? "bg-emerald-500" : "bg-slate-300"}`}
+                      className={`w-10 h-5 rounded-full relative transition-all ${optSettings.autoFlashForUtilities ? "bg-emerald-500" : "bg-muted-foreground/30"}`}
                     >
-                      <div className={`absolute top-1 w-3 h-3 bg-white rounded-full transition-all ${optSettings.autoFlashForUtilities ? "right-1" : "left-1"}`} />
+                      <div className={`absolute top-1 w-3 h-3 bg-card rounded-full transition-all ${optSettings.autoFlashForUtilities ? "right-1" : "left-1"}`} />
                     </button>
                   </div>
 
-                  <div className="flex items-center justify-between p-4 bg-slate-50 rounded-xl border border-slate-100">
+                  <div className="flex items-center justify-between p-4 bg-background rounded-xl border border-border">
                     <div>
-                      <p className="font-bold text-slate-900 text-sm">Response Caching</p>
-                      <p className="text-[10px] text-slate-500">Cache results to avoid duplicate calls</p>
+                      <p className="font-bold text-foreground text-sm">Enable Search Grounding</p>
+                      <p className="text-[10px] text-muted-foreground">Use Google Search to ground article generation (Costs extra per request)</p>
+                    </div>
+                    <button 
+                      onClick={() => setOptSettings({...optSettings, enableSearchGrounding: !optSettings.enableSearchGrounding})}
+                      className={`w-10 h-5 rounded-full relative transition-all ${optSettings.enableSearchGrounding ? "bg-emerald-500" : "bg-muted-foreground/30"}`}
+                    >
+                      <div className={`absolute top-1 w-3 h-3 bg-card rounded-full transition-all ${optSettings.enableSearchGrounding ? "right-1" : "left-1"}`} />
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between p-4 bg-background rounded-xl border border-border">
+                    <div>
+                      <p className="font-bold text-foreground text-sm">Response Caching</p>
+                      <p className="text-[10px] text-muted-foreground">Cache results to avoid duplicate calls</p>
                     </div>
                     <button 
                       onClick={() => setOptSettings({...optSettings, enableCaching: !optSettings.enableCaching})}
-                      className={`w-10 h-5 rounded-full relative transition-all ${optSettings.enableCaching ? "bg-emerald-500" : "bg-slate-300"}`}
+                      className={`w-10 h-5 rounded-full relative transition-all ${optSettings.enableCaching ? "bg-emerald-500" : "bg-muted-foreground/30"}`}
                     >
-                      <div className={`absolute top-1 w-3 h-3 bg-white rounded-full transition-all ${optSettings.enableCaching ? "right-1" : "left-1"}`} />
+                      <div className={`absolute top-1 w-3 h-3 bg-card rounded-full transition-all ${optSettings.enableCaching ? "right-1" : "left-1"}`} />
                     </button>
                   </div>
                 </div>
 
                 <div className="space-y-4">
                   <div className="space-y-2">
-                    <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Daily Token Budget</label>
+                    <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Daily Token Budget</label>
                     <div className="flex items-center gap-2">
                       <input
                         type="number"
                         value={optSettings.dailyTokenBudget}
                         onChange={(e) => setOptSettings({ ...optSettings, dailyTokenBudget: parseInt(e.target.value) || 0 })}
-                        className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm outline-none"
+                        className="w-full bg-background border border-border rounded-xl px-4 py-2 text-sm outline-none"
                         placeholder="0 for unlimited"
                       />
-                      <span className="text-[10px] text-slate-400 font-bold">TOKENS</span>
+                      <span className="text-[10px] text-primary-foreground/70 font-bold">TOKENS</span>
                     </div>
                   </div>
 
                   <div className="space-y-2">
-                    <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Context Window Limit</label>
+                    <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Context Window Limit</label>
                     <div className="flex items-center gap-2">
                       <input
                         type="number"
                         value={optSettings.contextLimit}
                         onChange={(e) => setOptSettings({ ...optSettings, contextLimit: parseInt(e.target.value) || 2000 })}
-                        className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm outline-none"
+                        className="w-full bg-background border border-border rounded-xl px-4 py-2 text-sm outline-none"
                       />
-                      <span className="text-[10px] text-slate-400 font-bold">CHARS</span>
+                      <span className="text-[10px] text-primary-foreground/70 font-bold">CHARS</span>
                     </div>
                   </div>
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-4 border-t border-slate-100">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-4 border-t border-border">
                 <div className="space-y-2">
-                  <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Max Article Tokens</label>
+                  <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Max Article Tokens</label>
                   <input
                     type="number"
                     value={optSettings.maxArticleTokens}
                     onChange={(e) => setOptSettings({ ...optSettings, maxArticleTokens: parseInt(e.target.value) || 1500 })}
-                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm outline-none"
+                    className="w-full bg-background border border-border rounded-xl px-4 py-2 text-sm outline-none"
                   />
                 </div>
                 <div className="space-y-2">
-                  <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Max Utility Tokens</label>
+                  <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Max Utility Tokens</label>
                   <input
                     type="number"
                     value={optSettings.maxUtilityTokens}
                     onChange={(e) => setOptSettings({ ...optSettings, maxUtilityTokens: parseInt(e.target.value) || 300 })}
-                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm outline-none"
+                    className="w-full bg-background border border-border rounded-xl px-4 py-2 text-sm outline-none"
                   />
                 </div>
               </div>
             </div>
           </div>
 
-          <div className="bg-amber-50 p-6 rounded-2xl border border-amber-100 flex items-start gap-4">
-            <div className="w-10 h-10 rounded-xl bg-amber-100 flex items-center justify-center shrink-0">
-              <Coins className="w-5 h-5 text-amber-600" />
+          <div className="bg-warning/10 p-6 rounded-2xl border border-warning/20 flex items-start gap-4">
+            <div className="w-10 h-10 rounded-xl bg-warning/10 flex items-center justify-center shrink-0">
+              <Coins className="w-5 h-5 text-warning" />
             </div>
             <div>
-              <h4 className="font-bold text-amber-900 text-sm">Pro Tip: Use Flash for Research</h4>
-              <p className="text-xs text-amber-700 leading-relaxed mt-1">
+              <h4 className="font-bold text-warning text-sm">Pro Tip: Use Flash for Research</h4>
+              <p className="text-xs text-warning leading-relaxed mt-1">
                 Enabling "Auto-Flash for Utilities" can reduce your costs by up to 90% for background tasks like SEO analysis and competitor monitoring without noticeable quality loss.
               </p>
             </div>
@@ -534,21 +574,21 @@ export default function Settings({
 
       {activeTab === "branding" && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
-          <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
+          <div className="bg-card p-6 rounded-2xl border border-border shadow-sm space-y-4">
             <div className="flex items-center gap-2 mb-2">
               <div className="w-8 h-8 rounded-lg bg-emerald-100 flex items-center justify-center">
                 <ImageIcon className="w-4 h-4 text-emerald-600" />
               </div>
-              <h3 className="font-bold text-slate-900">Brand Assets</h3>
+              <h3 className="font-bold text-foreground">Brand Assets</h3>
             </div>
             
             <div className="space-y-4">
               <div className="space-y-2">
-                <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Select Brand Configuration</label>
+                <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Select Brand Configuration</label>
                 <select
                   value={selectedBrandSiteId}
                   onChange={(e) => setSelectedBrandSiteId(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  className="w-full bg-background border border-border rounded-xl px-4 py-2 text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
                 >
                   <option value="global">Global Default Brand</option>
                   {sites.map(site => (
@@ -558,25 +598,25 @@ export default function Settings({
               </div>
 
               <div className="space-y-2">
-                <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Logo Upload</label>
+                <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Logo Upload</label>
                 <div className="flex items-center gap-4">
                   {currentBrandAssets.logoUrl ? (
-                    <div className="relative w-16 h-16 rounded-xl border border-slate-200 overflow-hidden bg-slate-50 flex items-center justify-center">
-                      <img src={currentBrandAssets.logoUrl} alt="Logo" className="max-w-full max-h-full object-contain" />
+                    <div className="relative w-16 h-16 rounded-xl border border-border overflow-hidden bg-background flex items-center justify-center">
+                      <img src={currentBrandAssets.logoUrl} alt="Logo" className="max-w-full max-h-full object-contain" referrerPolicy="no-referrer" />
                       <button 
                         onClick={() => handleUpdateBrandAssets({ logoUrl: undefined })}
-                        className="absolute top-1 right-1 p-1 bg-white/80 rounded-full hover:bg-red-50 hover:text-red-500 transition-colors"
+                        className="absolute top-1 right-1 p-1 bg-card/80 rounded-full hover:bg-destructive/10 hover:text-destructive transition-colors"
                       >
                         <Trash2 className="w-3 h-3" />
                       </button>
                     </div>
                   ) : (
-                    <div className="w-16 h-16 rounded-xl border-2 border-dashed border-slate-200 bg-slate-50 flex items-center justify-center text-slate-400">
+                    <div className="w-16 h-16 rounded-xl border-2 border-dashed border-border bg-background flex items-center justify-center text-primary-foreground/70">
                       <ImageIcon className="w-6 h-6" />
                     </div>
                   )}
                   <div className="flex-1">
-                    <label className="flex items-center justify-center gap-2 px-4 py-2 bg-white border border-slate-200 rounded-xl text-sm font-medium text-slate-700 hover:bg-slate-50 cursor-pointer transition-colors">
+                    <label className="flex items-center justify-center gap-2 px-4 py-2 bg-card border border-border rounded-xl text-sm font-medium text-muted-foreground hover:bg-background cursor-pointer transition-colors">
                       <Upload className="w-4 h-4" />
                       Upload Logo
                       <input 
@@ -586,25 +626,25 @@ export default function Settings({
                         onChange={handleLogoUpload}
                       />
                     </label>
-                    <p className="text-[10px] text-slate-400 mt-2">Max 1MB. PNG, JPG, or SVG.</p>
+                    <p className="text-[10px] text-primary-foreground/70 mt-2">Max 1MB. PNG, JPG, or SVG.</p>
                   </div>
                 </div>
               </div>
 
               <div className="space-y-2">
-                <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Logo URL (Fallback)</label>
+                <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Logo URL (Fallback)</label>
                 <input
                   type="text"
                   value={currentBrandAssets.logoUrl || ""}
                   onChange={(e) => handleUpdateBrandAssets({ logoUrl: e.target.value })}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  className="w-full bg-background border border-border rounded-xl px-4 py-2 text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
                   placeholder="https://example.com/logo.png"
                 />
               </div>
 
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Primary Color</label>
+                  <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Primary Color</label>
                   <div className="flex gap-2">
                     <input
                       type="color"
@@ -616,16 +656,16 @@ export default function Settings({
                       type="text"
                       value={currentBrandAssets.primaryColor || "#10b981"}
                       onChange={(e) => handleUpdateBrandAssets({ primaryColor: e.target.value })}
-                      className="flex-1 bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm outline-none"
+                      className="flex-1 bg-background border border-border rounded-xl px-4 py-2 text-sm outline-none"
                     />
                   </div>
                 </div>
                 <div className="space-y-2">
-                  <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Font Family</label>
+                  <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Font Family</label>
                   <select
                     value={currentBrandAssets.fontFamily || "sans-serif"}
                     onChange={(e) => handleUpdateBrandAssets({ fontFamily: e.target.value })}
-                    className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-2 text-sm outline-none"
+                    className="w-full bg-background border border-border rounded-xl px-4 py-2 text-sm outline-none"
                   >
                     <option value="sans-serif">Sans Serif</option>
                     <option value="serif">Serif</option>
@@ -637,13 +677,13 @@ export default function Settings({
               </div>
 
               <div className="space-y-2">
-                <label className="block text-[10px] font-bold text-slate-400 uppercase tracking-widest">Border Style</label>
+                <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Border Style</label>
                 <div className="grid grid-cols-3 gap-2">
                   {(["none", "thin", "thick"] as const).map((style) => (
                     <button
                       key={style}
                       onClick={() => handleUpdateBrandAssets({ borderStyle: style })}
-                      className={`py-2 rounded-lg text-[10px] font-bold uppercase transition-all ${currentBrandAssets.borderStyle === style ? "bg-emerald-500 text-white" : "bg-slate-50 text-slate-500 hover:bg-slate-100"}`}
+                      className={`py-2 rounded-lg text-[10px] font-bold uppercase transition-all ${currentBrandAssets.borderStyle === style ? "bg-emerald-500 text-white" : "bg-background text-muted-foreground hover:bg-muted"}`}
                     >
                       {style}
                     </button>
@@ -653,19 +693,19 @@ export default function Settings({
             </div>
           </div>
 
-          <div className="bg-slate-900 p-6 rounded-2xl border border-slate-800 shadow-sm flex flex-col items-center justify-center text-center space-y-4">
-            <div className="w-16 h-16 rounded-2xl bg-slate-800 flex items-center justify-center">
+          <div className="bg-primary p-6 rounded-2xl border border-primary-hover shadow-sm flex flex-col items-center justify-center text-center space-y-4">
+            <div className="w-16 h-16 rounded-2xl bg-primary-hover flex items-center justify-center">
               <Sparkles className="w-8 h-8 text-emerald-500" />
             </div>
             <h3 className="font-bold text-white">AI Branding Preview</h3>
-            <p className="text-xs text-slate-400 max-w-[200px]">
+            <p className="text-xs text-primary-foreground/70 max-w-[200px]">
               These assets will be used to automatically brand your AI-generated images.
             </p>
-            <div className="w-full aspect-video bg-slate-800 rounded-xl border border-slate-700 relative overflow-hidden flex items-center justify-center">
+            <div className="w-full aspect-video bg-primary-hover rounded-xl border border-border-dark relative overflow-hidden flex items-center justify-center">
               <div className="absolute inset-4 border-2 border-emerald-500 rounded-lg opacity-50" style={{ borderColor: currentBrandAssets.primaryColor }}></div>
               <p className="text-[10px] font-bold text-white uppercase tracking-widest z-10" style={{ fontFamily: currentBrandAssets.fontFamily }}>Your Brand Here</p>
               {currentBrandAssets.logoUrl && (
-                <img src={currentBrandAssets.logoUrl} alt="Logo" className="absolute top-6 right-6 w-8 h-8 object-contain opacity-50" />
+                <img src={currentBrandAssets.logoUrl} alt="Logo" className="absolute top-6 right-6 w-8 h-8 object-contain opacity-50" referrerPolicy="no-referrer" />
               )}
             </div>
           </div>
@@ -675,10 +715,10 @@ export default function Settings({
       {activeTab === "sites" && (
         <div className="space-y-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
           <div className="flex items-center justify-between">
-            <h3 className="text-xl font-bold text-slate-900">WordPress Sites</h3>
+            <h3 className="text-xl font-bold text-foreground">WordPress Sites</h3>
             <button
               onClick={handleAddSite}
-              className="flex items-center gap-2 bg-slate-900 hover:bg-slate-800 text-white px-4 py-2 rounded-xl font-medium transition-colors text-xs"
+              className="flex items-center gap-2 bg-primary hover:bg-primary-hover text-white px-4 py-2 rounded-xl font-medium transition-colors text-xs"
             >
               <Plus className="w-4 h-4" />
               Add Site
@@ -687,26 +727,26 @@ export default function Settings({
 
           <div className="space-y-6">
             {sites.length === 0 ? (
-              <div className="text-center py-12 bg-slate-50 rounded-2xl border border-slate-200 border-dashed">
-                <Globe className="w-12 h-12 text-slate-300 mx-auto mb-3" />
-                <p className="text-slate-500 font-medium">No sites configured yet.</p>
+              <div className="text-center py-12 bg-background rounded-2xl border border-border border-dashed">
+                <Globe className="w-12 h-12 text-primary-foreground mx-auto mb-3" />
+                <p className="text-muted-foreground font-medium">No sites configured yet.</p>
               </div>
             ) : (
               sites.map((site) => (
-                <div key={site.id} className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
+                <div key={site.id} className="bg-card rounded-2xl shadow-sm border border-border overflow-hidden">
                   <div className="p-6 space-y-4">
-                    <div className="flex items-center justify-between border-b border-slate-100 pb-4">
+                    <div className="flex items-center justify-between border-b border-border pb-4">
                       <div className="flex items-center gap-3 flex-1">
                         <Layout className="w-5 h-5 text-emerald-500" />
                         <input
                           type="text"
-                          className="text-lg font-bold text-slate-900 bg-transparent border-none focus:ring-0 p-0 w-full"
+                          className="text-lg font-bold text-foreground bg-transparent border-none focus:ring-0 p-0 w-full"
                           value={site.name}
                           onChange={(e) => handleUpdateSite(site.id, { name: e.target.value })}
                           placeholder="Site Name"
                         />
                       </div>
-                      <button onClick={() => handleRemoveSite(site.id)} className="p-2 text-slate-400 hover:text-red-500 transition-colors">
+                      <button onClick={() => handleRemoveSite(site.id)} className="p-2 text-primary-foreground/70 hover:text-destructive transition-colors">
                         <Trash2 className="w-5 h-5" />
                       </button>
                     </div>
@@ -714,21 +754,21 @@ export default function Settings({
                       <input
                         type="url"
                         placeholder="WordPress URL"
-                        className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm outline-none"
+                        className="w-full px-4 py-2 bg-background border border-border rounded-lg text-sm outline-none"
                         value={site.wpUrl}
                         onChange={(e) => handleUpdateSite(site.id, { wpUrl: e.target.value })}
                       />
                       <input
                         type="text"
                         placeholder="Username"
-                        className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm outline-none"
+                        className="w-full px-4 py-2 bg-background border border-border rounded-lg text-sm outline-none"
                         value={site.username}
                         onChange={(e) => handleUpdateSite(site.id, { username: e.target.value })}
                       />
                       <input
                         type="password"
                         placeholder="Application Password"
-                        className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-lg text-sm outline-none md:col-span-2 font-mono"
+                        className="w-full px-4 py-2 bg-background border border-border rounded-lg text-sm outline-none md:col-span-2 font-mono"
                         value={site.appPassword}
                         onChange={(e) => handleUpdateSite(site.id, { appPassword: e.target.value })}
                       />
@@ -742,75 +782,86 @@ export default function Settings({
       )}
 
       {activeTab === "social" && (
-        <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
-          <h3 className="text-xl font-bold text-slate-900 mb-6 flex items-center gap-2">
-            <Share2 className="w-5 h-5 text-indigo-500" /> Social Media Integration
+        <div className="bg-card rounded-2xl shadow-sm border border-border p-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
+          <h3 className="text-xl font-bold text-foreground mb-6 flex items-center gap-2">
+            <Share2 className="w-5 h-5 text-info" /> Social Media Integration
           </h3>
           
           <div className="space-y-6">
-            <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100">
-              <div className="flex items-center gap-2 mb-4">
-                <Facebook className="w-5 h-5 text-blue-600" />
-                <span className="font-bold text-slate-900">Facebook Page</span>
+            <div className="p-4 bg-background rounded-2xl border border-border">
+              <div className="flex items-center gap-2 mb-2">
+                <Facebook className="w-5 h-5 text-info" />
+                <span className="font-bold text-foreground">Facebook Page</span>
               </div>
+              <p className="text-xs text-muted-foreground mb-4">
+                <strong>Page ID:</strong> Go to your Facebook Page &gt; About &gt; Page Transparency to find your Page ID.<br/>
+                <strong>Access Token:</strong> Create an app in the <a href="https://developers.facebook.com/" target="_blank" rel="noreferrer" className="text-emerald-600 hover:underline">Facebook Developer Portal</a>, add Facebook Login, and generate a Page Access Token.
+              </p>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <input 
                   type="text" 
                   placeholder="Page ID"
-                  className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm outline-none"
+                  className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
                   value={socialMedia.facebook?.pageId || ""}
                   onChange={(e) => setSocialMedia({...socialMedia, facebook: { ...socialMedia.facebook!, pageId: e.target.value }})}
                 />
                 <input 
                   type="password" 
                   placeholder="Page Access Token"
-                  className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm outline-none"
+                  className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
                   value={socialMedia.facebook?.accessToken || ""}
                   onChange={(e) => setSocialMedia({...socialMedia, facebook: { ...socialMedia.facebook!, accessToken: e.target.value }})}
                 />
               </div>
             </div>
 
-            <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100">
-              <div className="flex items-center gap-2 mb-4">
-                <Twitter className="w-5 h-5 text-slate-900" />
-                <span className="font-bold text-slate-900">X (Twitter)</span>
+            <div className="p-4 bg-background rounded-2xl border border-border">
+              <div className="flex items-center gap-2 mb-2">
+                <Twitter className="w-5 h-5 text-foreground" />
+                <span className="font-bold text-foreground">X (Twitter)</span>
               </div>
+              <p className="text-xs text-muted-foreground mb-4">
+                <strong>API Key & Secret:</strong> Go to the <a href="https://developer.twitter.com/en/portal/dashboard" target="_blank" rel="noreferrer" className="text-emerald-600 hover:underline">X Developer Portal</a>, create a Project and App, and generate your Consumer Keys (API Key and Secret).
+              </p>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <input 
                   type="text" 
                   placeholder="API Key"
-                  className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm outline-none"
+                  className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
                   value={socialMedia.twitter?.apiKey || ""}
                   onChange={(e) => setSocialMedia({...socialMedia, twitter: { ...socialMedia.twitter!, apiKey: e.target.value }})}
                 />
                 <input 
                   type="password" 
                   placeholder="API Secret"
-                  className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm outline-none"
+                  className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
                   value={socialMedia.twitter?.apiSecret || ""}
                   onChange={(e) => setSocialMedia({...socialMedia, twitter: { ...socialMedia.twitter!, apiSecret: e.target.value }})}
                 />
               </div>
             </div>
 
-            <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100">
-              <div className="flex items-center gap-2 mb-4">
+            <div className="p-4 bg-background rounded-2xl border border-border">
+              <div className="flex items-center gap-2 mb-2">
                 <Send className="w-5 h-5 text-sky-500" />
-                <span className="font-bold text-slate-900">Telegram Bot</span>
+                <span className="font-bold text-foreground">Telegram Bot</span>
               </div>
+              <p className="text-xs text-muted-foreground mb-4">
+                <strong>Bot Token:</strong> Message <a href="https://t.me/botfather" target="_blank" rel="noreferrer" className="text-emerald-600 hover:underline">@BotFather</a> on Telegram, use <code>/newbot</code> to create a bot, and copy the HTTP API token.<br/>
+                <strong>Chat ID:</strong> Add your bot to a channel/group, send a message, and use <a href="https://api.telegram.org/" target="_blank" rel="noreferrer" className="text-emerald-600 hover:underline">getUpdates</a> or a bot like @userinfobot to find the chat ID.
+              </p>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 <input 
                   type="text" 
                   placeholder="Bot Token"
-                  className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm outline-none"
+                  className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
                   value={socialMedia.telegram?.botToken || ""}
                   onChange={(e) => setSocialMedia({...socialMedia, telegram: { ...socialMedia.telegram!, botToken: e.target.value }})}
                 />
                 <input 
                   type="text" 
                   placeholder="Chat ID"
-                  className="px-4 py-2 bg-white border border-slate-200 rounded-lg text-sm outline-none"
+                  className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
                   value={socialMedia.telegram?.chatId || ""}
                   onChange={(e) => setSocialMedia({...socialMedia, telegram: { ...socialMedia.telegram!, chatId: e.target.value }})}
                 />
@@ -821,61 +872,61 @@ export default function Settings({
       )}
 
       {activeTab === "data" && (
-        <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
-          <h3 className="text-xl font-bold text-slate-900 mb-6 flex items-center gap-2">
+        <div className="bg-card rounded-2xl shadow-sm border border-border p-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
+          <h3 className="text-xl font-bold text-foreground mb-6 flex items-center gap-2">
             <Database className="w-5 h-5 text-emerald-500" /> Data Management
           </h3>
           
           <div className="space-y-6">
-            <div className="flex items-center justify-between p-4 bg-slate-50 rounded-2xl border border-slate-100">
+            <div className="flex items-center justify-between p-4 bg-background rounded-2xl border border-border">
               <div className="flex items-center gap-3">
-                <div className="w-10 h-10 bg-white rounded-xl flex items-center justify-center shadow-sm border border-slate-100">
-                  <Cloud className="w-5 h-5 text-blue-500" />
+                <div className="w-10 h-10 bg-card rounded-xl flex items-center justify-center shadow-sm border border-border">
+                  <Cloud className="w-5 h-5 text-info" />
                 </div>
                 <div>
-                  <p className="font-bold text-slate-900">Google Drive Backup</p>
-                  <p className="text-[10px] text-slate-500">Automatically sync your data</p>
+                  <p className="font-bold text-foreground">Google Drive Backup</p>
+                  <p className="text-[10px] text-muted-foreground">Automatically sync your data</p>
                 </div>
               </div>
               <div className="flex items-center gap-4">
                 <button 
                   onClick={backup.googleDriveEnabled ? handleBackupToDrive : handleConnectDrive}
-                  className={`px-4 py-2 rounded-xl text-xs font-bold transition-all ${backup.googleDriveEnabled ? "bg-blue-500 text-white" : "bg-white border border-slate-200 text-slate-600 hover:bg-slate-50"}`}
+                  className={`px-4 py-2 rounded-xl text-xs font-bold transition-all ${backup.googleDriveEnabled ? "bg-info text-white" : "bg-card border border-border text-muted-foreground hover:bg-background"}`}
                 >
                   {backup.googleDriveEnabled ? "Backup to Drive" : "Connect Drive"}
                 </button>
                 <div className="flex items-center gap-2">
-                  <span className="text-xs text-slate-500">Auto-backup</span>
+                  <span className="text-xs text-muted-foreground">Auto-backup</span>
                   <button 
                     onClick={() => setBackup({...backup, autoBackup: !backup.autoBackup})}
-                    className={`w-10 h-5 rounded-full relative transition-all ${backup.autoBackup ? "bg-emerald-500" : "bg-slate-300"}`}
+                    className={`w-10 h-5 rounded-full relative transition-all ${backup.autoBackup ? "bg-emerald-500" : "bg-muted-foreground/30"}`}
                   >
-                    <div className={`absolute top-1 w-3 h-3 bg-white rounded-full transition-all ${backup.autoBackup ? "right-1" : "left-1"}`} />
+                    <div className={`absolute top-1 w-3 h-3 bg-card rounded-full transition-all ${backup.autoBackup ? "right-1" : "left-1"}`} />
                   </button>
                 </div>
               </div>
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-              <button onClick={handleBackupNow} className="flex items-center justify-center gap-3 p-4 bg-white border border-slate-200 rounded-2xl hover:bg-slate-50 transition-all group">
-                <Download className="w-5 h-5 text-slate-400 group-hover:text-emerald-500" />
+              <button onClick={handleBackupNow} className="flex items-center justify-center gap-3 p-4 bg-card border border-border rounded-2xl hover:bg-background transition-all group">
+                <Download className="w-5 h-5 text-primary-foreground/70 group-hover:text-emerald-500" />
                 <div className="text-left">
-                  <p className="font-bold text-slate-900 text-sm">Manual Backup</p>
-                  <p className="text-[10px] text-slate-500">Export to JSON</p>
+                  <p className="font-bold text-foreground text-sm">Manual Backup</p>
+                  <p className="text-[10px] text-muted-foreground">Export to JSON</p>
                 </div>
               </button>
-              <button onClick={handleRestore} className="flex items-center justify-center gap-3 p-4 bg-white border border-slate-200 rounded-2xl hover:bg-slate-50 transition-all group">
-                <Upload className="w-5 h-5 text-slate-400 group-hover:text-blue-500" />
+              <button onClick={handleRestore} className="flex items-center justify-center gap-3 p-4 bg-card border border-border rounded-2xl hover:bg-background transition-all group">
+                <Upload className="w-5 h-5 text-primary-foreground/70 group-hover:text-info" />
                 <div className="text-left">
-                  <p className="font-bold text-slate-900 text-sm">Restore Data</p>
-                  <p className="text-[10px] text-slate-500">Import from file</p>
+                  <p className="font-bold text-foreground text-sm">Restore Data</p>
+                  <p className="text-[10px] text-muted-foreground">Import from file</p>
                 </div>
               </button>
-              <button onClick={handleGenerateIcon} className="flex items-center justify-center gap-3 p-4 bg-white border border-slate-200 rounded-2xl hover:bg-slate-50 transition-all group">
-                <Layout className="w-5 h-5 text-slate-400 group-hover:text-amber-500" />
+              <button onClick={handleGenerateIcon} className="flex items-center justify-center gap-3 p-4 bg-card border border-border rounded-2xl hover:bg-background transition-all group">
+                <Layout className="w-5 h-5 text-primary-foreground/70 group-hover:text-warning" />
                 <div className="text-left">
-                  <p className="font-bold text-slate-900 text-sm">Generate Icon</p>
-                  <p className="text-[10px] text-slate-500">AI PWA icon</p>
+                  <p className="font-bold text-foreground text-sm">Generate Icon</p>
+                  <p className="text-[10px] text-muted-foreground">AI PWA icon</p>
                 </div>
               </button>
             </div>
@@ -884,13 +935,13 @@ export default function Settings({
       )}
 
       {activeTab === "competitors" && (
-        <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
+        <div className="bg-card rounded-2xl shadow-sm border border-border p-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
           <div className="flex items-center justify-between mb-8">
             <div className="flex items-center gap-2">
               <div className="w-8 h-8 rounded-lg bg-emerald-100 flex items-center justify-center">
                 <Bell className="w-4 h-4 text-emerald-600" />
               </div>
-              <h3 className="font-bold text-slate-900">Competitor Monitoring</h3>
+              <h3 className="font-bold text-foreground">Competitor Monitoring</h3>
             </div>
             <button
               onClick={handleAddCompetitor}
@@ -903,33 +954,33 @@ export default function Settings({
 
           <div className="space-y-4">
             {competitors.map((competitor) => (
-              <div key={competitor.id} className="p-4 bg-slate-50 rounded-2xl border border-slate-100 space-y-4">
+              <div key={competitor.id} className="p-4 bg-background rounded-2xl border border-border space-y-4">
                 <div className="flex items-center justify-between gap-4">
                   <div className="flex-1 grid grid-cols-1 md:grid-cols-2 gap-4">
                     <div className="space-y-1.5">
-                      <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Name</label>
+                      <label className="text-[10px] font-bold text-primary-foreground/70 uppercase tracking-wider">Name</label>
                       <input
                         type="text"
                         value={competitor.name}
                         onChange={(e) => handleUpdateCompetitor(competitor.id, { name: e.target.value })}
-                        className="w-full px-4 py-2 bg-white border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-emerald-500 outline-none transition-all"
+                        className="w-full px-4 py-2 bg-card border border-border rounded-xl text-sm focus:ring-2 focus:ring-emerald-500 outline-none transition-all"
                         placeholder="e.g., Education Kenya"
                       />
                     </div>
                     <div className="space-y-1.5">
-                      <label className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Blog URL</label>
+                      <label className="text-[10px] font-bold text-primary-foreground/70 uppercase tracking-wider">Blog URL</label>
                       <input
                         type="url"
                         value={competitor.url}
                         onChange={(e) => handleUpdateCompetitor(competitor.id, { url: e.target.value })}
-                        className="w-full px-4 py-2 bg-white border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-emerald-500 outline-none transition-all"
+                        className="w-full px-4 py-2 bg-card border border-border rounded-xl text-sm focus:ring-2 focus:ring-emerald-500 outline-none transition-all"
                         placeholder="https://competitor.com/blog"
                       />
                     </div>
                   </div>
                   <button
                     onClick={() => handleRemoveCompetitor(competitor.id)}
-                    className="p-2 text-slate-400 hover:text-red-500 transition-colors"
+                    className="p-2 text-primary-foreground/70 hover:text-destructive transition-colors"
                   >
                     <Trash2 className="w-5 h-5" />
                   </button>
@@ -938,9 +989,9 @@ export default function Settings({
             ))}
 
             {competitors.length === 0 && (
-              <div className="text-center py-12 bg-slate-50 rounded-2xl border-2 border-dashed border-slate-200">
-                <Globe className="w-12 h-12 text-slate-300 mx-auto mb-4" />
-                <p className="text-slate-500 text-sm">No competitors added yet. Add some to start monitoring.</p>
+              <div className="text-center py-12 bg-background rounded-2xl border-2 border-dashed border-border">
+                <Globe className="w-12 h-12 text-primary-foreground mx-auto mb-4" />
+                <p className="text-muted-foreground text-sm">No competitors added yet. Add some to start monitoring.</p>
               </div>
             )}
           </div>
@@ -954,14 +1005,14 @@ export default function Settings({
       )}
 
       <div className="fixed bottom-8 left-1/2 -translate-x-1/2 w-full max-w-4xl px-6 z-20">
-        <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 p-4 flex items-center justify-between">
+        <div className="bg-card rounded-2xl shadow-2xl border border-border p-4 flex items-center justify-between">
           <div className="flex items-center gap-3">
             {saved ? (
               <span className="flex items-center gap-2 text-emerald-600 font-bold text-sm">
                 <Save className="w-5 h-5" /> Settings saved!
               </span>
             ) : (
-              <p className="text-xs text-slate-500 font-medium">
+              <p className="text-xs text-muted-foreground font-medium">
                 All credentials are encrypted and stored securely.
               </p>
             )}

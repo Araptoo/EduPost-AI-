@@ -20,8 +20,8 @@ export default function PerformanceAnalytics({ siteId, optimization }: { siteId:
   };
 
   return (
-    <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
-      <h3 className="text-sm font-bold text-slate-900 mb-4 flex items-center gap-2">
+    <div className="bg-card rounded-2xl shadow-sm border border-border p-6">
+      <h3 className="text-sm font-bold text-foreground mb-4 flex items-center gap-2">
         <BarChart3 className="w-4 h-4 text-emerald-500" /> Performance Analytics
       </h3>
       <button
@@ -35,14 +35,14 @@ export default function PerformanceAnalytics({ siteId, optimization }: { siteId:
       {insights && (
         <div className="space-y-4 text-xs">
           <div>
-            <div className="font-bold text-slate-900 mb-1">Insights</div>
-            <ul className="list-disc list-inside text-slate-600 space-y-1">
+            <div className="font-bold text-foreground mb-1">Insights</div>
+            <ul className="list-disc list-inside text-muted-foreground space-y-1">
               {insights.insights.map((i: string, index: number) => <li key={index}>{i}</li>)}
             </ul>
           </div>
           <div>
-            <div className="font-bold text-slate-900 mb-1">Recommendations</div>
-            <ul className="list-disc list-inside text-slate-600 space-y-1">
+            <div className="font-bold text-foreground mb-1">Recommendations</div>
+            <ul className="list-disc list-inside text-muted-foreground space-y-1">
               {insights.recommendations.map((r: string, index: number) => <li key={index}>{r}</li>)}
             </ul>
           </div>

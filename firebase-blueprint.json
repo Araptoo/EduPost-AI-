@@ -12,9 +12,10 @@
         "createdAt": { "type": "number" },
         "publishedUrl": { "type": "string" },
         "targetSiteId": { "type": "string" },
-        "wpPostId": { "type": "string" }
+        "wpPostId": { "type": "string" },
+        "versions": { "type": "array", "items": { "$ref": "ArticleVersion" } }
       },
-      "required": ["id", "userId", "activeVersionId", "status", "createdAt"]
+      "required": ["id", "userId", "activeVersionId", "status", "createdAt", "versions"]
     },
     "ArticleVersion": {
       "title": "ArticleVersion",
@@ -141,10 +142,6 @@
     "/drafts/{draftId}": {
       "schema": "ArticleDraft",
       "description": "Collection of article drafts."
-    },
-    "/drafts/{draftId}/versions/{versionId}": {
-      "schema": "ArticleVersion",
-      "description": "Subcollection of article versions."
     },
     "/settings/{userId}": {
       "schema": "WPSettings",

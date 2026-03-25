@@ -32,29 +32,29 @@ export default function CompetitorGapAnalysis({ siteUrl, optimization }: { siteU
   };
 
   return (
-    <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
-      <h3 className="text-sm font-bold text-slate-900 mb-4 flex items-center gap-2">
-        <Target className="w-4 h-4 text-purple-500" /> Competitor Gap Analysis
+    <div className="bg-card rounded-2xl shadow-sm border border-border p-6">
+      <h3 className="text-sm font-bold text-foreground mb-4 flex items-center gap-2">
+        <Target className="w-4 h-4 text-info" /> Competitor Gap Analysis
       </h3>
       <input
         type="text"
-        className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-lg mb-2 text-sm"
+        className="w-full px-4 py-2 bg-background border border-border rounded-lg mb-2 text-sm"
         placeholder="Competitor URLs (comma separated)"
         value={competitors}
         onChange={(e) => setCompetitors(e.target.value)}
       />
-      {error && <p className="text-[10px] text-red-500 mb-4 font-medium">{error}</p>}
+      {error && <p className="text-[10px] text-destructive mb-4 font-medium">{error}</p>}
       <button
         onClick={handleAnalyze}
         disabled={isGenerating}
-        className="w-full flex items-center justify-center gap-2 px-4 py-2 bg-purple-50 text-purple-700 rounded-lg text-sm font-bold hover:bg-purple-100 transition-all disabled:opacity-50 mb-4"
+        className="w-full flex items-center justify-center gap-2 px-4 py-2 bg-info/10 text-info rounded-lg text-sm font-bold hover:bg-info/20 transition-all disabled:opacity-50 mb-4"
       >
         {isGenerating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
         Analyze Gaps
       </button>
 
       {gaps.length > 0 && (
-        <ul className="list-disc list-inside text-xs text-slate-600 space-y-1">
+        <ul className="list-disc list-inside text-xs text-muted-foreground space-y-1">
           {gaps.map((g, i) => (
             <li key={i}>{g}</li>
           ))}

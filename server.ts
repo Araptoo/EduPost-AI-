@@ -63,6 +63,25 @@ async function startServer() {
       // Helper to upload media
       const uploadMedia = async (imageUrl: string, postTitle?: string) => {
         try {
+          // If the image is already on this WordPress site, try to find its ID to avoid duplicates
+          if (imageUrl.startsWith(cleanUrl)) {
+            console.log("Image is already on target WP site, attempting to find ID...");
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 15000);
+            const searchRes = await fetch(`${cleanUrl}/wp-json/wp/v2/media?source_url=${encodeURIComponent(imageUrl)}`, { 
+              headers,
+              signal: controller.signal
+            });
+            clearTimeout(timeoutId);
+            if (searchRes.ok) {
+              const searchData = await searchRes.json();
+              if (searchData && searchData.length > 0) {
+                console.log("Found existing media ID:", searchData[0].id);
+                return searchData[0].id;
+              }
+            }
+          }
+
           console.log("Attempting to upload media:", imageUrl.substring(0, 100) + "...");
           let buffer: Buffer;
           let fileName = "featured-image.png";
@@ -76,11 +95,15 @@ async function startServer() {
             const extension = mimeType.split("/")[1] || "png";
             fileName = `featured-image-${Date.now()}.${extension}`;
           } else {
+            const controller = new AbortController();
+            const timeoutId = setTimeout(() => controller.abort(), 60000);
             const response = await fetch(imageUrl, {
+              signal: controller.signal,
               headers: {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36"
               }
             });
+            clearTimeout(timeoutId);
             if (!response.ok) throw new Error(`Failed to fetch image: ${response.statusText}`);
             const arrayBuffer = await response.arrayBuffer();
             buffer = Buffer.from(arrayBuffer);
@@ -93,8 +116,11 @@ async function startServer() {
           }
           
           console.log(`Uploading to WP: ${fileName} (${mimeType}, ${buffer.length} bytes)`);
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 120000); // 120s timeout for media
           const uploadRes = await fetch(`${cleanUrl}/wp-json/wp/v2/media`, {
             method: "POST",
+            signal: controller.signal,
             headers: {
               "Authorization": `Basic ${auth}`,
               "Content-Disposition": `attachment; filename=${fileName}`,
@@ -102,6 +128,7 @@ async function startServer() {
             },
             body: buffer,
           });
+          clearTimeout(timeoutId);
           
           const mediaData = await uploadRes.json();
           if (uploadRes.ok) {
@@ -134,18 +161,28 @@ async function startServer() {
       const getOrCreateTerm = async (taxonomy: "categories" | "tags", name: string) => {
         try {
           // Search for existing term
-          const searchRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}?search=${encodeURIComponent(name)}`, { headers });
+          const controller1 = new AbortController();
+          const timeout1 = setTimeout(() => controller1.abort(), 30000);
+          const searchRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}?search=${encodeURIComponent(name)}`, { 
+            headers,
+            signal: controller1.signal
+          });
+          clearTimeout(timeout1);
           const existingTerms: any[] = await searchRes.json();
           
           const exactMatch = Array.isArray(existingTerms) && existingTerms.find(t => t.name.toLowerCase() === name.toLowerCase());
           if (exactMatch) return exactMatch.id;
 
           // Create new term if not found
+          const controller2 = new AbortController();
+          const timeout2 = setTimeout(() => controller2.abort(), 30000);
           const createRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}`, {
             method: "POST",
             headers,
+            signal: controller2.signal,
             body: JSON.stringify({ name }),
           });
+          clearTimeout(timeout2);
           const newTerm = await createRes.json();
           if (createRes.ok) return newTerm.id;
           
@@ -169,9 +206,22 @@ async function startServer() {
       const method = wpPostId ? "PUT" : "POST";
       const url = wpPostId ? `${cleanUrl}/wp-json/wp/v2/posts/${wpPostId}` : `${cleanUrl}/wp-json/wp/v2/posts`;
 
+      let cleanContent = content;
+      if (cleanContent) {
+        // Remove markdown code blocks if the AI accidentally wrapped the HTML
+        cleanContent = cleanContent.replace(/^```html\n?/i, "").replace(/\n?```$/i, "");
+        // Remove full HTML document wrappers that break WordPress themes
+        cleanContent = cleanContent.replace(/<!DOCTYPE[^>]*>/gi, "");
+        cleanContent = cleanContent.replace(/<html[^>]*>/gi, "");
+        cleanContent = cleanContent.replace(/<\/html>/gi, "");
+        cleanContent = cleanContent.replace(/<head>[\s\S]*?<\/head>/gi, "");
+        cleanContent = cleanContent.replace(/<body[^>]*>/gi, "");
+        cleanContent = cleanContent.replace(/<\/body>/gi, "");
+      }
+
       const postData: any = {
         title,
-        content,
+        content: cleanContent,
         excerpt,
         status: status || "draft",
         categories: categoryIds,
@@ -193,13 +243,34 @@ async function startServer() {
         console.log("Featured Media ID:", postData.featured_media);
       }
 
-      const wpRes = await fetch(url, {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 120000); // 120 second timeout for publishing
+
+      let wpRes = await fetch(url, {
         method,
         headers,
+        signal: controller.signal,
         body: JSON.stringify(postData),
       });
+      clearTimeout(timeoutId);
 
-      const data = await wpRes.json();
+      let data = await wpRes.json();
+      if (!wpRes.ok && data.message && data.message.includes("not allowed to assign the provided terms")) {
+        console.warn("Retrying without terms due to permission error");
+        const postDataWithoutTerms = { ...postData, categories: [], tags: [] };
+        
+        const retryController = new AbortController();
+        const retryTimeout = setTimeout(() => retryController.abort(), 120000);
+        wpRes = await fetch(url, {
+          method,
+          headers,
+          signal: retryController.signal,
+          body: JSON.stringify(postDataWithoutTerms),
+        });
+        clearTimeout(retryTimeout);
+        data = await wpRes.json();
+      }
+
       if (!wpRes.ok) {
         console.error("WP API Error Response:", data);
         throw new Error(data.message || `Failed to ${method === "PUT" ? "update" : "publish"} to WordPress`);
@@ -250,6 +321,89 @@ async function startServer() {
     }
   });
 
+  app.post("/api/wp-upload", async (req, res) => {
+    const { wpUrl, username, password, fileData, fileName, mimeType } = req.body;
+    if (!wpUrl || !username || !password || !fileData) {
+      return res.status(400).json({ error: "Missing required fields" });
+    }
+
+    try {
+      const cleanUrl = wpUrl.replace(/\/$/, "");
+      const auth = Buffer.from(`${username}:${password}`).toString("base64");
+      
+      const base64Data = fileData.replace(/^data:image\/\w+;base64,/, "");
+      const buffer = Buffer.from(base64Data, "base64");
+
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 120000);
+      
+      const uploadRes = await fetch(`${cleanUrl}/wp-json/wp/v2/media`, {
+        method: "POST",
+        signal: controller.signal,
+        headers: {
+          "Authorization": `Basic ${auth}`,
+          "Content-Disposition": `attachment; filename=${fileName || 'image.png'}`,
+          "Content-Type": mimeType || "image/png",
+        },
+        body: buffer,
+      });
+      clearTimeout(timeoutId);
+
+      const data = await uploadRes.json();
+      if (!uploadRes.ok) {
+        throw new Error(data.message || "Failed to upload to WordPress");
+      }
+
+      res.json({ url: data.source_url, id: data.id });
+    } catch (error: any) {
+      console.error("WP Upload Error:", error);
+      res.status(500).json({ error: error.message || "Failed to upload image to WordPress" });
+    }
+  });
+
+  app.post("/api/wp-posts", async (req, res) => {
+    const { wpUrl, username, password, perPage = 10 } = req.body;
+    if (!wpUrl || !username || !password) {
+      return res.status(400).json({ error: "Missing WordPress credentials" });
+    }
+
+    try {
+      const cleanUrl = wpUrl.replace(/\/$/, "");
+      const auth = Buffer.from(`${username}:${password}`).toString("base64");
+      const headers = {
+        "Content-Type": "application/json",
+        Authorization: `Basic ${auth}`,
+      };
+
+      const wpRes = await fetch(`${cleanUrl}/wp-json/wp/v2/posts?per_page=${perPage}&_embed`, {
+        headers,
+      });
+
+      const data = await wpRes.json();
+      if (!wpRes.ok) {
+        throw new Error(data.message || "Failed to fetch posts from WordPress");
+      }
+
+      const posts = data.map((post: any) => ({
+        id: post.id,
+        title: post.title.rendered,
+        content: post.content.rendered,
+        excerpt: post.excerpt.rendered.replace(/<[^>]*>?/gm, ""),
+        categories: post._embedded?.["wp:term"]?.[0]?.map((t: any) => t.name) || [],
+        tags: post._embedded?.["wp:term"]?.[1]?.map((t: any) => t.name) || [],
+        featuredImageUrl: post._embedded?.["wp:featuredmedia"]?.[0]?.source_url || null,
+        status: post.status,
+        publishedUrl: post.link,
+        date: post.date,
+      }));
+
+      res.json(posts);
+    } catch (error: any) {
+      console.error("WP Posts Fetch Error:", error);
+      res.status(500).json({ error: error.message || "Internal server error" });
+    }
+  });
+
   app.post("/api/sync", async (req, res) => {
     const { wpUrl, username, password, wpPostId } = req.body;
     if (!wpUrl || !username || !password || !wpPostId) {
@@ -294,6 +448,23 @@ async function startServer() {
     } catch (error: any) {
       console.error("WP Sync Error:", error);
       res.status(500).json({ error: error.message || "Internal server error" });
+    }
+  });
+
+  app.post("/api/media", async (req, res) => {
+    const { wpUrl, username, password } = req.body;
+    try {
+      const cleanUrl = wpUrl.replace(/\/$/, "");
+      const auth = Buffer.from(`${username}:${password}`).toString("base64");
+      const response = await fetch(`${cleanUrl}/wp-json/wp/v2/media?per_page=50`, {
+        headers: {
+          "Authorization": `Basic ${auth}`,
+        },
+      });
+      const data = await response.json();
+      res.json(data);
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
     }
   });
 

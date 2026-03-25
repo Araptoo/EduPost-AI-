@@ -48,14 +48,45 @@ export interface ArticleVersion {
     plagiarism: number;
     aiSearch: number;
   };
-  featuredImageUrl?: string;
+  featuredImageUrl?: string | null;
   createdAt: number;
+  status: "draft" | "published" | "scheduled";
+  publishedUrl?: string | null;
+  targetSiteId?: string | null;
+  wpPostId?: string | null;
+  scheduledAt?: number | null;
+  socialMediaSnippets?: SocialMediaSnippet[];
+  personaId?: string | null;
+  resourceData?: ResourceData; // New field for structured resource data
+}
+
+export interface ResourceData {
+  grade: string;
+  term: string;
+  examType?: string;
+  year: string;
+  category: string; // e.g., "Assessments", "Notes", "Schemes of Work"
+  files: ResourceFile[];
+}
+
+export interface ResourceFile {
+  id: string;
+  name: string;
+  url: string;
+  subject: string;
+  format: "pdf" | "doc" | "docx" | "xls" | "xlsx" | "zip";
+  size?: string;
 }
 
 export interface ArticleDraft {
   id: string;
   userId: string;
   activeVersionId: string;
+  type: "article" | "resource"; // New field to distinguish types
+  status?: "draft" | "published" | "scheduled";
+  targetSiteId?: string | null;
+  wpPostId?: string | null;
+  publishedUrl?: string | null;
   versions: ArticleVersion[];
   imageSuggestions: ImageSuggestion[];
   uploadedImages: {
@@ -66,14 +97,7 @@ export interface ArticleDraft {
     caption?: string;
     description?: string;
   }[];
-  status: "draft" | "published" | "scheduled";
-  featuredImageUrl?: string;
   createdAt: number;
-  publishedUrl?: string;
-  targetSiteId?: string;
-  wpPostId?: string;
-  scheduledAt?: number;
-  socialMediaSnippets?: SocialMediaSnippet[];
 }
 
 export interface ImageSuggestion {
@@ -157,6 +181,7 @@ export interface ApiOptimizationSettings {
   maxArticleTokens: number;
   maxUtilityTokens: number;
   contextLimit: number;
+  enableSearchGrounding?: boolean;
 }
 
 export interface WPSettings {

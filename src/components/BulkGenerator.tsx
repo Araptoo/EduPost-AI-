@@ -28,14 +28,34 @@ import { db, auth, handleFirestoreError, OperationType } from "../lib/firebase";
 import { BulkJob, Persona, ArticleDraft, ArticleVersion, ApiOptimizationSettings } from "../types";
 import { logActivity } from "../lib/activity";
 import { generateEducationArticle } from "../lib/gemini";
+import localforage from "localforage";
+import LZString from "lz-string";
 
 interface BulkGeneratorProps {
   isSuperAdmin: boolean;
   personas: Persona[];
   optimization?: ApiOptimizationSettings;
+  drafts: ArticleDraft[];
+  setDrafts: (d: ArticleDraft[]) => void;
 }
 
-export default function BulkGenerator({ isSuperAdmin, personas, optimization }: BulkGeneratorProps) {
+// Helper to remove undefined values before saving to Firestore
+const sanitizeForFirestore = (obj: any): any => {
+  if (obj === undefined) return null;
+  if (obj === null || typeof obj !== 'object') return obj;
+  if (Array.isArray(obj)) {
+    return obj.map(item => sanitizeForFirestore(item));
+  }
+  const sanitized: any = {};
+  for (const key in obj) {
+    if (Object.prototype.hasOwnProperty.call(obj, key)) {
+      sanitized[key] = sanitizeForFirestore(obj[key]);
+    }
+  }
+  return sanitized;
+};
+
+export default function BulkGenerator({ isSuperAdmin, personas, optimization, drafts, setDrafts }: BulkGeneratorProps) {
   const [jobs, setJobs] = useState<BulkJob[]>([]);
   const [isAdding, setIsAdding] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -84,7 +104,7 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization }: 
         createdAt: Date.now()
       };
 
-      await setDoc(doc(db, "bulk_jobs", jobId), newJob);
+      await setDoc(doc(db, "bulk_jobs", jobId), sanitizeForFirestore(newJob));
       await logActivity("bulk_job_create", `Created bulk job with ${topics.length} topics`);
       
       setIsAdding(false);
@@ -147,32 +167,46 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization }: 
               categories: article.categories,
               scores: article.scores,
               featuredImageUrl: article.featuredImageUrl,
-              createdAt: Date.now()
+              createdAt: Date.now(),
+              status: "draft",
+              publishedUrl: "",
+              targetSiteId: "",
+              wpPostId: "",
+              scheduledAt: null,
+              socialMediaSnippets: article.socialMediaSnippets || [],
+              personaId: ""
             };
 
             const newDraft: ArticleDraft = {
               id: draftId,
               userId: auth.currentUser?.uid || "",
               activeVersionId: versionId,
+              type: "article",
+              status: "draft",
               versions: [newVersion],
               imageSuggestions: article.imageSuggestions,
               uploadedImages: [],
-              status: "draft",
               createdAt: Date.now()
             };
 
-            // Save Draft & Version
+            // Save Draft & Version to localforage and Firestore
             try {
-              await setDoc(doc(db, "drafts", draftId), {
-                id: newDraft.id,
-                userId: newDraft.userId,
-                activeVersionId: newDraft.activeVersionId,
-                status: newDraft.status,
-                createdAt: newDraft.createdAt
-              });
-              await setDoc(doc(db, "drafts", draftId, "versions", versionId), newVersion);
+              const draftToSave: ArticleDraft = {
+                ...newDraft,
+                versions: [newVersion as ArticleVersion]
+              };
+              
+              const newDrafts = [...drafts, draftToSave];
+              setDrafts(newDrafts);
+              const compressed = LZString.compressToUTF16(JSON.stringify(newDrafts));
+              await localforage.setItem(`drafts_${auth.currentUser.uid}`, compressed);
+
+              // Sync to Firestore
+              const draftRef = doc(db, "drafts", draftToSave.id);
+              await setDoc(draftRef, sanitizeForFirestore(draftToSave));
             } catch (error) {
-              handleFirestoreError(error, OperationType.WRITE, `drafts/${draftId}`);
+              console.error("Failed to save bulk draft", error);
+              handleFirestoreError(error, OperationType.WRITE, `drafts/${newDraft.id}`);
               throw error;
             }
 
@@ -230,13 +264,13 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization }: 
     <div className="p-6 max-w-6xl mx-auto">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-8">
         <div>
-          <h2 className="text-2xl font-bold text-slate-900">Bulk Article Generator</h2>
-          <p className="text-slate-500 text-sm">Generate dozens of articles at once from a list of topics.</p>
+          <h2 className="text-2xl font-bold text-foreground">Bulk Article Generator</h2>
+          <p className="text-muted-foreground text-sm">Generate dozens of articles at once from a list of topics.</p>
         </div>
         {!isAdding && (
           <button
             onClick={() => setIsAdding(true)}
-            className="flex items-center justify-center gap-2 bg-slate-900 hover:bg-slate-800 text-white px-4 py-2 rounded-xl font-bold transition-all shadow-lg shrink-0"
+            className="flex items-center justify-center gap-2 bg-primary hover:bg-primary-hover text-white px-4 py-2 rounded-xl font-bold transition-all shadow-lg shrink-0"
           >
             <Plus className="w-4 h-4" />
             New Bulk Job
@@ -245,12 +279,12 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization }: 
       </div>
 
       {isAdding && (
-        <div className="bg-white rounded-3xl shadow-xl border border-slate-200 p-8 mb-8 animate-in fade-in slide-in-from-top-4 duration-300">
+        <div className="bg-card rounded-3xl shadow-xl border border-border p-8 mb-8 animate-in fade-in slide-in-from-top-4 duration-300">
           <div className="flex items-center justify-between mb-6">
-            <h3 className="text-lg font-bold text-slate-900">Configure Bulk Job</h3>
+            <h3 className="text-lg font-bold text-foreground">Configure Bulk Job</h3>
             <button 
               onClick={() => setIsAdding(false)}
-              className="text-slate-400 hover:text-slate-600"
+              className="text-primary-foreground/70 hover:text-muted-foreground"
             >
               <X className="w-5 h-5" />
             </button>
@@ -259,24 +293,24 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization }: 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
             <div className="space-y-4">
               <div>
-                <label className="block text-xs font-bold text-slate-500 uppercase tracking-widest mb-2">Topics List (One per line)</label>
+                <label className="block text-xs font-bold text-muted-foreground uppercase tracking-widest mb-2">Topics List (One per line)</label>
                 <textarea
                   value={topicsText}
                   onChange={(e) => setTopicsText(e.target.value)}
                   placeholder="e.g. Grade 9 CBC Math Syllabus&#10;TSC Promotion List 2026&#10;New KNEC Exam Guidelines"
                   rows={10}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all font-sans text-sm leading-relaxed"
+                  className="w-full bg-background border border-border rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all font-sans text-sm leading-relaxed"
                 />
               </div>
             </div>
 
             <div className="space-y-6">
               <div>
-                <label className="block text-xs font-bold text-slate-500 uppercase tracking-widest mb-2">Select Writing Persona</label>
+                <label className="block text-xs font-bold text-muted-foreground uppercase tracking-widest mb-2">Select Writing Persona</label>
                 <select
                   value={selectedPersonaId}
                   onChange={(e) => setSelectedPersonaId(e.target.value)}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all"
+                  className="w-full bg-background border border-border rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all"
                 >
                   <option value="">Default (Professional Journalist)</option>
                   {personas.map(p => (
@@ -285,9 +319,9 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization }: 
                 </select>
               </div>
 
-              <div className="bg-amber-50 border border-amber-100 rounded-2xl p-4 flex gap-3">
-                <AlertCircle className="w-5 h-5 text-amber-500 shrink-0" />
-                <div className="text-xs text-amber-800 leading-relaxed">
+              <div className="bg-warning/10 border border-warning/20 rounded-2xl p-4 flex gap-3">
+                <AlertCircle className="w-5 h-5 text-warning shrink-0" />
+                <div className="text-xs text-warning leading-relaxed">
                   <p className="font-bold mb-1">Important Note:</p>
                   Bulk generation can take several minutes depending on the number of topics. Do not close this tab while processing is active.
                 </div>
@@ -295,10 +329,10 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization }: 
             </div>
           </div>
 
-          <div className="flex justify-end gap-3 mt-8 pt-6 border-t border-slate-100">
+          <div className="flex justify-end gap-3 mt-8 pt-6 border-t border-border">
             <button
               onClick={() => setIsAdding(false)}
-              className="px-6 py-2 rounded-xl font-bold text-slate-500 hover:bg-slate-50 transition-all"
+              className="px-6 py-2 rounded-xl font-bold text-muted-foreground hover:bg-background transition-all"
             >
               Cancel
             </button>
@@ -318,36 +352,36 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization }: 
         {jobs.map((job) => (
           <div 
             key={job.id}
-            className="bg-white rounded-2xl border border-slate-200 p-6 hover:shadow-md transition-all"
+            className="bg-card rounded-2xl border border-border p-6 hover:shadow-md transition-all"
           >
             <div className="flex items-center justify-between mb-4">
               <div className="flex items-center gap-4">
                 <div className={`w-10 h-10 rounded-xl flex items-center justify-center ${
                   job.status === "completed" ? "bg-emerald-100 text-emerald-600" :
-                  job.status === "failed" ? "bg-red-100 text-red-600" :
-                  "bg-slate-100 text-slate-600"
+                  job.status === "failed" ? "bg-destructive/10 text-destructive" :
+                  "bg-muted text-muted-foreground"
                 }`}>
                   {job.status === "completed" ? <CheckCircle2 className="w-5 h-5" /> :
                    job.status === "failed" ? <XCircle className="w-5 h-5" /> :
                    <Loader2 className={`w-5 h-5 ${job.status === "processing" ? "animate-spin" : ""}`} />}
                 </div>
                 <div>
-                  <h4 className="font-bold text-slate-900">Bulk Job: {new Date(job.createdAt).toLocaleDateString()}</h4>
-                  <p className="text-xs text-slate-500">{job.topics.length} topics • {job.status.toUpperCase()}</p>
+                  <h4 className="font-bold text-foreground">Bulk Job: {new Date(job.createdAt).toLocaleDateString()}</h4>
+                  <p className="text-xs text-muted-foreground">{job.topics.length} topics • {job.status.toUpperCase()}</p>
                 </div>
               </div>
               <button
                 onClick={() => handleDeleteJob(job.id)}
-                className="p-2 text-slate-400 hover:text-red-500 transition-colors"
+                className="p-2 text-primary-foreground/70 hover:text-destructive transition-colors"
               >
                 <Trash2 className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="w-full bg-slate-100 h-2 rounded-full overflow-hidden mb-4">
+            <div className="w-full bg-muted h-2 rounded-full overflow-hidden mb-4">
               <div 
                 className={`h-full transition-all duration-500 ${
-                  job.status === "failed" ? "bg-red-500" : "bg-emerald-500"
+                  job.status === "failed" ? "bg-destructive" : "bg-emerald-500"
                 }`}
                 style={{ width: `${job.progress}%` }}
               />
@@ -355,14 +389,14 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization }: 
 
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2">
               {job.results.map((res, idx) => (
-                <div key={idx} className="flex items-center justify-between bg-slate-50 px-3 py-2 rounded-lg border border-slate-100">
-                  <span className="text-xs font-medium text-slate-700 truncate flex-1 mr-2">{res.topic}</span>
+                <div key={idx} className="flex items-center justify-between bg-background px-3 py-2 rounded-lg border border-border">
+                  <span className="text-xs font-medium text-muted-foreground truncate flex-1 mr-2">{res.topic}</span>
                   {res.draftId ? (
                     <span className="text-[10px] bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded font-bold">READY</span>
                   ) : res.error ? (
-                    <span className="text-[10px] bg-red-100 text-red-700 px-1.5 py-0.5 rounded font-bold">ERROR</span>
+                    <span className="text-[10px] bg-destructive/10 text-destructive px-1.5 py-0.5 rounded font-bold">ERROR</span>
                   ) : (
-                    <span className="text-[10px] bg-slate-200 text-slate-500 px-1.5 py-0.5 rounded font-bold italic">WAITING</span>
+                    <span className="text-[10px] bg-muted-hover text-muted-foreground px-1.5 py-0.5 rounded font-bold italic">WAITING</span>
                   )}
                 </div>
               ))}
@@ -371,12 +405,12 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization }: 
         ))}
 
         {jobs.length === 0 && !isAdding && (
-          <div className="py-20 text-center bg-white rounded-3xl border border-dashed border-slate-300">
-            <div className="w-16 h-16 bg-slate-50 rounded-2xl flex items-center justify-center mx-auto mb-4">
-              <FileText className="w-8 h-8 text-slate-300" />
+          <div className="py-20 text-center bg-card rounded-3xl border border-dashed border-border-dark">
+            <div className="w-16 h-16 bg-background rounded-2xl flex items-center justify-center mx-auto mb-4">
+              <FileText className="w-8 h-8 text-primary-foreground" />
             </div>
-            <h3 className="text-lg font-bold text-slate-900 mb-1">No Bulk Jobs</h3>
-            <p className="text-slate-500 text-sm mb-6">Create a bulk job to generate multiple articles at once.</p>
+            <h3 className="text-lg font-bold text-foreground mb-1">No Bulk Jobs</h3>
+            <p className="text-muted-foreground text-sm mb-6">Create a bulk job to generate multiple articles at once.</p>
             <button
               onClick={() => setIsAdding(true)}
               className="inline-flex items-center gap-2 text-emerald-500 font-bold hover:underline"

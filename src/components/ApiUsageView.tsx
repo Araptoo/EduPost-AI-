@@ -66,65 +66,65 @@ export default function ApiUsageView({ isSuperAdmin = false }: { isSuperAdmin?: 
     <div className="p-8 max-w-6xl mx-auto">
       <div className="flex items-center justify-between mb-8">
         <div>
-          <h1 className="text-3xl font-bold text-slate-900 flex items-center gap-3">
+          <h1 className="text-3xl font-bold text-foreground flex items-center gap-3">
             <Activity className="w-8 h-8 text-emerald-500" />
             API Usage Tracking
           </h1>
-          <p className="text-slate-500 mt-1">Monitor Gemini API consumption and costs</p>
+          <p className="text-muted-foreground mt-1">Monitor Gemini API consumption and costs</p>
         </div>
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
-        <div className="bg-white p-6 rounded-3xl shadow-xl border border-slate-200">
+        <div className="bg-card p-6 rounded-3xl shadow-xl border border-border">
           <div className="flex items-center gap-3 mb-4">
             <div className="w-10 h-10 bg-emerald-50 rounded-xl flex items-center justify-center text-emerald-500">
               <TrendingUp className="w-5 h-5" />
             </div>
-            <span className="text-sm font-bold text-slate-400 uppercase tracking-widest">Total Tokens</span>
+            <span className="text-sm font-bold text-primary-foreground/70 uppercase tracking-widest">Total Tokens</span>
           </div>
-          <div className="text-4xl font-black text-slate-900">{totalTokens.toLocaleString()}</div>
-          <div className="text-xs text-slate-400 mt-2">Across last {usage.length} calls</div>
+          <div className="text-4xl font-black text-foreground">{totalTokens.toLocaleString()}</div>
+          <div className="text-xs text-primary-foreground/70 mt-2">Across last {usage.length} calls</div>
         </div>
-        <div className="bg-white p-6 rounded-3xl shadow-xl border border-slate-200">
+        <div className="bg-card p-6 rounded-3xl shadow-xl border border-border">
           <div className="flex items-center gap-3 mb-4">
-            <div className="w-10 h-10 bg-blue-50 rounded-xl flex items-center justify-center text-blue-500">
+            <div className="w-10 h-10 bg-info/10 rounded-xl flex items-center justify-center text-info">
               <BarChart3 className="w-5 h-5" />
             </div>
-            <span className="text-sm font-bold text-slate-400 uppercase tracking-widest">Avg. per Call</span>
+            <span className="text-sm font-bold text-primary-foreground/70 uppercase tracking-widest">Avg. per Call</span>
           </div>
-          <div className="text-4xl font-black text-slate-900">{avgTokens.toLocaleString()}</div>
-          <div className="text-xs text-slate-400 mt-2">Tokens per request</div>
+          <div className="text-4xl font-black text-foreground">{avgTokens.toLocaleString()}</div>
+          <div className="text-xs text-primary-foreground/70 mt-2">Tokens per request</div>
         </div>
-        <div className="bg-white p-6 rounded-3xl shadow-xl border border-slate-200">
+        <div className="bg-card p-6 rounded-3xl shadow-xl border border-border">
           <div className="flex items-center gap-3 mb-4">
-            <div className="w-10 h-10 bg-amber-50 rounded-xl flex items-center justify-center text-amber-500">
+            <div className="w-10 h-10 bg-warning/10 rounded-xl flex items-center justify-center text-warning">
               <DollarSign className="w-5 h-5" />
             </div>
-            <span className="text-sm font-bold text-slate-400 uppercase tracking-widest">Est. Cost</span>
+            <span className="text-sm font-bold text-primary-foreground/70 uppercase tracking-widest">Est. Cost</span>
           </div>
-          <div className="text-4xl font-black text-slate-900">${estimatedCost.toFixed(4)}</div>
-          <div className="text-xs text-slate-400 mt-2">Based on current rates</div>
+          <div className="text-4xl font-black text-foreground">${estimatedCost.toFixed(4)}</div>
+          <div className="text-xs text-primary-foreground/70 mt-2">Based on current rates</div>
         </div>
       </div>
 
-      <div className="bg-white rounded-3xl shadow-xl border border-slate-200 overflow-hidden">
-        <div className="p-6 border-b border-slate-100 bg-slate-50/50 flex flex-col md:flex-row gap-4">
+      <div className="bg-card rounded-3xl shadow-xl border border-border overflow-hidden">
+        <div className="p-6 border-b border-border bg-background/50 flex flex-col md:flex-row gap-4">
           <div className="relative flex-1">
-            <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-400" />
+            <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-primary-foreground/70" />
             <input
               type="text"
               placeholder="Search by model or user ID..."
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
-              className="w-full pl-12 pr-4 py-3 bg-white border border-slate-200 rounded-2xl focus:ring-2 focus:ring-emerald-500 outline-none transition-all"
+              className="w-full pl-12 pr-4 py-3 bg-card border border-border rounded-2xl focus:ring-2 focus:ring-emerald-500 outline-none transition-all"
             />
           </div>
           <div className="flex gap-2">
-            <button className="flex items-center gap-2 px-4 py-3 bg-white border border-slate-200 rounded-2xl text-slate-600 hover:bg-slate-50 transition-colors">
+            <button className="flex items-center gap-2 px-4 py-3 bg-card border border-border rounded-2xl text-muted-foreground hover:bg-background transition-colors">
               <Filter className="w-4 h-4" />
               Filter
             </button>
-            <button className="flex items-center gap-2 px-4 py-3 bg-white border border-slate-200 rounded-2xl text-slate-600 hover:bg-slate-50 transition-colors">
+            <button className="flex items-center gap-2 px-4 py-3 bg-card border border-border rounded-2xl text-muted-foreground hover:bg-background transition-colors">
               <Calendar className="w-4 h-4" />
               Date Range
             </button>
@@ -134,44 +134,44 @@ export default function ApiUsageView({ isSuperAdmin = false }: { isSuperAdmin?: 
         <div className="overflow-x-auto">
           <table className="w-full text-left border-collapse">
             <thead>
-              <tr className="bg-slate-50/50">
-                <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-widest border-b border-slate-100">Timestamp</th>
-                <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-widest border-b border-slate-100">Model</th>
-                <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-widest border-b border-slate-100">Prompt</th>
-                <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-widest border-b border-slate-100">Candidates</th>
-                <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-widest border-b border-slate-100">Total</th>
-                <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-widest border-b border-slate-100">User</th>
+              <tr className="bg-background/50">
+                <th className="px-6 py-4 text-xs font-bold text-primary-foreground/70 uppercase tracking-widest border-b border-border">Timestamp</th>
+                <th className="px-6 py-4 text-xs font-bold text-primary-foreground/70 uppercase tracking-widest border-b border-border">Model</th>
+                <th className="px-6 py-4 text-xs font-bold text-primary-foreground/70 uppercase tracking-widest border-b border-border">Prompt</th>
+                <th className="px-6 py-4 text-xs font-bold text-primary-foreground/70 uppercase tracking-widest border-b border-border">Candidates</th>
+                <th className="px-6 py-4 text-xs font-bold text-primary-foreground/70 uppercase tracking-widest border-b border-border">Total</th>
+                <th className="px-6 py-4 text-xs font-bold text-primary-foreground/70 uppercase tracking-widest border-b border-border">User</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {filteredUsage.map((u) => (
-                <tr key={u.id} className="hover:bg-slate-50/50 transition-colors group">
+                <tr key={u.id} className="hover:bg-background/50 transition-colors group">
                   <td className="px-6 py-4 whitespace-nowrap">
-                    <div className="text-sm text-slate-500">
+                    <div className="text-sm text-muted-foreground">
                       {new Date(u.timestamp).toLocaleString()}
                     </div>
                   </td>
                   <td className="px-6 py-4">
-                    <div className="text-sm font-bold text-slate-900">{u.model}</div>
+                    <div className="text-sm font-bold text-foreground">{u.model}</div>
                   </td>
                   <td className="px-6 py-4">
-                    <div className="text-sm text-slate-600">{u.promptTokens.toLocaleString()}</div>
+                    <div className="text-sm text-muted-foreground">{u.promptTokens.toLocaleString()}</div>
                   </td>
                   <td className="px-6 py-4">
-                    <div className="text-sm text-slate-600">{u.candidatesTokens.toLocaleString()}</div>
+                    <div className="text-sm text-muted-foreground">{u.candidatesTokens.toLocaleString()}</div>
                   </td>
                   <td className="px-6 py-4">
                     <div className="text-sm font-bold text-emerald-600">{u.totalTokens.toLocaleString()}</div>
                   </td>
                   <td className="px-6 py-4">
-                    <div className="text-sm text-slate-900 font-medium">{u.userEmail || "Unknown"}</div>
-                    <div className="text-[10px] text-slate-400 font-mono">{u.userId}</div>
+                    <div className="text-sm text-foreground font-medium">{u.userEmail || "Unknown"}</div>
+                    <div className="text-[10px] text-primary-foreground/70 font-mono">{u.userId}</div>
                   </td>
                 </tr>
               ))}
               {filteredUsage.length === 0 && !loading && (
                 <tr>
-                  <td colSpan={6} className="px-6 py-12 text-center text-slate-400">
+                  <td colSpan={6} className="px-6 py-12 text-center text-primary-foreground/70">
                     No API usage records found matching your search.
                   </td>
                 </tr>

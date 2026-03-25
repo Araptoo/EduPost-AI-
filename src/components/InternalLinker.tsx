@@ -21,11 +21,11 @@ export default function InternalLinker({
     setIsGenerating(true);
     try {
       const allArticles = allDrafts
-        .filter(d => d.publishedUrl)
         .map(d => {
           const activeVersion = d.versions.find(v => v.id === d.activeVersionId) || d.versions[0];
-          return { title: activeVersion?.title || "Untitled", url: d.publishedUrl! };
-        });
+          return { title: activeVersion?.title || "Untitled", url: activeVersion?.publishedUrl || "" };
+        })
+        .filter(a => a.url);
       
       const result = await generateInternalLinkSuggestions(article, allArticles, optimization);
       setSuggestions(result);
@@ -37,14 +37,14 @@ export default function InternalLinker({
   };
 
   return (
-    <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-6">
-      <h3 className="text-sm font-bold text-slate-900 mb-4 flex items-center gap-2">
-        <Link className="w-4 h-4 text-blue-500" /> Internal Linking
+    <div className="bg-card rounded-2xl shadow-sm border border-border p-6">
+      <h3 className="text-sm font-bold text-foreground mb-4 flex items-center gap-2">
+        <Link className="w-4 h-4 text-info" /> Internal Linking
       </h3>
       <button
         onClick={handleGenerate}
         disabled={isGenerating}
-        className="w-full flex items-center justify-center gap-2 px-4 py-2 bg-blue-50 text-blue-700 rounded-lg text-sm font-bold hover:bg-blue-100 transition-all disabled:opacity-50 mb-4"
+        className="w-full flex items-center justify-center gap-2 px-4 py-2 bg-info/10 text-info rounded-lg text-sm font-bold hover:bg-info/20 transition-all disabled:opacity-50 mb-4"
       >
         {isGenerating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
         Suggest Links
@@ -53,14 +53,14 @@ export default function InternalLinker({
         {suggestions.map((s, i) => (
           <div
             key={i}
-            className="p-3 bg-slate-50 rounded-xl border border-slate-100 text-xs space-y-2"
+            className="p-3 bg-background rounded-xl border border-border text-xs space-y-2"
           >
-            <div className="font-bold text-slate-900">{s.text}</div>
-            <div className="text-blue-600 truncate text-[10px]">{s.url}</div>
-            {s.reason && <p className="text-slate-500 italic text-[10px]">{s.reason}</p>}
+            <div className="font-bold text-foreground">{s.text}</div>
+            <div className="text-info truncate text-[10px]">{s.url}</div>
+            {s.reason && <p className="text-muted-foreground italic text-[10px]">{s.reason}</p>}
             <button
               onClick={() => onInsertLink(s.text, s.url)}
-              className="w-full py-1.5 bg-white border border-blue-200 text-blue-600 rounded-lg font-bold hover:bg-blue-50 transition-all"
+              className="w-full py-1.5 bg-card border border-info/30 text-info rounded-lg font-bold hover:bg-info/10 transition-all"
             >
               Insert Link
             </button>

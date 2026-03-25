@@ -120,8 +120,8 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
     <div className="p-6 max-w-6xl mx-auto">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-8">
         <div>
-          <h2 className="text-2xl font-bold text-slate-900">Teacher Personas</h2>
-          <p className="text-slate-500 text-sm">Define AI writing styles for consistent content tone.</p>
+          <h2 className="text-2xl font-bold text-foreground">Teacher Personas</h2>
+          <p className="text-muted-foreground text-sm">Define AI writing styles for consistent content tone.</p>
         </div>
         {isSuperAdmin && !isAdding && (
           <button
@@ -135,9 +135,9 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
       </div>
 
       {isAdding && (
-        <div className="bg-white rounded-3xl shadow-xl border border-slate-200 p-8 mb-8 animate-in fade-in slide-in-from-top-4 duration-300">
+        <div className="bg-card rounded-3xl shadow-xl border border-border p-8 mb-8 animate-in fade-in slide-in-from-top-4 duration-300">
           <div className="flex items-center justify-between mb-6">
-            <h3 className="text-lg font-bold text-slate-900">
+            <h3 className="text-lg font-bold text-foreground">
               {editingId ? "Edit Persona" : "Create New Persona"}
             </h3>
             <button 
@@ -146,7 +146,7 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
                 setEditingId(null);
                 setFormData({ name: "", description: "", instructions: "", tone: "Professional", isDefault: false });
               }}
-              className="text-slate-400 hover:text-slate-600"
+              className="text-primary-foreground/70 hover:text-muted-foreground"
             >
               <X className="w-5 h-5" />
             </button>
@@ -155,21 +155,21 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div className="space-y-4">
               <div>
-                <label className="block text-xs font-bold text-slate-500 uppercase tracking-widest mb-2">Persona Name</label>
+                <label className="block text-xs font-bold text-muted-foreground uppercase tracking-widest mb-2">Persona Name</label>
                 <input
                   type="text"
                   value={formData.name}
                   onChange={(e) => setFormData({ ...formData, name: e.target.value })}
                   placeholder="e.g., Strict Examiner"
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all"
+                  className="w-full bg-background border border-border rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all"
                 />
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-500 uppercase tracking-widest mb-2">Tone / Style</label>
+                <label className="block text-xs font-bold text-muted-foreground uppercase tracking-widest mb-2">Tone / Style</label>
                 <select
                   value={formData.tone}
                   onChange={(e) => setFormData({ ...formData, tone: e.target.value })}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all"
+                  className="w-full bg-background border border-border rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all"
                 >
                   <option>Professional</option>
                   <option>Friendly / Supportive</option>
@@ -180,13 +180,13 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
                 </select>
               </div>
               <div>
-                <label className="block text-xs font-bold text-slate-500 uppercase tracking-widest mb-2">Short Description</label>
+                <label className="block text-xs font-bold text-muted-foreground uppercase tracking-widest mb-2">Short Description</label>
                 <textarea
                   value={formData.description}
                   onChange={(e) => setFormData({ ...formData, description: e.target.value })}
                   placeholder="What is this persona used for?"
                   rows={2}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all resize-none"
+                  className="w-full bg-background border border-border rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all resize-none"
                 />
               </div>
               <div className="flex items-center gap-3">
@@ -195,42 +195,42 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
                   id="isDefault"
                   checked={formData.isDefault}
                   onChange={(e) => setFormData({ ...formData, isDefault: e.target.checked })}
-                  className="w-4 h-4 text-emerald-500 border-slate-300 rounded focus:ring-emerald-500"
+                  className="w-4 h-4 text-emerald-500 border-border-dark rounded focus:ring-emerald-500"
                 />
-                <label htmlFor="isDefault" className="text-sm text-slate-600 font-medium">Set as default persona</label>
+                <label htmlFor="isDefault" className="text-sm text-muted-foreground font-medium">Set as default persona</label>
               </div>
             </div>
 
             <div className="space-y-4">
               <div>
-                <label className="block text-xs font-bold text-slate-500 uppercase tracking-widest mb-2">AI Instructions (System Prompt)</label>
+                <label className="block text-xs font-bold text-muted-foreground uppercase tracking-widest mb-2">AI Instructions (System Prompt)</label>
                 <textarea
                   value={formData.instructions}
                   onChange={(e) => setFormData({ ...formData, instructions: e.target.value })}
                   placeholder="Detailed instructions for the AI on how to write in this persona..."
                   rows={8}
-                  className="w-full bg-slate-50 border border-slate-200 rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all font-mono text-sm leading-relaxed"
+                  className="w-full bg-background border border-border rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all font-mono text-sm leading-relaxed"
                 />
-                <p className="text-[10px] text-slate-400 mt-2 italic">
+                <p className="text-[10px] text-primary-foreground/70 mt-2 italic">
                   Tip: Be specific about vocabulary, sentence length, and formatting preferences.
                 </p>
               </div>
             </div>
           </div>
 
-          <div className="flex justify-end gap-3 mt-8 pt-6 border-t border-slate-100">
+          <div className="flex justify-end gap-3 mt-8 pt-6 border-t border-border">
             <button
               onClick={() => {
                 setIsAdding(false);
                 setEditingId(null);
               }}
-              className="px-6 py-2 rounded-xl font-bold text-slate-500 hover:bg-slate-50 transition-all"
+              className="px-6 py-2 rounded-xl font-bold text-muted-foreground hover:bg-background transition-all"
             >
               Cancel
             </button>
             <button
               onClick={handleSave}
-              className="flex items-center gap-2 bg-slate-900 hover:bg-slate-800 text-white px-8 py-2 rounded-xl font-bold transition-all shadow-lg"
+              className="flex items-center gap-2 bg-primary hover:bg-primary-hover text-white px-8 py-2 rounded-xl font-bold transition-all shadow-lg"
             >
               <Save className="w-4 h-4" />
               {editingId ? "Update Persona" : "Create Persona"}
@@ -243,7 +243,7 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
         {personas.map((persona) => (
           <div 
             key={persona.id}
-            className="bg-white rounded-3xl border border-slate-200 p-6 hover:shadow-xl hover:border-emerald-500/30 transition-all group relative overflow-hidden"
+            className="bg-card rounded-3xl border border-border p-6 hover:shadow-xl hover:border-emerald-500/30 transition-all group relative overflow-hidden"
           >
             {persona.isDefault && (
               <div className="absolute top-0 right-0 bg-emerald-500 text-white text-[10px] font-bold px-3 py-1 rounded-bl-xl uppercase tracking-widest">
@@ -252,23 +252,23 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
             )}
             
             <div className="flex items-start gap-4 mb-4">
-              <div className="w-12 h-12 bg-slate-100 rounded-2xl flex items-center justify-center text-slate-400 group-hover:bg-emerald-50 group-hover:text-emerald-500 transition-colors">
+              <div className="w-12 h-12 bg-muted rounded-2xl flex items-center justify-center text-primary-foreground/70 group-hover:bg-emerald-50 group-hover:text-emerald-500 transition-colors">
                 <UserCircle className="w-6 h-6" />
               </div>
               <div className="flex-1 min-w-0">
-                <h4 className="font-bold text-slate-900 truncate">{persona.name}</h4>
-                <span className="text-[10px] bg-slate-100 text-slate-500 px-2 py-0.5 rounded-full font-bold uppercase tracking-wider">
+                <h4 className="font-bold text-foreground truncate">{persona.name}</h4>
+                <span className="text-[10px] bg-muted text-muted-foreground px-2 py-0.5 rounded-full font-bold uppercase tracking-wider">
                   {persona.tone}
                 </span>
               </div>
             </div>
 
-            <p className="text-sm text-slate-500 mb-6 line-clamp-2 min-h-[40px]">
+            <p className="text-sm text-muted-foreground mb-6 line-clamp-2 min-h-[40px]">
               {persona.description || "No description provided."}
             </p>
 
-            <div className="flex items-center justify-between pt-4 border-t border-slate-50">
-              <div className="flex items-center gap-2 text-slate-400">
+            <div className="flex items-center justify-between pt-4 border-t border-border">
+              <div className="flex items-center gap-2 text-primary-foreground/70">
                 <MessageSquare className="w-4 h-4" />
                 <span className="text-xs font-medium">Custom Instructions</span>
               </div>
@@ -277,14 +277,14 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
                 <div className="flex items-center gap-1">
                   <button
                     onClick={() => startEdit(persona)}
-                    className="p-2 text-slate-400 hover:text-emerald-500 hover:bg-emerald-50 rounded-lg transition-all"
+                    className="p-2 text-primary-foreground/70 hover:text-emerald-500 hover:bg-emerald-50 rounded-lg transition-all"
                     title="Edit"
                   >
                     <Edit3 className="w-4 h-4" />
                   </button>
                   <button
                     onClick={() => handleDelete(persona.id, persona.name)}
-                    className="p-2 text-slate-400 hover:text-red-500 hover:bg-red-50 rounded-lg transition-all"
+                    className="p-2 text-primary-foreground/70 hover:text-destructive hover:bg-destructive/10 rounded-lg transition-all"
                     title="Delete"
                   >
                     <Trash2 className="w-4 h-4" />
@@ -296,12 +296,12 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
         ))}
 
         {personas.length === 0 && !isAdding && (
-          <div className="col-span-full py-20 text-center bg-white rounded-3xl border border-dashed border-slate-300">
-            <div className="w-16 h-16 bg-slate-50 rounded-2xl flex items-center justify-center mx-auto mb-4">
-              <UserCircle className="w-8 h-8 text-slate-300" />
+          <div className="col-span-full py-20 text-center bg-card rounded-3xl border border-dashed border-border-dark">
+            <div className="w-16 h-16 bg-background rounded-2xl flex items-center justify-center mx-auto mb-4">
+              <UserCircle className="w-8 h-8 text-primary-foreground" />
             </div>
-            <h3 className="text-lg font-bold text-slate-900 mb-1">No Personas Found</h3>
-            <p className="text-slate-500 text-sm mb-6">Create your first AI writing persona to get started.</p>
+            <h3 className="text-lg font-bold text-foreground mb-1">No Personas Found</h3>
+            <p className="text-muted-foreground text-sm mb-6">Create your first AI writing persona to get started.</p>
             {isSuperAdmin && (
               <button
                 onClick={() => setIsAdding(true)}

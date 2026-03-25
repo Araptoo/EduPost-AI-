@@ -39,9 +39,11 @@ import {
   getDoc,
   getDocs,
   orderBy,
-  limit
+  limit,
+  documentId
 } from "firebase/firestore";
-import { auth, db, googleProvider, handleFirestoreError, OperationType } from "./lib/firebase";
+import { auth, db, googleProvider, handleFirestoreError, OperationType, storage } from "./lib/firebase";
+import { ref, uploadString, getDownloadURL } from "firebase/storage";
 import Dashboard from "./components/Dashboard";
 import CalendarView from "./components/CalendarView";
 import Settings from "./components/Settings";
@@ -53,9 +55,28 @@ import ActivityLogView from "./components/ActivityLogView";
 import ApiUsageView from "./components/ApiUsageView";
 import PersonaManagement from "./components/PersonaManagement";
 import BulkGenerator from "./components/BulkGenerator";
+import ResourceGenerator from "./components/ResourceGenerator";
 import Help from "./components/Help";
 import { ArticleDraft, WPSettings, TeamMember, AppUser, ArticleVersion, WPSite, Persona } from "./types";
 import { logActivity } from "./lib/activity";
+import localforage from "localforage";
+import LZString from "lz-string";
+
+// Helper to remove undefined values before saving to Firestore
+const sanitizeForFirestore = (obj: any): any => {
+  if (obj === undefined) return null;
+  if (obj === null || typeof obj !== 'object') return obj;
+  if (Array.isArray(obj)) {
+    return obj.map(item => sanitizeForFirestore(item));
+  }
+  const sanitized: any = {};
+  for (const key in obj) {
+    if (Object.prototype.hasOwnProperty.call(obj, key)) {
+      sanitized[key] = sanitizeForFirestore(obj[key]);
+    }
+  }
+  return sanitized;
+};
 
 class ErrorBoundary extends Component<
   { children: React.ReactNode },
@@ -83,18 +104,18 @@ class ErrorBoundary extends Component<
       }
 
       return (
-        <div className="h-screen w-screen flex flex-col items-center justify-center bg-slate-50 p-6 text-center">
-          <div className="max-w-md w-full bg-white rounded-3xl shadow-2xl border border-slate-200 p-10">
-            <div className="w-16 h-16 bg-red-100 rounded-2xl flex items-center justify-center mx-auto mb-6">
-              <X className="w-8 h-8 text-red-500" />
+        <div className="h-screen w-screen flex flex-col items-center justify-center bg-background p-6 text-center">
+          <div className="max-w-md w-full bg-card rounded-3xl shadow-2xl border border-border p-10">
+            <div className="w-16 h-16 bg-destructive/10 rounded-2xl flex items-center justify-center mx-auto mb-6">
+              <X className="w-8 h-8 text-destructive" />
             </div>
-            <h2 className="text-2xl font-bold text-slate-900 mb-2">Application Error</h2>
-            <p className="text-slate-500 mb-6 text-sm leading-relaxed">
+            <h2 className="text-2xl font-bold text-foreground mb-2">Application Error</h2>
+            <p className="text-muted-foreground mb-6 text-sm leading-relaxed">
               {errorMessage}
             </p>
             <button
               onClick={() => window.location.reload()}
-              className="w-full bg-slate-900 hover:bg-slate-800 text-white py-3 rounded-xl font-bold transition-all"
+              className="w-full bg-primary hover:bg-primary-hover text-white py-3 rounded-xl font-bold transition-all"
             >
               Reload Application
             </button>
@@ -114,7 +135,7 @@ export default function App() {
   const [appUser, setAppUser] = useState<AppUser | null>(null);
   const [isAuthReady, setIsAuthReady] = useState(false);
   const [activeTab, setActiveTab] = useState<
-    "dashboard" | "settings" | "editor" | "calendar" | "competitors" | "team" | "analytics" | "activity" | "usage" | "personas" | "bulk" | "help"
+    "dashboard" | "settings" | "editor" | "calendar" | "competitors" | "team" | "analytics" | "activity" | "usage" | "personas" | "bulk" | "resources" | "help"
   >("dashboard");
   const [drafts, setDrafts] = useState<ArticleDraft[]>([]);
   const [personas, setPersonas] = useState<Persona[]>([]);
@@ -127,6 +148,8 @@ export default function App() {
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
   const [showExitConfirmation, setShowExitConfirmation] = useState(false);
+
+  const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
   // Accidental Page Exit Prevention
   useEffect(() => {
@@ -234,53 +257,35 @@ export default function App() {
 
     const isSuperAdmin = appUser.role === "superadmin";
 
-    // Sync Drafts
-    const draftsQuery = isSuperAdmin 
-      ? query(collection(db, "drafts"))
-      : query(collection(db, "drafts"), where("userId", "==", user.uid));
-
-    const unsubscribeDrafts = onSnapshot(draftsQuery, (snapshot) => {
-      const draftsData = snapshot.docs.map(doc => ({ ...doc.data(), versions: [] } as ArticleDraft));
-      setDrafts(prev => {
-        // Merge with existing versions if any
-        return draftsData.map(d => {
-          const existing = prev.find(p => p.id === d.id);
-          return { ...d, versions: existing?.versions || [] };
-        });
-      });
-    }, (error) => {
-      handleFirestoreError(error, OperationType.GET, "drafts_sync");
-    });
-
-    // Sync Versions
-    const versionsQuery = isSuperAdmin
-      ? query(collectionGroup(db, "versions"))
-      : query(collectionGroup(db, "versions"), where("userId", "==", user.uid));
-
-    const unsubscribeVersions = onSnapshot(versionsQuery, (vSnap) => {
-      const allVersions = vSnap.docs.map(vDoc => vDoc.data() as ArticleVersion);
-      setDrafts(prev => {
-        return prev.map(draft => {
-          const draftVersions = allVersions
-            .filter(v => v.draftId === draft.id)
-            .sort((a, b) => b.createdAt - a.createdAt);
-          return { ...draft, versions: draftVersions };
-        });
-      });
-    }, (error) => {
-      handleFirestoreError(error, OperationType.GET, "versions_group");
-    });
-
-    // Sync Settings (Current User)
-    const settingsDoc = doc(db, "settings", user.uid);
-    const unsubscribeSettings = onSnapshot(settingsDoc, (doc) => {
-      if (doc.exists()) {
-        const data = doc.data() as WPSettings;
-        setSettings(prev => ({ ...data, sites: prev.sites })); // Keep current sites
+    // Load Drafts from Local Storage (IndexedDB)
+    const loadLocalDrafts = async () => {
+      try {
+        const compressedDrafts = await localforage.getItem<string>(`drafts_${user.uid}`);
+        if (compressedDrafts) {
+          let decompressed = LZString.decompressFromUTF16(compressedDrafts);
+          if (!decompressed) {
+            decompressed = LZString.decompress(compressedDrafts);
+          }
+          if (decompressed) {
+            setDrafts(JSON.parse(decompressed));
+          }
+        }
+      } catch (error) {
+        console.error("Failed to load local drafts", error);
       }
-    }, (error) => {
-      handleFirestoreError(error, OperationType.GET, "settings_sync");
-    });
+    };
+    loadLocalDrafts();
+
+    // Sync Settings (Current User) from LocalStorage
+    const localSettings = localStorage.getItem(`settings_${user.uid}`);
+    if (localSettings) {
+      try {
+        const parsed = JSON.parse(localSettings);
+        setSettings(prev => ({ ...parsed, sites: prev.sites }));
+      } catch (e) {
+        console.error("Failed to parse local settings", e);
+      }
+    }
 
     // Sync Sites (Shared Collection)
     const sitesQuery = isSuperAdmin
@@ -299,7 +304,7 @@ export default function App() {
     // Sync Team Members (Superadmin sees all)
     const teamQuery = isSuperAdmin 
       ? query(collection(db, "users"))
-      : query(collection(db, "users"), where("id", "==", user.uid));
+      : query(collection(db, "users"), where(documentId(), "==", user.uid));
     
     const unsubscribeTeam = onSnapshot(teamQuery, (snap) => {
       const members = snap.docs.map(doc => doc.data() as AppUser);
@@ -317,13 +322,29 @@ export default function App() {
       handleFirestoreError(error, OperationType.GET, "personas_sync");
     });
 
+    // Sync Drafts (Cloud Sync)
+    const draftsQuery = query(collection(db, "drafts"), where("userId", "==", user.uid));
+    const unsubscribeDrafts = onSnapshot(draftsQuery, (snap) => {
+      const cloudDrafts = snap.docs.map(doc => doc.data() as ArticleDraft);
+      if (cloudDrafts.length > 0) {
+        setDrafts(cloudDrafts);
+        // Also update local storage for offline access
+        try {
+          const compressed = LZString.compressToUTF16(JSON.stringify(cloudDrafts));
+          localforage.setItem(`drafts_${user.uid}`, compressed);
+        } catch (e) {
+          console.error("Failed to update local cache from cloud", e);
+        }
+      }
+    }, (error) => {
+      handleFirestoreError(error, OperationType.GET, "drafts_sync");
+    });
+
     return () => {
-      unsubscribeDrafts();
-      unsubscribeVersions();
-      unsubscribeSettings();
       unsubscribeSites();
       unsubscribeTeam();
       unsubscribePersonas();
+      unsubscribeDrafts();
     };
   }, [user, appUser]);
 
@@ -333,14 +354,20 @@ export default function App() {
 
     const checkScheduled = async () => {
       const now = Date.now();
-      const duePosts = drafts.filter(d => d.status === "scheduled" && d.scheduledAt && d.scheduledAt <= now);
+      const duePosts = drafts.filter(d => {
+        const activeVersion = d.versions?.find(v => v.id === d.activeVersionId) || d.versions?.[0];
+        if (!activeVersion) return false;
+        return activeVersion?.status === "scheduled" && activeVersion?.scheduledAt && activeVersion?.scheduledAt <= now;
+      });
 
       for (const draft of duePosts) {
           try {
-            const activeVersion = draft.versions.find(v => v.id === draft.activeVersionId) || draft.versions[0];
-            const targetSite = settings.sites.find(s => s.id === draft.targetSiteId);
+            const activeVersion = draft.versions?.find(v => v.id === draft.activeVersionId) || draft.versions?.[0];
+            if (!activeVersion) continue;
             
-            if (!activeVersion || !targetSite) continue;
+            const targetSite = settings.sites.find(s => s.id === activeVersion.targetSiteId);
+            
+            if (!targetSite) continue;
   
             console.log(`Auto-publishing scheduled post: ${draft.id}`);
             
@@ -357,27 +384,47 @@ export default function App() {
                 status: "publish",
                 tags: activeVersion.tags,
                 categories: activeVersion.categories,
-                wpPostId: draft.wpPostId,
-                featuredImageUrl: draft.featuredImageUrl,
+                wpPostId: activeVersion.wpPostId,
+                featuredImageUrl: activeVersion.featuredImageUrl,
                 socialMedia: settings.socialMedia,
-                socialMediaSnippets: draft.socialMediaSnippets,
+                socialMediaSnippets: activeVersion.socialMediaSnippets,
               }),
             });
   
             if (res.ok) {
               const data = await res.json();
-              await setDoc(doc(db, "drafts", draft.id), {
-                ...draft,
-                status: "published",
-                publishedUrl: data.postUrl,
-                wpPostId: data.wpPostId,
-                scheduledAt: null
-              }, { merge: true });
+              
+              // Update the active version and draft in localforage
+              const updatedDrafts = drafts.map(d => {
+                if (d.id === draft.id) {
+                  const updatedVersions = d.versions?.map(v => {
+                    if (v.id === activeVersion.id) {
+                      return {
+                        ...v,
+                        status: "published" as const,
+                        publishedUrl: data.postUrl,
+                        wpPostId: data.wpPostId,
+                        scheduledAt: null
+                      };
+                    }
+                    return v;
+                  });
+                  return {
+                    ...d,
+                    status: "published" as const,
+                    versions: updatedVersions
+                  };
+                }
+                return d;
+              });
+              
+              setDrafts(updatedDrafts);
+              const compressed = LZString.compressToUTF16(JSON.stringify(updatedDrafts));
+              await localforage.setItem(`drafts_${user.uid}`, compressed);
               
               await logActivity("auto_publish", `Auto-published scheduled post: ${activeVersion.title}`);
             }
           } catch (error) {
-            handleFirestoreError(error, OperationType.WRITE, `drafts/${draft.id}`);
             console.error(`Failed to auto-publish draft ${draft.id}:`, error);
           }
       }
@@ -412,13 +459,12 @@ export default function App() {
   const saveSettings = async (newSettings: WPSettings) => {
     if (!user) return;
     try {
-      await setDoc(doc(db, "settings", user.uid), {
-        ...newSettings,
-        userId: user.uid
-      });
+      const settingsToSave = { ...newSettings, userId: user.uid };
+      localStorage.setItem(`settings_${user.uid}`, JSON.stringify(settingsToSave));
+      setSettings(prev => ({ ...settingsToSave, sites: prev.sites }));
       await logActivity("settings_update", "Updated WordPress settings");
     } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, `settings/${user.uid}`);
+      console.error("Failed to save settings locally", error);
     }
   };
 
@@ -429,7 +475,7 @@ export default function App() {
 
   if (!isAuthReady) {
     return (
-      <div className="h-screen w-screen flex items-center justify-center bg-slate-50">
+      <div className="h-screen w-screen flex items-center justify-center bg-background">
         <Loader2 className="w-8 h-8 text-emerald-500 animate-spin" />
       </div>
     );
@@ -437,23 +483,23 @@ export default function App() {
 
   if (!user) {
     return (
-      <div className="h-screen w-screen flex flex-col items-center justify-center bg-slate-50 p-6">
-        <div className="max-w-md w-full bg-white rounded-3xl shadow-2xl border border-slate-200 p-10 text-center">
+      <div className="h-screen w-screen flex flex-col items-center justify-center bg-background p-6">
+        <div className="max-w-md w-full bg-card rounded-3xl shadow-2xl border border-border p-10 text-center">
           <div className="w-20 h-20 bg-emerald-500 rounded-2xl flex items-center justify-center mx-auto mb-8 shadow-lg shadow-emerald-500/20 rotate-3">
             <PenTool className="w-10 h-10 text-white -rotate-3" />
           </div>
-          <h1 className="text-3xl font-bold text-slate-900 mb-2">EduAuto Post</h1>
-          <p className="text-slate-500 mb-8">
+          <h1 className="text-3xl font-bold text-foreground mb-2">EduAuto Post</h1>
+          <p className="text-muted-foreground mb-8">
             AI-powered content pipeline for teacher.co.ke. Sign in to manage your drafts and publish articles.
           </p>
           <button
             onClick={handleLogin}
-            className="w-full flex items-center justify-center gap-3 bg-slate-900 hover:bg-slate-800 text-white py-4 rounded-2xl font-bold transition-all shadow-xl shadow-slate-900/10 group"
+            className="w-full flex items-center justify-center gap-3 bg-primary hover:bg-primary-hover text-white py-4 rounded-2xl font-bold transition-all shadow-xl shadow-slate-900/10 group"
           >
             <LogIn className="w-5 h-5 group-hover:translate-x-1 transition-transform" />
             Sign in with Google
           </button>
-          <p className="text-[10px] text-slate-400 mt-8 uppercase tracking-widest font-bold">
+          <p className="text-[10px] text-primary-foreground/70 mt-8 uppercase tracking-widest font-bold">
             Secure Authentication via Google
           </p>
         </div>
@@ -465,168 +511,117 @@ export default function App() {
 
   return (
     <ErrorBoundary>
-      <div className="flex h-screen bg-slate-50 text-slate-900 font-sans overflow-hidden">
+      <div className="flex h-screen bg-background text-foreground font-sans overflow-hidden flex-col md:flex-row">
+      
+      {/* Mobile Header */}
+      <div className="md:hidden bg-primary text-white p-4 flex justify-between items-center z-30 shadow-lg border-b border-white/5">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 bg-white/10 rounded-xl flex items-center justify-center backdrop-blur-sm border border-white/10">
+            <LayoutDashboard className="w-6 h-6 text-white" />
+          </div>
+          <h1 className="text-lg font-black tracking-tight">
+            EduAuto
+          </h1>
+        </div>
+        <button onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)} className="p-2 hover:bg-white/10 rounded-xl transition-colors">
+          {isMobileMenuOpen ? <X className="w-6 h-6" /> : <Menu className="w-6 h-6" />}
+        </button>
+      </div>
+
+      {/* Mobile Menu Overlay */}
+      {isMobileMenuOpen && (
+        <div 
+          className="fixed inset-0 bg-black/60 z-40 md:hidden backdrop-blur-md transition-all duration-300"
+          onClick={() => setIsMobileMenuOpen(false)}
+        />
+      )}
+
       {/* Sidebar */}
-      <div 
-        className={`${isSidebarCollapsed ? "w-20" : "w-64"} bg-slate-900 text-slate-100 flex flex-col transition-all duration-300 relative z-20 shadow-2xl`}
+      <aside 
+        className={`fixed inset-y-0 left-0 transform ${isMobileMenuOpen ? "translate-x-0" : "-translate-x-full"} md:relative md:translate-x-0 ${isSidebarCollapsed ? "md:w-20" : "md:w-72"} w-72 bg-primary text-primary-foreground flex flex-col transition-all duration-500 ease-[cubic-bezier(0.4,0,0.2,1)] z-50 shadow-2xl border-r border-white/5`}
       >
         <button
           onClick={() => setIsSidebarCollapsed(!isSidebarCollapsed)}
-          className="absolute -right-3 top-10 w-6 h-6 bg-emerald-500 rounded-full flex items-center justify-center text-white shadow-lg hover:bg-emerald-400 transition-colors z-30"
+          className="hidden md:flex absolute -right-3 top-12 w-6 h-6 bg-white rounded-full items-center justify-center text-primary shadow-[0_4px_10px_rgba(0,0,0,0.2)] hover:scale-110 transition-transform z-30 border border-border"
         >
-          {isSidebarCollapsed ? <ChevronRight className="w-4 h-4" /> : <ChevronLeft className="w-4 h-4" />}
+          {isSidebarCollapsed ? <ChevronRight className="w-3.5 h-3.5" /> : <ChevronLeft className="w-3.5 h-3.5" />}
         </button>
 
-        <div className={`p-6 ${isSidebarCollapsed ? "items-center" : ""}`}>
-          <div className="flex items-center gap-2">
-            <PenTool className="w-6 h-6 text-emerald-400 shrink-0" />
-            {!isSidebarCollapsed && (
-              <h1 className="text-xl font-bold whitespace-nowrap overflow-hidden">
-                EduAuto Post
-              </h1>
-            )}
-          </div>
+        <div className={`p-8 ${isSidebarCollapsed ? "md:items-center" : ""} flex justify-between items-center border-b border-white/5`}>
           {!isSidebarCollapsed && (
-            <p className="text-xs text-slate-400 mt-1">
-              teacher.co.ke AI Assistant
-            </p>
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 bg-white/10 rounded-xl flex items-center justify-center backdrop-blur-sm border border-white/10 shadow-inner">
+                <LayoutDashboard className="w-6 h-6 text-white" />
+              </div>
+              <div>
+                <h1 className="font-black text-xl tracking-tight leading-none text-white">EduAuto</h1>
+                <span className="text-[10px] font-bold text-white/40 uppercase tracking-widest mt-1 block">Publisher Pro</span>
+              </div>
+            </div>
           )}
+          {isSidebarCollapsed && (
+            <div className="w-10 h-10 bg-white/10 rounded-xl flex items-center justify-center mx-auto border border-white/10 shadow-inner">
+              <LayoutDashboard className="w-6 h-6 text-white" />
+            </div>
+          )}
+          <button onClick={() => setIsMobileMenuOpen(false)} className="md:hidden p-2 hover:bg-white/10 rounded-xl text-white/40">
+            <X className="w-5 h-5" />
+          </button>
         </div>
 
-        <nav className="flex-1 px-4 space-y-2 mt-4 overflow-y-auto custom-scrollbar">
-          <button
-            onClick={() => setActiveTab("dashboard")}
-            title="Dashboard"
-            className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${activeTab === "dashboard" ? "bg-emerald-500/10 text-emerald-400" : "hover:bg-slate-800 text-slate-300"} ${isSidebarCollapsed ? "justify-center" : ""}`}
-          >
-            <LayoutDashboard className="w-5 h-5 shrink-0" />
-            {!isSidebarCollapsed && <span className="font-medium">Dashboard</span>}
-          </button>
-          <button
-            onClick={() => setActiveTab("calendar")}
-            title="Calendar"
-            className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${activeTab === "calendar" ? "bg-emerald-500/10 text-emerald-400" : "hover:bg-slate-800 text-slate-300"} ${isSidebarCollapsed ? "justify-center" : ""}`}
-          >
-            <Calendar className="w-5 h-5 shrink-0" />
-            {!isSidebarCollapsed && <span className="font-medium">Calendar</span>}
-          </button>
-          <button
-            onClick={() => setActiveTab("competitors")}
-            title="Competitors"
-            className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${activeTab === "competitors" ? "bg-emerald-500/10 text-emerald-400" : "hover:bg-slate-800 text-slate-300"} ${isSidebarCollapsed ? "justify-center" : ""}`}
-          >
-            <Target className="w-5 h-5 shrink-0" />
-            {!isSidebarCollapsed && <span className="font-medium">Competitors</span>}
-          </button>
-          <button
-            onClick={() => setActiveTab("team")}
-            title="Team"
-            className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${activeTab === "team" ? "bg-emerald-500/10 text-emerald-400" : "hover:bg-slate-800 text-slate-300"} ${isSidebarCollapsed ? "justify-center" : ""}`}
-          >
-            <Users className="w-5 h-5 shrink-0" />
-            {!isSidebarCollapsed && <span className="font-medium">Team</span>}
-          </button>
-          <button
-            onClick={() => setActiveTab("analytics")}
-            title="Analytics"
-            className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${activeTab === "analytics" ? "bg-emerald-500/10 text-emerald-400" : "hover:bg-slate-800 text-slate-300"} ${isSidebarCollapsed ? "justify-center" : ""}`}
-          >
-            <BarChart3 className="w-5 h-5 shrink-0" />
-            {!isSidebarCollapsed && <span className="font-medium">Analytics</span>}
-          </button>
-
-          <div className="h-px bg-slate-800 my-4 mx-2" />
-          <p className={`text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-2 px-4 ${isSidebarCollapsed ? "hidden" : ""}`}>Content Engine</p>
-          
-          <button
-            onClick={() => setActiveTab("personas")}
-            title="Personas"
-            className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${activeTab === "personas" ? "bg-emerald-500/10 text-emerald-400" : "hover:bg-slate-800 text-slate-300"} ${isSidebarCollapsed ? "justify-center" : ""}`}
-          >
-            <UserIcon className="w-5 h-5 shrink-0" />
-            {!isSidebarCollapsed && <span className="font-medium">Personas</span>}
-          </button>
-
-          <button
-            onClick={() => setActiveTab("bulk")}
-            title="Bulk Generator"
-            className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${activeTab === "bulk" ? "bg-emerald-500/10 text-emerald-400" : "hover:bg-slate-800 text-slate-300"} ${isSidebarCollapsed ? "justify-center" : ""}`}
-          >
-            <Upload className="w-5 h-5 shrink-0" />
-            {!isSidebarCollapsed && <span className="font-medium">Bulk Generator</span>}
-          </button>
-
-          {isSuperAdmin && (
-            <>
-              <div className="h-px bg-slate-800 my-4 mx-2" />
-              <p className={`text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-2 px-4 ${isSidebarCollapsed ? "hidden" : ""}`}>Superadmin</p>
-              <button
-                onClick={() => setActiveTab("activity")}
-                title="Activity Log"
-                className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${activeTab === "activity" ? "bg-emerald-500/10 text-emerald-400" : "hover:bg-slate-800 text-slate-300"} ${isSidebarCollapsed ? "justify-center" : ""}`}
-              >
-                <History className="w-5 h-5 shrink-0" />
-                {!isSidebarCollapsed && <span className="font-medium">Activity Log</span>}
-              </button>
-              <button
-                onClick={() => setActiveTab("usage")}
-                title="API Usage"
-                className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${activeTab === "usage" ? "bg-emerald-500/10 text-emerald-400" : "hover:bg-slate-800 text-slate-300"} ${isSidebarCollapsed ? "justify-center" : ""}`}
-              >
-                <Activity className="w-5 h-5 shrink-0" />
-                {!isSidebarCollapsed && <span className="font-medium">API Usage</span>}
-              </button>
-            </>
-          )}
-
-          <button
-            onClick={() => setActiveTab("help")}
-            title="Help"
-            className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${activeTab === "help" ? "bg-emerald-500/10 text-emerald-400" : "hover:bg-slate-800 text-slate-300"} ${isSidebarCollapsed ? "justify-center" : ""}`}
-          >
-            <HelpCircle className="w-5 h-5 shrink-0" />
-            {!isSidebarCollapsed && <span className="font-medium">Help</span>}
-          </button>
-
-          <button
-            onClick={() => setActiveTab("settings")}
-            title="Settings"
-            className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors ${activeTab === "settings" ? "bg-emerald-500/10 text-emerald-400" : "hover:bg-slate-800 text-slate-300"} ${isSidebarCollapsed ? "justify-center" : ""}`}
-          >
-            <SettingsIcon className="w-5 h-5 shrink-0" />
-            {!isSidebarCollapsed && <span className="font-medium">Settings</span>}
-          </button>
-
-          {deferredPrompt && (
+        <nav className="flex-1 px-4 py-8 space-y-1.5 overflow-y-auto scrollbar-hide">
+          {[
+            { id: "dashboard", icon: LayoutDashboard, label: "Dashboard" },
+            { id: "editor", icon: PenTool, label: "Article Editor" },
+            { id: "bulk", icon: Upload, label: "Bulk Generator" },
+            { id: "resources", icon: Download, label: "Resource Hub" },
+            { id: "calendar", icon: Calendar, label: "Schedule" },
+            { id: "personas", icon: UserIcon, label: "Personas" },
+            { id: "team", icon: Users, label: "Team" },
+            { id: "analytics", icon: BarChart3, label: "Analytics" },
+            { id: "competitors", icon: Target, label: "Competitors" },
+            { id: "activity", icon: History, label: "Activity" },
+            { id: "usage", icon: Activity, label: "API Usage" },
+            { id: "settings", icon: SettingsIcon, label: "Settings" },
+            { id: "help", icon: HelpCircle, label: "Help Center" },
+          ].map((item) => (
             <button
-              onClick={handleInstallClick}
-              title="Install App"
-              className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-colors bg-emerald-500/20 text-emerald-400 hover:bg-emerald-500/30 ${isSidebarCollapsed ? "justify-center" : ""}`}
+              key={item.id}
+              onClick={() => { setActiveTab(item.id as any); setIsMobileMenuOpen(false); }}
+              title={item.label}
+              className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-all group relative ${
+                activeTab === item.id 
+                  ? "bg-white/10 text-white shadow-lg border border-white/10" 
+                  : "hover:bg-white/5 text-white/50 hover:text-white"
+              } ${isSidebarCollapsed ? "md:justify-center" : ""}`}
             >
-              <Download className="w-5 h-5 shrink-0" />
-              {!isSidebarCollapsed && <span className="font-medium">Install App</span>}
+              <item.icon className={`w-5 h-5 shrink-0 transition-transform group-hover:scale-110 ${activeTab === item.id ? "text-white" : "text-white/30"}`} />
+              {!isSidebarCollapsed && <span className="text-sm font-semibold tracking-wide">{item.label}</span>}
+              {activeTab === item.id && (
+                <div className="absolute left-0 w-1 h-6 bg-white rounded-r-full shadow-[0_0_10px_rgba(255,255,255,0.5)]" />
+              )}
             </button>
-          )}
+          ))}
         </nav>
 
-        <div className="p-4 border-t border-slate-800">
-          <div className={`flex items-center gap-3 ${isSidebarCollapsed ? "justify-center" : ""}`}>
+        <div className="p-6 border-t border-white/5 bg-white/5 backdrop-blur-sm">
+          <div className={`flex items-center gap-4 ${isSidebarCollapsed ? "justify-center" : ""}`}>
             {user.photoURL ? (
-              <img src={user.photoURL} alt={user.displayName || ""} className="w-8 h-8 rounded-full border border-slate-700" />
+              <img src={user.photoURL} alt={user.displayName || ""} className="w-10 h-10 rounded-xl border border-white/10 shrink-0 object-cover shadow-lg" referrerPolicy="no-referrer" />
             ) : (
-              <div className="w-8 h-8 rounded-full bg-emerald-500 flex items-center justify-center font-bold text-xs">
+              <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-white/20 to-white/5 border border-white/10 flex items-center justify-center text-white font-bold text-sm shadow-inner shrink-0">
                 {user.displayName?.charAt(0) || "U"}
               </div>
             )}
             {!isSidebarCollapsed && (
-              <div className="overflow-hidden flex-1">
-                <div className="flex items-center gap-1.5">
-                  <p className="text-xs font-bold truncate">{user.displayName || "User"}</p>
-                  {isSuperAdmin && <span className="text-[8px] bg-emerald-500/20 text-emerald-400 px-1 rounded uppercase font-bold">SA</span>}
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center gap-2">
+                  <p className="text-sm font-bold text-white truncate">{user.displayName || "User"}</p>
+                  {isSuperAdmin && <span className="text-[8px] bg-white/20 text-white px-1 rounded uppercase font-bold tracking-tighter">Admin</span>}
                 </div>
                 <button 
                   onClick={handleLogout}
-                  className="text-[10px] text-slate-500 hover:text-red-400 transition-colors flex items-center gap-1"
+                  className="text-[10px] text-white/40 hover:text-destructive transition-colors flex items-center gap-1 mt-0.5"
                 >
                   <LogOut className="w-2.5 h-2.5" /> Sign Out
                 </button>
@@ -634,18 +629,20 @@ export default function App() {
             )}
           </div>
         </div>
-      </div>
+      </aside>
 
       {/* Main Content */}
-      <div className="flex-1 overflow-auto relative bg-slate-50">
+      <div className="flex-1 overflow-auto relative bg-background">
         {activeTab === "dashboard" && (
           <Dashboard
             drafts={drafts}
-            setDrafts={async () => {}} // Handled by ArticleEditor onSave
+            setDrafts={setDrafts}
             onEdit={handleEditDraft}
             competitors={settings.competitors}
             isSuperAdmin={isSuperAdmin}
             optimization={settings.apiOptimizationSettings}
+            personas={personas}
+            sites={settings.sites}
           />
         )}
         {activeTab === "calendar" && (
@@ -749,6 +746,19 @@ export default function App() {
             isSuperAdmin={isSuperAdmin} 
             personas={personas} 
             optimization={settings.apiOptimizationSettings}
+            drafts={drafts}
+            setDrafts={setDrafts}
+          />
+        )}
+        {activeTab === "resources" && (
+          <ResourceGenerator 
+            settings={settings}
+            drafts={drafts}
+            setDrafts={setDrafts}
+            onComplete={(draft) => {
+              handleEditDraft(draft);
+            }}
+            onEdit={handleEditDraft}
           />
         )}
         {activeTab === "help" && (
@@ -764,38 +774,126 @@ export default function App() {
             onSave={async (updated) => {
               if (!user) return;
               try {
-                // Update Draft
-                await setDoc(doc(db, "drafts", updated.id), {
-                  id: updated.id,
-                  userId: updated.userId || user.uid, // Keep original userId if exists
-                  activeVersionId: updated.activeVersionId,
-                  status: updated.status,
-                  createdAt: updated.createdAt,
-                  publishedUrl: updated.publishedUrl || null,
-                  targetSiteId: updated.targetSiteId || null,
-                  wpPostId: updated.wpPostId || null,
-                  featuredImageUrl: updated.featuredImageUrl || null
-                });
-
-                // Update Versions (only the active one for simplicity in this turn)
+                // Check for base64 images and upload them
                 const activeV = updated.versions.find(v => v.id === updated.activeVersionId);
-                if (activeV) {
-                  try {
-                    await setDoc(doc(db, "drafts", updated.id, "versions", activeV.id), {
-                      ...activeV,
-                      draftId: updated.id,
-                      userId: activeV.userId || user.uid
-                    });
-                  } catch (error) {
-                    handleFirestoreError(error, OperationType.WRITE, `drafts/${updated.id}/versions/${activeV.id}`);
+                const siteIdToUse = activeV?.targetSiteId || settings.sites?.[0]?.id;
+                const targetSite = settings.sites?.find(s => s.id === siteIdToUse);
+
+                const processedImages = [...(updated.uploadedImages || [])];
+                for (let i = 0; i < processedImages.length; i++) {
+                  const img = processedImages[i];
+                  if (img.url.startsWith('data:image')) {
+                    try {
+                      if (targetSite) {
+                        const res = await fetch("/api/wp-upload", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({
+                            wpUrl: targetSite.wpUrl,
+                            username: targetSite.username,
+                            password: targetSite.appPassword,
+                            fileData: img.url,
+                            fileName: img.name || `image_${Date.now()}.png`,
+                            mimeType: img.url.split(';')[0].split(':')[1]
+                          })
+                        });
+                        const data = await res.json();
+                        if (!res.ok) throw new Error(data.error || "Failed to upload to WordPress");
+                        processedImages[i] = { ...img, url: data.url };
+                      } else {
+                        // Fallback to Firebase if no WP site configured
+                        const storageRef = ref(storage, `images/${user.uid}/${updated.id}/${img.id}_${img.name}`);
+                        const uploadPromise = uploadString(storageRef, img.url, 'data_url');
+                        let timeoutId: NodeJS.Timeout;
+                        const timeoutPromise = new Promise<never>((_, reject) => {
+                          timeoutId = setTimeout(() => reject(new Error("Upload timed out")), 120000);
+                        });
+                        await Promise.race([uploadPromise, timeoutPromise]).finally(() => clearTimeout(timeoutId));
+                        const downloadURL = await getDownloadURL(storageRef);
+                        processedImages[i] = { ...img, url: downloadURL };
+                      }
+                    } catch (err) {
+                      console.error("Failed to upload legacy base64 image:", err);
+                    }
                   }
+                }
+                updated.uploadedImages = processedImages;
+
+                // Check for base64 image suggestions and upload them
+                const processedSuggestions = [...(updated.imageSuggestions || [])];
+                for (let i = 0; i < processedSuggestions.length; i++) {
+                  const suggestion = processedSuggestions[i];
+                  if (suggestion.url && suggestion.url.startsWith('data:image')) {
+                    try {
+                      const imageId = crypto.randomUUID();
+                      if (targetSite) {
+                        const res = await fetch("/api/wp-upload", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({
+                            wpUrl: targetSite.wpUrl,
+                            username: targetSite.username,
+                            password: targetSite.appPassword,
+                            fileData: suggestion.url,
+                            fileName: `ai_${imageId}.png`,
+                            mimeType: 'image/png'
+                          })
+                        });
+                        const data = await res.json();
+                        if (!res.ok) throw new Error(data.error || "Failed to upload to WordPress");
+                        processedSuggestions[i] = { ...suggestion, url: data.url };
+                      } else {
+                        // Fallback to Firebase
+                        const storageRef = ref(storage, `images/${user.uid}/${updated.id}/ai_${imageId}.png`);
+                        const uploadPromise = uploadString(storageRef, suggestion.url, 'data_url');
+                        let timeoutId: NodeJS.Timeout;
+                        const timeoutPromise = new Promise<never>((_, reject) => {
+                          timeoutId = setTimeout(() => reject(new Error("Upload timed out")), 120000);
+                        });
+                        await Promise.race([uploadPromise, timeoutPromise]).finally(() => clearTimeout(timeoutId));
+                        const downloadURL = await getDownloadURL(storageRef);
+                        processedSuggestions[i] = { ...suggestion, url: downloadURL };
+                      }
+                    } catch (err) {
+                      console.error("Failed to upload legacy base64 image suggestion:", err);
+                    }
+                  }
+                }
+                updated.imageSuggestions = processedSuggestions;
+
+                // Update Draft
+                
+                // Optimistically update local state so UI reflects changes (like publish URLs)
+                setEditingDraft(updated);
+                
+                const newDrafts = drafts.map(d => d.id === updated.id ? updated : d);
+                if (!drafts.find(d => d.id === updated.id)) {
+                  newDrafts.push(updated);
+                }
+                setDrafts(newDrafts);
+
+                try {
+                  const compressed = LZString.compressToUTF16(JSON.stringify(newDrafts));
+                  await localforage.setItem(`drafts_${user.uid}`, compressed);
+                } catch (error) {
+                  console.error("Failed to save draft locally", error);
+                }
+
+                // Sync to Firestore
+                try {
+                  const draftRef = doc(db, "drafts", updated.id);
+                  await setDoc(draftRef, sanitizeForFirestore({
+                    ...updated,
+                    userId: user.uid
+                  }));
+                } catch (error) {
+                  console.error("Failed to sync draft to Firestore", error);
+                  handleFirestoreError(error, OperationType.WRITE, `drafts/${updated.id}`);
                 }
                 
                 await logActivity("draft_save", `Saved draft: ${updated.id}`);
-                setEditingDraft(updated);
               } catch (error) {
-                handleFirestoreError(error, OperationType.WRITE, `drafts/${updated.id}`);
-                console.error("Failed to save draft", error);
+                console.error("Failed to process draft save", error);
               }
             }}
             onClose={() => {
@@ -809,19 +907,19 @@ export default function App() {
 
     {/* Exit Confirmation Modal */}
     {showExitConfirmation && (
-      <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm">
-        <div className="bg-white rounded-3xl shadow-2xl border border-slate-200 p-8 max-w-md w-full animate-in fade-in zoom-in duration-200">
-          <div className="w-16 h-16 bg-amber-100 rounded-2xl flex items-center justify-center mx-auto mb-6">
-            <X className="w-8 h-8 text-amber-500" />
+      <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-primary/60 backdrop-blur-sm">
+        <div className="bg-card rounded-3xl shadow-2xl border border-border p-8 max-w-md w-full animate-in fade-in zoom-in duration-200">
+          <div className="w-16 h-16 bg-warning/10 rounded-2xl flex items-center justify-center mx-auto mb-6">
+            <X className="w-8 h-8 text-warning" />
           </div>
-          <h2 className="text-2xl font-bold text-slate-900 text-center mb-2">Unsaved Changes</h2>
-          <p className="text-slate-500 text-center mb-8 text-sm leading-relaxed">
+          <h2 className="text-2xl font-bold text-foreground text-center mb-2">Unsaved Changes</h2>
+          <p className="text-muted-foreground text-center mb-8 text-sm leading-relaxed">
             You are currently editing a draft. Leaving now will cause you to lose any unsaved changes. Are you sure you want to exit the editor?
           </p>
           <div className="flex flex-col sm:flex-row gap-3">
             <button
               onClick={() => setShowExitConfirmation(false)}
-              className="flex-1 px-6 py-3 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-bold transition-all"
+              className="flex-1 px-6 py-3 bg-muted hover:bg-muted-hover text-muted-foreground rounded-xl font-bold transition-all"
             >
               Stay & Edit
             </button>
@@ -831,7 +929,7 @@ export default function App() {
                 setEditingDraft(null);
                 setActiveTab("dashboard");
               }}
-              className="flex-1 px-6 py-3 bg-red-500 hover:bg-red-600 text-white rounded-xl font-bold transition-all shadow-lg shadow-red-500/20"
+              className="flex-1 px-6 py-3 bg-destructive hover:bg-destructive/90 text-white rounded-xl font-bold transition-all shadow-lg shadow-red-500/20"
             >
               Exit Anyway
             </button>

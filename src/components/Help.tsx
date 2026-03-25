@@ -46,70 +46,70 @@ export default function Help() {
     <div className="max-w-5xl mx-auto space-y-8 animate-in fade-in duration-500">
       <div className="flex items-center justify-between">
         <div>
-          <h1 className="text-3xl font-bold text-slate-900 tracking-tight">Help & Documentation</h1>
-          <p className="text-slate-500 mt-2">Learn how to use the teacher.co.ke AI Assistant effectively.</p>
+          <h1 className="text-3xl font-bold text-foreground tracking-tight">Help & Documentation</h1>
+          <p className="text-muted-foreground mt-2">Learn how to use the teacher.co.ke AI Assistant effectively.</p>
         </div>
       </div>
 
-      <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-8">
+      <div className="bg-card rounded-2xl shadow-sm border border-border p-8">
         <div className="relative max-w-2xl mx-auto mb-12">
-          <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-slate-400" />
+          <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-primary-foreground/70" />
           <input
             type="text"
             placeholder="Search for help..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full pl-12 pr-4 py-4 bg-slate-50 border border-slate-200 rounded-xl text-sm focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all"
+            className="w-full pl-12 pr-4 py-4 bg-background border border-border rounded-xl text-sm focus:ring-2 focus:ring-emerald-500/20 outline-none transition-all"
           />
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-12">
-          <div className="p-6 bg-blue-50 rounded-2xl border border-blue-100">
-            <div className="w-12 h-12 bg-blue-100 rounded-xl flex items-center justify-center mb-4">
-              <PenTool className="w-6 h-6 text-blue-600" />
+          <div className="p-6 bg-info/10 rounded-2xl border border-info/20">
+            <div className="w-12 h-12 bg-info/20 rounded-xl flex items-center justify-center mb-4">
+              <PenTool className="w-6 h-6 text-info" />
             </div>
-            <h3 className="font-bold text-slate-900 mb-2">Content Creation</h3>
-            <p className="text-sm text-slate-600">Learn how to generate, edit, and optimize articles using AI.</p>
+            <h3 className="font-bold text-foreground mb-2">Content Creation</h3>
+            <p className="text-sm text-muted-foreground">Learn how to generate, edit, and optimize articles using AI.</p>
           </div>
-          <div className="p-6 bg-purple-50 rounded-2xl border border-purple-100">
-            <div className="w-12 h-12 bg-purple-100 rounded-xl flex items-center justify-center mb-4">
-              <ImageIcon className="w-6 h-6 text-purple-600" />
+          <div className="p-6 bg-info/10 rounded-2xl border border-info/20">
+            <div className="w-12 h-12 bg-info/20 rounded-xl flex items-center justify-center mb-4">
+              <ImageIcon className="w-6 h-6 text-info" />
             </div>
-            <h3 className="font-bold text-slate-900 mb-2">Visuals & Branding</h3>
-            <p className="text-sm text-slate-600">Master image generation and applying your brand identity.</p>
+            <h3 className="font-bold text-foreground mb-2">Visuals & Branding</h3>
+            <p className="text-sm text-muted-foreground">Master image generation and applying your brand identity.</p>
           </div>
           <div className="p-6 bg-emerald-50 rounded-2xl border border-emerald-100">
             <div className="w-12 h-12 bg-emerald-100 rounded-xl flex items-center justify-center mb-4">
               <Settings className="w-6 h-6 text-emerald-600" />
             </div>
-            <h3 className="font-bold text-slate-900 mb-2">Configuration</h3>
-            <p className="text-sm text-slate-600">Set up WordPress sites, personas, and API settings.</p>
+            <h3 className="font-bold text-foreground mb-2">Configuration</h3>
+            <p className="text-sm text-muted-foreground">Set up WordPress sites, personas, and API settings.</p>
           </div>
         </div>
 
-        <h2 className="text-xl font-bold text-slate-900 mb-6">Frequently Asked Questions</h2>
+        <h2 className="text-xl font-bold text-foreground mb-6">Frequently Asked Questions</h2>
         <div className="space-y-4">
           {filteredFaqs.length === 0 ? (
-            <p className="text-slate-500 text-center py-8">No results found for "{searchQuery}".</p>
+            <p className="text-muted-foreground text-center py-8">No results found for "{searchQuery}".</p>
           ) : (
             filteredFaqs.map((faq, index) => (
               <div 
                 key={index} 
-                className="border border-slate-200 rounded-xl overflow-hidden transition-all duration-200"
+                className="border border-border rounded-xl overflow-hidden transition-all duration-200"
               >
                 <button
                   onClick={() => setOpenFaqIndex(openFaqIndex === index ? null : index)}
-                  className="w-full flex items-center justify-between p-4 bg-white hover:bg-slate-50 text-left"
+                  className="w-full flex items-center justify-between p-4 bg-card hover:bg-background text-left"
                 >
-                  <span className="font-medium text-slate-900">{faq.question}</span>
+                  <span className="font-medium text-foreground">{faq.question}</span>
                   {openFaqIndex === index ? (
-                    <ChevronUp className="w-5 h-5 text-slate-400" />
+                    <ChevronUp className="w-5 h-5 text-primary-foreground/70" />
                   ) : (
-                    <ChevronDown className="w-5 h-5 text-slate-400" />
+                    <ChevronDown className="w-5 h-5 text-primary-foreground/70" />
                   )}
                 </button>
                 {openFaqIndex === index && (
-                  <div className="p-4 bg-slate-50 border-t border-slate-100 text-slate-600 text-sm leading-relaxed">
+                  <div className="p-4 bg-background border-t border-border text-muted-foreground text-sm leading-relaxed">
                     {faq.answer}
                   </div>
                 )}

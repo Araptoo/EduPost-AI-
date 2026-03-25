@@ -47,8 +47,11 @@ service cloud.firestore {
     }
 
     function isSuperAdmin() {
-      return isAuthenticated() && 
-        (request.auth.token.get('email', '').lower() == "fredaraptoo@gmail.com");
+      return isAuthenticated() && (
+        ('email' in request.auth.token && request.auth.token.email == "fredaraptoo@gmail.com") ||
+        (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', 'writer') == 'superadmin')
+      );
     }
 
     function isAdmin() {
@@ -61,7 +64,7 @@ service cloud.firestore {
     }
 
     function isDocOwner() {
-      return isAuthenticated() && (request.auth.uid == resource.data.get('userId', '') || isSuperAdmin());
+      return isAuthenticated() && (request.auth.uid == resource.data.userId || isSuperAdmin());
     }
 
     function hasRequiredFields(fields) {
@@ -85,9 +88,11 @@ service cloud.firestore {
     function isValidDraft(data) {
       return hasRequiredFields(['id', 'userId', 'activeVersionId', 'status', 'createdAt']) &&
              (data.userId == request.auth.uid || isSuperAdmin()) &&
-             data.status in ['draft', 'published'] &&
-             data.id is string &&
-             data.activeVersionId is string;
+             data.status in ['draft', 'published', 'scheduled'] &&
+             data.id is string && data.id.size() < 100 &&
+             data.activeVersionId is string && data.activeVersionId.size() < 100 &&
+             (!('imageSuggestions' in data) || (data.imageSuggestions is list && data.imageSuggestions.size() <= 50)) &&
+             (!('uploadedImages' in data) || (data.uploadedImages is list && data.uploadedImages.size() <= 50));
     }
 
     function isValidVersion(data) {
@@ -147,8 +152,7 @@ service cloud.firestore {
 
     match /drafts/{draftId} {
       allow read: if isDocOwner();
-      allow create: if isAuthenticated() && isValidDraft(request.resource.data);
-      allow update: if isDocOwner() && isValidDraft(request.resource.data);
+      allow write: if isAuthenticated() && isValidDraft(request.resource.data) && (request.resource.data.userId == request.auth.uid || isSuperAdmin());
       allow delete: if isDocOwner();
 
       match /versions/{versionId} {
@@ -165,7 +169,7 @@ service cloud.firestore {
     }
 
     match /sites/{siteId} {
-      allow read: if isAuthenticated() && (isSuperAdmin() || (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && siteId in get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('allowedSiteIds', [])));
+      allow read: if isAuthenticated() && (isSuperAdmin() || resource.data.id == 'none' || (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && resource.data.id in get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('allowedSiteIds', [])));
       allow write: if isSuperAdmin();
     }
 
