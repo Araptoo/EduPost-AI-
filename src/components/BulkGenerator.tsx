@@ -29,7 +29,7 @@ import { BulkJob, Persona, ArticleDraft, ArticleVersion, ApiOptimizationSettings
 import { logActivity } from "../lib/activity";
 import { generateEducationArticle } from "../lib/gemini";
 import localforage from "localforage";
-import LZString from "lz-string";
+import { saveDraftsLocally } from "../lib/storage";
 
 interface BulkGeneratorProps {
   isSuperAdmin: boolean;
@@ -101,6 +101,7 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization, dr
         progress: 0,
         results: [],
         personaId: selectedPersonaId || undefined,
+        estimatedCost: 0,
         createdAt: Date.now()
       };
 
@@ -133,6 +134,7 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization, dr
       }
 
       const results: { topic: string; draftId?: string; error?: string }[] = [];
+      let totalJobCost = 0;
       
       for (let i = 0; i < job.topics.length; i++) {
         const topic = job.topics[i];
@@ -141,7 +143,7 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization, dr
           // Update progress
           const progress = Math.round(((i) / job.topics.length) * 100);
           try {
-            await setDoc(doc(db, "bulk_jobs", job.id), { progress, results }, { merge: true });
+            await setDoc(doc(db, "bulk_jobs", job.id), { progress, results, estimatedCost: totalJobCost }, { merge: true });
           } catch (error) {
             handleFirestoreError(error, OperationType.WRITE, `bulk_jobs/${job.id}`);
             // Don't throw here, just continue
@@ -151,6 +153,13 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization, dr
           const article = await generateEducationArticle(topic, personaInstructions, optimization);
           
           if (article) {
+            // Estimate cost for this single article (rough estimate)
+            const isPro = optimization?.level === "quality";
+            const inputRate = isPro ? 3.5 / 1000000 : 0.075 / 1000000;
+            const outputRate = isPro ? 10.5 / 1000000 : 0.30 / 1000000;
+            // Assuming avg tokens per article (1500 prompt, 1000 output)
+            const estArticleCost = (1500 * inputRate) + (1000 * outputRate);
+            totalJobCost += estArticleCost;
             const draftId = `draft_${Date.now()}_${i}`;
             const versionId = `v_${Date.now()}_${i}`;
             
@@ -198,8 +207,7 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization, dr
               
               const newDrafts = [...drafts, draftToSave];
               setDrafts(newDrafts);
-              const compressed = LZString.compressToUTF16(JSON.stringify(newDrafts));
-              await localforage.setItem(`drafts_${auth.currentUser.uid}`, compressed);
+              saveDraftsLocally(auth.currentUser.uid, newDrafts);
 
               // Sync to Firestore
               const draftRef = doc(db, "drafts", draftToSave.id);
@@ -224,7 +232,8 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization, dr
         await setDoc(doc(db, "bulk_jobs", job.id), { 
           status: "completed", 
           progress: 100, 
-          results 
+          results,
+          estimatedCost: totalJobCost
         }, { merge: true });
       } catch (error) {
         handleFirestoreError(error, OperationType.WRITE, `bulk_jobs/${job.id}`);
@@ -367,7 +376,9 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization, dr
                 </div>
                 <div>
                   <h4 className="font-bold text-foreground">Bulk Job: {new Date(job.createdAt).toLocaleDateString()}</h4>
-                  <p className="text-xs text-muted-foreground">{job.topics.length} topics • {job.status.toUpperCase()}</p>
+                  <p className="text-xs text-muted-foreground">
+                    {job.topics.length} topics • {job.status.toUpperCase()} • Est. Cost: ${job.estimatedCost?.toFixed(4) || "0.0000"}
+                  </p>
                 </div>
               </div>
               <button

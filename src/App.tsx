@@ -19,7 +19,8 @@ import {
   Activity,
   Download,
   Upload,
-  HelpCircle
+  HelpCircle,
+  Sparkles
 } from "lucide-react";
 import { 
   onAuthStateChanged, 
@@ -56,11 +57,14 @@ import ApiUsageView from "./components/ApiUsageView";
 import PersonaManagement from "./components/PersonaManagement";
 import BulkGenerator from "./components/BulkGenerator";
 import ResourceGenerator from "./components/ResourceGenerator";
+import StandaloneBranding from "./components/StandaloneBranding";
+import LoadingScreen from "./components/LoadingScreen";
 import Help from "./components/Help";
 import { ArticleDraft, WPSettings, TeamMember, AppUser, ArticleVersion, WPSite, Persona } from "./types";
 import { logActivity } from "./lib/activity";
 import localforage from "localforage";
-import LZString from "lz-string";
+import { optimizeBase64Image } from "./lib/imageUtils";
+import { saveDraftsLocally, loadDraftsLocally } from "./lib/storage";
 
 // Helper to remove undefined values before saving to Firestore
 const sanitizeForFirestore = (obj: any): any => {
@@ -135,7 +139,7 @@ export default function App() {
   const [appUser, setAppUser] = useState<AppUser | null>(null);
   const [isAuthReady, setIsAuthReady] = useState(false);
   const [activeTab, setActiveTab] = useState<
-    "dashboard" | "settings" | "editor" | "calendar" | "competitors" | "team" | "analytics" | "activity" | "usage" | "personas" | "bulk" | "resources" | "help"
+    "dashboard" | "settings" | "editor" | "calendar" | "competitors" | "team" | "analytics" | "activity" | "usage" | "personas" | "bulk" | "branding" | "resources" | "help"
   >("dashboard");
   const [drafts, setDrafts] = useState<ArticleDraft[]>([]);
   const [personas, setPersonas] = useState<Persona[]>([]);
@@ -259,19 +263,9 @@ export default function App() {
 
     // Load Drafts from Local Storage (IndexedDB)
     const loadLocalDrafts = async () => {
-      try {
-        const compressedDrafts = await localforage.getItem<string>(`drafts_${user.uid}`);
-        if (compressedDrafts) {
-          let decompressed = LZString.decompressFromUTF16(compressedDrafts);
-          if (!decompressed) {
-            decompressed = LZString.decompress(compressedDrafts);
-          }
-          if (decompressed) {
-            setDrafts(JSON.parse(decompressed));
-          }
-        }
-      } catch (error) {
-        console.error("Failed to load local drafts", error);
+      const storedDrafts = await loadDraftsLocally(user.uid);
+      if (storedDrafts) {
+        setDrafts(storedDrafts);
       }
     };
     loadLocalDrafts();
@@ -329,12 +323,7 @@ export default function App() {
       if (cloudDrafts.length > 0) {
         setDrafts(cloudDrafts);
         // Also update local storage for offline access
-        try {
-          const compressed = LZString.compressToUTF16(JSON.stringify(cloudDrafts));
-          localforage.setItem(`drafts_${user.uid}`, compressed);
-        } catch (e) {
-          console.error("Failed to update local cache from cloud", e);
-        }
+        saveDraftsLocally(user.uid, cloudDrafts);
       }
     }, (error) => {
       handleFirestoreError(error, OperationType.GET, "drafts_sync");
@@ -419,8 +408,7 @@ export default function App() {
               });
               
               setDrafts(updatedDrafts);
-              const compressed = LZString.compressToUTF16(JSON.stringify(updatedDrafts));
-              await localforage.setItem(`drafts_${user.uid}`, compressed);
+              saveDraftsLocally(user.uid, updatedDrafts);
               
               await logActivity("auto_publish", `Auto-published scheduled post: ${activeVersion.title}`);
             }
@@ -474,11 +462,7 @@ export default function App() {
   };
 
   if (!isAuthReady) {
-    return (
-      <div className="h-screen w-screen flex items-center justify-center bg-background">
-        <Loader2 className="w-8 h-8 text-emerald-500 animate-spin" />
-      </div>
-    );
+    return <LoadingScreen />;
   }
 
   if (!user) {
@@ -574,6 +558,7 @@ export default function App() {
             { id: "dashboard", icon: LayoutDashboard, label: "Dashboard" },
             { id: "editor", icon: PenTool, label: "Article Editor" },
             { id: "bulk", icon: Upload, label: "Bulk Generator" },
+            { id: "branding", icon: Sparkles, label: "Image Branding" },
             { id: "resources", icon: Download, label: "Resource Hub" },
             { id: "calendar", icon: Calendar, label: "Schedule" },
             { id: "personas", icon: UserIcon, label: "Personas" },
@@ -643,6 +628,7 @@ export default function App() {
             optimization={settings.apiOptimizationSettings}
             personas={personas}
             sites={settings.sites}
+            settings={settings}
           />
         )}
         {activeTab === "calendar" && (
@@ -750,6 +736,9 @@ export default function App() {
             setDrafts={setDrafts}
           />
         )}
+        {activeTab === "branding" && (
+          <StandaloneBranding settings={settings} onSaveSettings={saveSettings} />
+        )}
         {activeTab === "resources" && (
           <ResourceGenerator 
             settings={settings}
@@ -785,6 +774,8 @@ export default function App() {
                   if (img.url.startsWith('data:image')) {
                     try {
                       if (targetSite) {
+                        const { base64: optimizedBase64, mimeType } = await optimizeBase64Image(img.url, settings.imageOptimization);
+                        
                         const res = await fetch("/api/wp-upload", {
                           method: "POST",
                           headers: { "Content-Type": "application/json" },
@@ -792,9 +783,12 @@ export default function App() {
                             wpUrl: targetSite.wpUrl,
                             username: targetSite.username,
                             password: targetSite.appPassword,
-                            fileData: img.url,
-                            fileName: img.name || `image_${Date.now()}.png`,
-                            mimeType: img.url.split(';')[0].split(':')[1]
+                            fileData: optimizedBase64,
+                            fileName: img.name || `image_${Date.now()}.${mimeType.split('/')[1] || 'png'}`,
+                            mimeType: mimeType,
+                            alt_text: activeV?.title || "Untitled Image",
+                            caption: activeV?.title || "Untitled Image",
+                            description: activeV?.title || "Untitled Image"
                           })
                         });
                         const data = await res.json();
@@ -827,6 +821,8 @@ export default function App() {
                     try {
                       const imageId = crypto.randomUUID();
                       if (targetSite) {
+                        const { base64: optimizedBase64, mimeType } = await optimizeBase64Image(suggestion.url, settings.imageOptimization);
+                        
                         const res = await fetch("/api/wp-upload", {
                           method: "POST",
                           headers: { "Content-Type": "application/json" },
@@ -834,9 +830,12 @@ export default function App() {
                             wpUrl: targetSite.wpUrl,
                             username: targetSite.username,
                             password: targetSite.appPassword,
-                            fileData: suggestion.url,
-                            fileName: `ai_${imageId}.png`,
-                            mimeType: 'image/png'
+                            fileData: optimizedBase64,
+                            fileName: `ai_${imageId}.${mimeType.split('/')[1] || 'png'}`,
+                            mimeType: mimeType,
+                            alt_text: activeV?.title || "Untitled Image",
+                            caption: activeV?.title || "Untitled Image",
+                            description: activeV?.title || "Untitled Image"
                           })
                         });
                         const data = await res.json();
@@ -872,12 +871,7 @@ export default function App() {
                 }
                 setDrafts(newDrafts);
 
-                try {
-                  const compressed = LZString.compressToUTF16(JSON.stringify(newDrafts));
-                  await localforage.setItem(`drafts_${user.uid}`, compressed);
-                } catch (error) {
-                  console.error("Failed to save draft locally", error);
-                }
+                saveDraftsLocally(user.uid, newDrafts);
 
                 // Sync to Firestore
                 try {

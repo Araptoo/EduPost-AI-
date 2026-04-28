@@ -24,11 +24,13 @@ import {
 import { ArticleDraft, WPSettings, ArticleVersion } from "../types";
 import { auth, storage } from "../lib/firebase";
 import { ref, uploadBytes, uploadString, getDownloadURL, deleteObject } from "firebase/storage";
-import { generateArticleVariation, generateImage, generateSocialMediaSnippets, generateSEOAnalysis, generateInternalLinkSuggestions, tweakSEOTitle } from "../lib/gemini";
+import { generateArticleVariation, generateImage, generateContentRepurposing, generateSEOAnalysis, generateInternalLinkSuggestions, tweakSEOTitle, generateImageMetadataAI } from "../lib/gemini";
+import { analyzeSEO } from "../lib/seoUtils";
 import SEOSuite from "./SEOSuite";
 import InternalLinker from "./InternalLinker";
 import ImageBranding from "./ImageBranding";
 import { Persona } from "../types";
+import { optimizeImage, optimizeBase64Image } from "../lib/imageUtils";
 
 export default function ArticleEditor({
   draft,
@@ -86,6 +88,7 @@ export default function ArticleEditor({
   const [isTweakingTitle, setIsTweakingTitle] = useState(false);
   const [suggestedTitles, setSuggestedTitles] = useState<string[]>([]);
   const [isUploading, setIsUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(0);
   const [generatingImageIndex, setGeneratingImageIndex] = useState<number | null>(
     null,
   );
@@ -108,9 +111,11 @@ export default function ArticleEditor({
   }, [activeVersion]);
 
   const [brandingImageIndex, setBrandingImageIndex] = useState<number | null>(null);
+  const [brandingCustomImage, setBrandingCustomImage] = useState<any | null>(null);
   const [isMediaGalleryOpen, setIsMediaGalleryOpen] = useState(false);
   const [mediaItems, setMediaItems] = useState<any[]>([]);
   const [isFetchingMedia, setIsFetchingMedia] = useState(false);
+  const [isGeneratingImageMetadata, setIsGeneratingImageMetadata] = useState(false);
 
   const filteredSites = useMemo(() => {
     const allSites = settings.sites || [];
@@ -119,6 +124,17 @@ export default function ArticleEditor({
   }, [settings.sites, isSuperAdmin, allowedSiteIds]);
 
   const [publishError, setPublishError] = useState("");
+  const [seoAnalysis, setSeoAnalysis] = useState<any>(null);
+
+  const onSaveRef = useRef(onSave);
+  useEffect(() => {
+    onSaveRef.current = onSave;
+  }, [onSave]);
+
+  useEffect(() => {
+    const analysis = analyzeSEO(activeVersion.title, activeVersion.content, activeVersion.seoKeywords || []);
+    setSeoAnalysis(analysis);
+  }, [activeVersion.title, activeVersion.content, activeVersion.seoKeywords]);
 
   const handleSave = () => {
     const finalStatus = (publishStatus === "publish" ? "published" : (publishStatus === "scheduled" ? "scheduled" : "draft")) as "draft" | "published" | "scheduled";
@@ -134,7 +150,7 @@ export default function ArticleEditor({
       }
       return v;
     });
-    onSave({ 
+    onSaveRef.current({ 
       ...localDraft, 
       status: finalStatus,
       targetSiteId: targetSiteId || null,
@@ -151,7 +167,7 @@ export default function ArticleEditor({
     }, 30000); // 30 seconds
 
     return () => clearTimeout(timeoutId);
-  }, [localDraft, draft, activeVersionId, publishStatus, scheduledAt, personaId, targetSiteId, onSave]);
+  }, [localDraft, draft, activeVersionId, publishStatus, scheduledAt, personaId, targetSiteId]);
 
   const updateActiveVersion = (updates: Partial<ArticleVersion>) => {
     const newVersions = (localDraft.versions || []).map((v) =>
@@ -176,6 +192,7 @@ export default function ArticleEditor({
     const newUploadedImages = [...(localDraft.uploadedImages || [])];
 
     for (let i = 0; i < files.length; i++) {
+      setUploadProgress(Math.round(((i + 1) / files.length) * 100));
       const file = files[i];
       if (file.size > 5 * 1024 * 1024) {
         setPublishError(`File "${file.name}" exceeds the 5MB limit and was skipped.`);
@@ -187,25 +204,41 @@ export default function ArticleEditor({
           ? crypto.randomUUID() 
           : Math.random().toString(36).substring(2, 15) + Math.random().toString(36).substring(2, 15);
           
-        const base64 = await new Promise<string>((resolve, reject) => {
+        let optimizedFile = file;
+        let base64 = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
           reader.readAsDataURL(file);
           reader.onload = () => resolve(reader.result as string);
-          reader.onerror = error => reject(error);
+          reader.onerror = (error) => reject(error);
         });
+        
+        if (settings.imageOptimization?.enabled) {
+            const result = await optimizeImage(file, settings.imageOptimization);
+            optimizedFile = result.file;
+            base64 = result.base64;
+        }
 
-        const res = await fetch("/api/wp-upload", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            wpUrl: targetSite.wpUrl,
-            username: targetSite.username,
-            password: targetSite.appPassword,
-            fileData: base64,
-            fileName: file.name,
-            mimeType: file.type
-          })
-        });
+        let res;
+        try {
+          res = await fetch("/api/wp-upload", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              wpUrl: targetSite.wpUrl,
+              username: targetSite.username,
+              password: targetSite.appPassword,
+              fileData: base64,
+              fileName: optimizedFile.name,
+              mimeType: optimizedFile.type,
+              alt_text: activeVersion.title || "Untitled Image",
+              caption: activeVersion.title || "Untitled Image",
+              description: activeVersion.title || "Untitled Image"
+            })
+          });
+        } catch (fetchErr: any) {
+          console.error("Fetch error:", fetchErr);
+          throw new Error("Network error while uploading. The image might be too large.");
+        }
         
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "Failed to upload to WordPress");
@@ -213,11 +246,12 @@ export default function ArticleEditor({
         newUploadedImages.push({
           id: imageId,
           url: data.url,
-          name: file.name
+          name: optimizedFile.name
         });
       } catch (error: any) {
         console.error("Error uploading image:", error);
-        setPublishError(`Failed to upload "${file.name}": ${error.message || "Unknown error"}.`);
+        const errorMessage = error instanceof Error ? error.message : (typeof error === 'string' ? error : JSON.stringify(error));
+        setPublishError(`Failed to upload "${file.name}": ${errorMessage || "Unknown error"}.`);
       }
     }
 
@@ -290,16 +324,18 @@ export default function ArticleEditor({
     }
   };
 
-  const handleGenerateSnippets = async () => {
+  const handleRepurpose = async (platform: string) => {
     setIsGeneratingSnippets(true);
     try {
-      const snippets = await generateSocialMediaSnippets({
+      const repurposed = await generateContentRepurposing({
         title: activeVersion.title,
         content: activeVersion.content,
-      }, settings.apiOptimizationSettings);
-      setLocalDraft({ ...localDraft, versions: localDraft.versions.map(v => v.id === activeVersionId ? { ...v, socialMediaSnippets: snippets } : v) });
+      }, platform, settings.apiOptimizationSettings);
+      setLocalDraft({ ...localDraft, versions: localDraft.versions.map(v => v.id === activeVersionId ? { ...v, repurposedContent: { ...(v.repurposedContent || {}), [platform]: repurposed } } : v) });
     } catch (err: any) {
-      setPublishError("Failed to generate snippets: " + err.message);
+      console.error("Repurpose error:", err);
+      const errorMessage = err instanceof Error ? err.message : (typeof err === 'string' ? err : JSON.stringify(err));
+      setPublishError("Failed to repurpose content: " + errorMessage);
     } finally {
       setIsGeneratingSnippets(false);
     }
@@ -320,18 +356,29 @@ export default function ArticleEditor({
       let finalUrl = "";
 
       if (targetSite) {
-        const res = await fetch("/api/wp-upload", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            wpUrl: targetSite.wpUrl,
-            username: targetSite.username,
-            password: targetSite.appPassword,
-            fileData: base64Url,
-            fileName: `ai_${imageId}.png`,
-            mimeType: 'image/png'
-          })
-        });
+        const { base64: optimizedBase64, mimeType } = await optimizeBase64Image(base64Url, settings.imageOptimization);
+        
+        let res;
+        try {
+          res = await fetch("/api/wp-upload", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              wpUrl: targetSite.wpUrl,
+              username: targetSite.username,
+              password: targetSite.appPassword,
+              fileData: optimizedBase64,
+              fileName: `ai_${imageId}.png`,
+              mimeType: mimeType,
+              alt_text: activeVersion.title || "Untitled Image",
+              caption: activeVersion.title || "Untitled Image",
+              description: activeVersion.title || "Untitled Image"
+            })
+          });
+        } catch (fetchErr: any) {
+          console.error("Fetch error:", fetchErr);
+          throw new Error("Network error while uploading. The image might be too large.");
+        }
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || "Failed to upload to WordPress");
         finalUrl = data.url;
@@ -393,26 +440,32 @@ export default function ArticleEditor({
     console.log("Publishing with Featured Image URL:", featuredImageUrl ? featuredImageUrl.substring(0, 50) + "..." : "None");
 
     try {
-      const res = await fetch("/api/publish", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          wpUrl: targetSite.wpUrl,
-          username: targetSite.username,
-          password: targetSite.appPassword,
-          title: activeVersion.title,
-          content: activeVersion.content,
-          excerpt: activeVersion.excerpt,
-          status: publishStatus === "draft" ? "draft" : "publish",
-          tags: activeVersion.tags,
-          categories: activeVersion.categories,
-          wpPostId: activeVersion.wpPostId,
-          featuredImageUrl,
-          scheduledAt: publishStatus === "scheduled" ? (scheduledAt ? new Date(scheduledAt).getTime() : null) : null,
-          socialMedia: shareToSocial ? settings.socialMedia : undefined,
-          socialMediaSnippets: activeVersion.socialMediaSnippets,
-        }),
-      });
+      let res;
+      try {
+        res = await fetch("/api/publish", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            wpUrl: targetSite.wpUrl,
+            username: targetSite.username,
+            password: targetSite.appPassword,
+            title: activeVersion.title,
+            content: activeVersion.content,
+            excerpt: activeVersion.excerpt,
+            status: publishStatus === "draft" ? "draft" : "publish",
+            tags: activeVersion.tags,
+            categories: activeVersion.categories,
+            wpPostId: activeVersion.wpPostId,
+            featuredImageUrl,
+            scheduledAt: publishStatus === "scheduled" ? (scheduledAt ? new Date(scheduledAt).getTime() : null) : null,
+            socialMedia: shareToSocial ? settings.socialMedia : undefined,
+            socialMediaSnippets: activeVersion.socialMediaSnippets,
+          }),
+        });
+      } catch (fetchErr: any) {
+        console.error("Fetch error:", fetchErr);
+        throw new Error("Network error while publishing. The content or image might be too large.");
+      }
 
       const data = await res.json();
       if (!res.ok) {
@@ -819,25 +872,29 @@ export default function ArticleEditor({
                           
                           setIsUploading(true);
                           try {
-                            const base64 = await new Promise<string>((resolve, reject) => {
-                              const reader = new FileReader();
-                              reader.readAsDataURL(file);
-                              reader.onload = () => resolve(reader.result as string);
-                              reader.onerror = error => reject(error);
-                            });
+                            const { file: optimizedFile, base64 } = await optimizeImage(file, settings.imageOptimization);
 
-                            const res = await fetch("/api/wp-upload", {
-                              method: "POST",
-                              headers: { "Content-Type": "application/json" },
-                              body: JSON.stringify({
-                                wpUrl: targetSite.wpUrl,
-                                username: targetSite.username,
-                                password: targetSite.appPassword,
-                                fileData: base64,
-                                fileName: `pasted_${Date.now()}.png`,
-                                mimeType: file.type
-                              })
-                            });
+                            let res;
+                            try {
+                              res = await fetch("/api/wp-upload", {
+                                method: "POST",
+                                headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify({
+                                  wpUrl: targetSite.wpUrl,
+                                  username: targetSite.username,
+                                  password: targetSite.appPassword,
+                                  fileData: base64,
+                                  fileName: `pasted_${Date.now()}.${optimizedFile.name.split('.').pop()}`,
+                                  mimeType: optimizedFile.type,
+                                  alt_text: activeVersion.title || "Untitled Image",
+                                  caption: activeVersion.title || "Untitled Image",
+                                  description: activeVersion.title || "Untitled Image"
+                                })
+                              });
+                            } catch (fetchErr: any) {
+                              console.error("Fetch error:", fetchErr);
+                              throw new Error("Network error while uploading. The image might be too large.");
+                            }
                             
                             const data = await res.json();
                             if (!res.ok) throw new Error(data.error || "Failed to upload pasted image");
@@ -1205,7 +1262,7 @@ export default function ArticleEditor({
               {isUploading && (
                 <div className="flex items-center gap-2 text-[10px] text-primary-foreground/70 mb-3 animate-pulse">
                   <Loader2 className="w-3 h-3 animate-spin" />
-                  Processing images...
+                  Uploading... {uploadProgress}%
                 </div>
               )}
 
@@ -1224,6 +1281,13 @@ export default function ArticleEditor({
                       className="w-full h-full object-cover rounded-xl border border-border shadow-sm"
                     />
                     <div className="absolute inset-0 bg-black/80 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center gap-2 rounded-xl p-3">
+                      <button 
+                        onClick={() => setBrandingCustomImage(img)}
+                        className="px-3 py-1.5 bg-emerald-600 text-white text-[10px] font-bold rounded-lg shadow-lg w-full flex items-center justify-center gap-1.5"
+                      >
+                        <Layout className="w-3 h-3" />
+                        Brand
+                      </button>
                       <button 
                         onClick={() => setEditingImageMetadata({ id: img.id, url: img.url, alt: img.alt || "", caption: img.caption || "", description: img.description || "" })}
                         className="px-3 py-1.5 bg-primary text-white text-[10px] font-bold rounded-lg shadow-lg w-full flex items-center justify-center gap-1.5"
@@ -1275,8 +1339,20 @@ export default function ArticleEditor({
               title={activeVersion.title} 
               content={activeVersion.content} 
               optimization={settings.apiOptimizationSettings}
+              activeVersion={activeVersion}
             />
 
+            {/* SEO Analysis Display */}
+            {seoAnalysis && (
+              <div className="p-4 bg-card border border-border rounded-xl">
+                <h3 className="font-semibold mb-2">SEO Analysis</h3>
+                <p>Score: {seoAnalysis.score}/100</p>
+                <ul className="list-disc pl-4">
+                  {seoAnalysis.suggestions.map((s: string, i: number) => <li key={i}>{s}</li>)}
+                </ul>
+              </div>
+            )}
+            
             {/* Internal Linker */}
             <InternalLinker 
               article={{ title: activeVersion.title, content: activeVersion.content }} 
@@ -1310,19 +1386,28 @@ export default function ArticleEditor({
               <h3 className="text-sm font-bold text-foreground mb-4 flex items-center gap-2">
                 <Sparkles className="w-4 h-4 text-pink-500" /> Social Media
               </h3>
-              <button
-                onClick={handleGenerateSnippets}
-                disabled={isGeneratingSnippets}
-                className="w-full flex items-center justify-center gap-2 px-4 py-2 bg-pink-50 text-pink-700 rounded-lg text-sm font-bold hover:bg-pink-100 transition-all disabled:opacity-50 mb-4"
-              >
-                {isGeneratingSnippets ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-                Generate Snippets
-              </button>
+              <div className="grid grid-cols-3 gap-2 mb-4">
+                {["twitter", "whatsapp", "facebook"].map(platform => (
+                  <button
+                    key={platform}
+                    onClick={() => handleRepurpose(platform)}
+                    disabled={isGeneratingSnippets}
+                    className="flex items-center justify-center gap-2 px-2 py-2 bg-pink-50 text-pink-700 rounded-lg text-xs font-bold hover:bg-pink-100 transition-all disabled:opacity-50"
+                  >
+                    {isGeneratingSnippets ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                    {platform.charAt(0).toUpperCase() + platform.slice(1)}
+                  </button>
+                ))}
+              </div>
               <div className="space-y-3">
-                {(activeVersion.socialMediaSnippets || []).map((snippet, i) => (
-                  <div key={i} className="p-3 bg-background rounded-xl border border-border text-xs">
-                    <div className="font-bold text-foreground capitalize mb-1">{snippet.platform}</div>
-                    <p className="text-muted-foreground">{snippet.content}</p>
+                {["twitter", "whatsapp", "facebook"].map(platform => (
+                  <div key={platform} className="space-y-2">
+                    <h4 className="text-xs font-bold text-foreground capitalize">{platform}</h4>
+                    {(activeVersion.repurposedContent?.[platform] || []).map((snippet: any, i: number) => (
+                      <div key={i} className="p-3 bg-background rounded-xl border border-border text-xs">
+                        <p className="text-muted-foreground">{snippet.content}</p>
+                      </div>
+                    ))}
                   </div>
                 ))}
               </div>
@@ -1380,20 +1465,22 @@ export default function ArticleEditor({
         </div>
       )}
 
-      {brandingImageIndex !== null && (
-        <div className="fixed inset-0 bg-primary/80 backdrop-blur-sm z-[100] flex items-center justify-center p-6">
-          <div className="bg-card rounded-3xl shadow-2xl w-full max-w-2xl overflow-hidden animate-in zoom-in-95 duration-200">
-            <div className="p-6 border-b border-border flex items-center justify-between">
+      {(brandingImageIndex !== null || brandingCustomImage) && (
+        <div className="fixed inset-0 bg-primary/80 backdrop-blur-sm z-[100] flex items-center justify-center p-6 overflow-y-auto">
+          <div className="bg-card rounded-3xl shadow-2xl w-full max-w-2xl overflow-hidden animate-in zoom-in-95 duration-200 flex flex-col max-h-[90vh]">
+            <div className="p-6 border-b border-border flex items-center justify-between shrink-0">
               <h3 className="font-bold text-foreground">Apply Brand Consistency</h3>
-              <button onClick={() => setBrandingImageIndex(null)} className="text-primary-foreground/70 hover:text-muted-foreground">
+              <button onClick={() => { setBrandingImageIndex(null); setBrandingCustomImage(null); }} className="text-primary-foreground/70 hover:text-muted-foreground">
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <div className="p-6">
+            <div className="p-6 overflow-y-auto">
               <ImageBranding 
-                imageUrl={localDraft.imageSuggestions[brandingImageIndex].url!} 
+                imageUrl={brandingImageIndex !== null ? localDraft.imageSuggestions[brandingImageIndex].url! : brandingCustomImage.url} 
                 brandAssets={settings.sites.find(s => s.id === activeVersion.targetSiteId)?.brandAssets || settings.brandAssets}
-                onBranded={async (brandedUrl) => {
+                allSites={settings.sites}
+                globalBrandAssets={settings.brandAssets}
+                onBranded={async (brandedUrl, asNew) => {
                   try {
                     const imageId = crypto.randomUUID();
                     const siteIdToUse = activeVersion.targetSiteId || settings.sites?.[0]?.id;
@@ -1401,18 +1488,29 @@ export default function ArticleEditor({
                     let finalUrl = "";
 
                     if (targetSite) {
-                      const res = await fetch("/api/wp-upload", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({
-                          wpUrl: targetSite.wpUrl,
-                          username: targetSite.username,
-                          password: targetSite.appPassword,
-                          fileData: brandedUrl,
-                          fileName: `branded_${imageId}.jpg`,
-                          mimeType: 'image/jpeg'
-                        })
-                      });
+                      const { base64: optimizedBase64, mimeType } = await optimizeBase64Image(brandedUrl, settings.imageOptimization);
+                      
+                      let res;
+                      try {
+                        res = await fetch("/api/wp-upload", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({
+                            wpUrl: targetSite.wpUrl,
+                            username: targetSite.username,
+                            password: targetSite.appPassword,
+                            fileData: optimizedBase64,
+                            fileName: `branded_${imageId}.jpg`,
+                            mimeType: mimeType,
+                            alt_text: activeVersion.title || "Untitled Image",
+                            caption: activeVersion.title || "Untitled Image",
+                            description: activeVersion.title || "Untitled Image"
+                          })
+                        });
+                      } catch (fetchErr: any) {
+                        console.error("Fetch error:", fetchErr);
+                        throw new Error("Network error while uploading. The image might be too large.");
+                      }
                       const data = await res.json();
                       if (!res.ok) throw new Error(data.error || "Failed to upload to WordPress");
                       finalUrl = data.url;
@@ -1422,23 +1520,55 @@ export default function ArticleEditor({
                       finalUrl = await getDownloadURL(storageRef);
                     }
 
-                    const newSuggestions = [...(localDraft.imageSuggestions || [])];
-                    newSuggestions[brandingImageIndex] = { ...newSuggestions[brandingImageIndex], url: finalUrl };
-                    setLocalDraft({ ...localDraft, imageSuggestions: newSuggestions });
+                    if (brandingImageIndex !== null) {
+                      if (asNew) {
+                        // Add as a new suggestion or just add to uploads
+                        const newUploads = [...(localDraft.uploadedImages || [])];
+                        newUploads.push({
+                          id: imageId,
+                          url: finalUrl,
+                          name: `Branded AI Image ${imageId.slice(0, 4)}`,
+                        });
+                        setLocalDraft({ ...localDraft, uploadedImages: newUploads });
+                      } else {
+                        const newSuggestions = [...(localDraft.imageSuggestions || [])];
+                        newSuggestions[brandingImageIndex] = { ...newSuggestions[brandingImageIndex], url: finalUrl };
+                        setLocalDraft({ ...localDraft, imageSuggestions: newSuggestions });
+                      }
+                    } else if (brandingCustomImage) {
+                      if (asNew) {
+                        const newUploads = [...(localDraft.uploadedImages || [])];
+                        newUploads.push({
+                          ...brandingCustomImage,
+                          id: imageId,
+                          url: finalUrl,
+                          name: `Branded ${brandingCustomImage.name}`,
+                        });
+                        setLocalDraft({ ...localDraft, uploadedImages: newUploads });
+                      } else {
+                        const newUploads = [...(localDraft.uploadedImages || [])];
+                        const index = newUploads.findIndex(img => img.id === brandingCustomImage.id);
+                        if (index !== -1) {
+                          newUploads[index] = { ...newUploads[index], url: finalUrl };
+                          setLocalDraft({ ...localDraft, uploadedImages: newUploads });
+                        }
+                      }
+                    }
                   } catch (err) {
                     console.error("Failed to upload branded image:", err);
                   } finally {
                     setBrandingImageIndex(null);
+                    setBrandingCustomImage(null);
                   }
                 }}
               />
             </div>
-            <div className="p-6 bg-background border-t border-border flex justify-end">
+            <div className="p-6 bg-background border-t border-border flex justify-end shrink-0">
               <button 
-                onClick={() => setBrandingImageIndex(null)}
+                onClick={() => { setBrandingImageIndex(null); setBrandingCustomImage(null); }}
                 className="bg-primary text-white px-8 py-2 rounded-xl font-bold hover:bg-primary-hover transition-all"
               >
-                Done
+                Cancel
               </button>
             </div>
           </div>
@@ -1451,9 +1581,34 @@ export default function ArticleEditor({
           <div className="bg-card rounded-3xl shadow-2xl border border-border p-8 max-w-md w-full animate-in fade-in zoom-in duration-200">
             <div className="flex items-center justify-between mb-6">
               <h2 className="text-xl font-bold text-foreground">Edit Image Details</h2>
-              <button onClick={() => setEditingImageMetadata(null)} className="p-2 hover:bg-muted rounded-full transition-colors">
-                <X className="w-5 h-5 text-muted-foreground" />
-              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={async () => {
+                    setIsGeneratingImageMetadata(true);
+                    try {
+                      const metadata = await generateImageMetadataAI(editingImageMetadata.url, activeVersion.title);
+                      setEditingImageMetadata({
+                        ...editingImageMetadata,
+                        alt: metadata.altText,
+                        caption: metadata.caption,
+                        description: metadata.description
+                      });
+                    } catch (err) {
+                      console.error("Failed to generate AI metadata", err);
+                    } finally {
+                      setIsGeneratingImageMetadata(false);
+                    }
+                  }}
+                  disabled={isGeneratingImageMetadata}
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 text-emerald-700 rounded-lg text-[10px] font-bold hover:bg-emerald-100 transition-all disabled:opacity-50"
+                >
+                  {isGeneratingImageMetadata ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                  AI Generate
+                </button>
+                <button onClick={() => setEditingImageMetadata(null)} className="p-2 hover:bg-muted rounded-full transition-colors">
+                  <X className="w-5 h-5 text-muted-foreground" />
+                </button>
+              </div>
             </div>
             
             <div className="aspect-video w-full mb-6 rounded-2xl overflow-hidden border border-border">

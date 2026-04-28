@@ -2,10 +2,11 @@ import React, { useState } from 'react';
 import { FilePlus, Trash2, Sparkles, Globe, Save, FileText, CheckCircle, AlertCircle, Loader2, History, Clock, ArrowRight } from 'lucide-react';
 import { ResourceData, ResourceFile, ArticleDraft, ArticleVersion, WPSettings } from '../types';
 import { generateResourceContent } from '../lib/gemini';
-import { db, auth, handleFirestoreError, OperationType } from '../lib/firebase';
+import { db, auth, storage, handleFirestoreError, OperationType } from '../lib/firebase';
 import { collection, setDoc, doc } from 'firebase/firestore';
+import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import localforage from "localforage";
-import LZString from "lz-string";
+import { saveDraftsLocally } from "../lib/storage";
 
 const sanitizeForFirestore = (obj: any): any => {
   if (obj === undefined) return null;
@@ -67,20 +68,36 @@ const GRADE_GROUPS = [
 
 const TERMS = ['Term 1', 'Term 2', 'Term 3'];
 const EXAM_TYPES = ['Term Opener', 'Mid Term', 'End Term', 'End Year', 'CAT', 'Joint', 'Mock', 'KCSE', 'KCPE', 'KPSEA'];
-const CATEGORIES = ['Assessments', 'Notes', 'Schemes of Work', 'Lesson Plans', 'Revision Materials'];
+const DEFAULT_CATEGORIES = ['Assessments', 'Notes', 'Schemes of Work', 'Lesson Plans', 'Revision Materials'];
 const YEARS = ['2024', '2025', '2026', '2027'];
 
 const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts, setDrafts, onComplete, onEdit }) => {
+  const categories = settings.categories && settings.categories.length > 0 ? settings.categories : DEFAULT_CATEGORIES;
   const [loading, setLoading] = useState(false);
+  const [isUploadingFiles, setIsUploadingFiles] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [data, setData] = useState<ResourceData>({
     grade: 'Grade 10',
     term: 'Term 1',
     examType: 'Mid Term',
     year: '2026',
-    category: 'Assessments',
+    category: categories[0] || 'Assessments',
     files: []
   });
+
+  const [customOptions, setCustomOptions] = useState({
+    term: '',
+    examType: '',
+    year: '',
+    category: ''
+  });
+
+  const handleSelectChange = (field: string, value: string) => {
+    if (value === 'Other...') {
+      setCustomOptions({ ...customOptions, [field]: '' });
+    }
+    setData({ ...data, [field]: value === 'Other...' ? '' : value });
+  };
 
   const addFile = () => {
     const newFile: ResourceFile = {
@@ -93,22 +110,94 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
     setData({ ...data, files: [...data.files, newFile] });
   };
 
-  const handleBulkUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const [selectedSiteId, setSelectedSiteId] = useState<string>(settings.sites[0]?.id || '');
+
+  const handleBulkUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
-      const newFiles: ResourceFile[] = Array.from(e.target.files).map(file => {
-        const extension = file.name.split('.').pop()?.toLowerCase() || 'pdf';
-        const format = ['pdf', 'docx', 'pptx', 'zip'].includes(extension) ? extension as any : 'pdf';
-        return {
-          id: Math.random().toString(36).substr(2, 9),
-          name: file.name.replace(/\.[^/.]+$/, ""), // Remove extension
-          url: "", // URL needs to be added manually or uploaded later
-          subject: "",
-          format: format
-        };
-      });
-      setData({ ...data, files: [...data.files, ...newFiles] });
-      // Reset input so the same files can be selected again if needed
-      e.target.value = '';
+      if (!selectedSiteId) {
+        setError("Please select a WordPress site first.");
+        return;
+      }
+      const site = settings.sites.find(s => s.id === selectedSiteId);
+      if (!site) {
+        setError("Selected WordPress site not found.");
+        return;
+      }
+
+      setIsUploadingFiles(true);
+      setError(null);
+      try {
+        const user = auth.currentUser;
+        if (!user) throw new Error("User not authenticated");
+        
+        if (!navigator.onLine) {
+          throw new Error("You are currently offline. Please check your internet connection.");
+        }
+
+        const uploadPromises = Array.from(e.target.files).map(async (file) => {
+          // Check file size (e.g. 20MB limit for safe transfer)
+          if (file.size > 20 * 1024 * 1024) {
+            throw new Error(`File ${file.name} is too large (${(file.size / 1024 / 1024).toFixed(1)}MB). Please keep files under 20MB for reliable uploading.`);
+          }
+
+          const extension = file.name.split('.').pop()?.toLowerCase() || 'pdf';
+          const format = ['pdf', 'docx', 'pptx', 'zip'].includes(extension) ? extension as any : 'pdf';
+          const id = Math.random().toString(36).substr(2, 9);
+          
+          // Convert file to base64
+          const base64Data = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.readAsDataURL(file);
+            reader.onload = () => resolve(reader.result as string);
+            reader.onerror = error => reject(error);
+          });
+
+          // Upload to WordPress
+          let response;
+          try {
+            response = await fetch('/api/wp-upload', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                wpUrl: site.wpUrl,
+                username: site.username,
+                password: site.appPassword,
+                fileData: base64Data,
+                fileName: file.name,
+                mimeType: file.type || 'application/octet-stream'
+              })
+            });
+          } catch (fetchErr: any) {
+            console.error("Fetch error:", fetchErr);
+            throw new Error(`Network error while uploading ${file.name}. The file might be too large.`);
+          }
+
+          if (!response.ok) {
+            const errData = await response.json();
+            throw new Error(errData.error || `Failed to upload ${file.name} to WordPress`);
+          }
+
+          const wpData = await response.json();
+
+          return {
+            id,
+            name: file.name.replace(/\.[^/.]+$/, ""), // Remove extension
+            url: wpData.url,
+            subject: "",
+            format: format
+          };
+        });
+
+        const newFiles = await Promise.all(uploadPromises);
+        setData(prevData => ({ ...prevData, files: [...prevData.files, ...newFiles] }));
+      } catch (err: any) {
+        console.error("Error uploading files:", err);
+        setError(err.message || "Failed to upload some files. Please try again.");
+      } finally {
+        setIsUploadingFiles(false);
+        // Reset input so the same files can be selected again if needed
+        e.target.value = '';
+      }
     }
   };
 
@@ -174,8 +263,7 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
       // Write draft document to localforage and Firestore
       try {
         const newDrafts = [...drafts, draft];
-        const compressed = LZString.compressToUTF16(JSON.stringify(newDrafts));
-        await localforage.setItem(`drafts_${auth.currentUser.uid}`, compressed);
+        saveDraftsLocally(auth.currentUser.uid, newDrafts);
 
         // Sync to Firestore
         const draftRef = doc(db, "drafts", draft.id);
@@ -210,7 +298,20 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
 
         <div className="p-8 space-y-8">
           {/* Basic Info Grid */}
-          <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-5 gap-6">
+          <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-6 gap-6">
+            <div className="space-y-2">
+              <label className="text-sm font-bold text-muted-foreground uppercase tracking-wider">Target Site</label>
+              <select
+                className="w-full bg-background border border-border rounded-xl px-4 py-3 focus:ring-2 focus:ring-indigo-500 outline-none transition-all"
+                value={selectedSiteId}
+                onChange={(e) => setSelectedSiteId(e.target.value)}
+              >
+                {settings.sites.map(site => (
+                  <option key={site.id} value={site.id}>{site.name}</option>
+                ))}
+              </select>
+            </div>
+
             <div className="space-y-2">
               <label className="text-sm font-bold text-muted-foreground uppercase tracking-wider">Grade</label>
               <select
@@ -232,44 +333,92 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
               <label className="text-sm font-bold text-muted-foreground uppercase tracking-wider">Term</label>
               <select
                 className="w-full bg-background border border-border rounded-xl px-4 py-3 focus:ring-2 focus:ring-indigo-500 outline-none transition-all"
-                value={data.term}
-                onChange={(e) => setData({ ...data, term: e.target.value })}
+                value={TERMS.includes(data.term) ? data.term : 'Other...'}
+                onChange={(e) => handleSelectChange('term', e.target.value)}
               >
                 {TERMS.map(t => <option key={t} value={t}>{t}</option>)}
+                <option value="Other...">Other...</option>
               </select>
+              {!TERMS.includes(data.term) && (
+                <input
+                  type="text"
+                  placeholder="Enter custom term"
+                  className="w-full bg-background border border-border rounded-xl px-4 py-3 focus:ring-2 focus:ring-indigo-500 outline-none transition-all"
+                  value={data.term}
+                  onChange={(e) => {
+                    setData({ ...data, term: e.target.value });
+                  }}
+                />
+              )}
             </div>
 
             <div className="space-y-2">
               <label className="text-sm font-bold text-muted-foreground uppercase tracking-wider">Exam Type</label>
               <select
                 className="w-full bg-background border border-border rounded-xl px-4 py-3 focus:ring-2 focus:ring-indigo-500 outline-none transition-all"
-                value={data.examType || ''}
-                onChange={(e) => setData({ ...data, examType: e.target.value })}
+                value={EXAM_TYPES.includes(data.examType || '') ? (data.examType || '') : 'Other...'}
+                onChange={(e) => handleSelectChange('examType', e.target.value)}
               >
                 {EXAM_TYPES.map(e => <option key={e} value={e}>{e}</option>)}
+                <option value="Other...">Other...</option>
               </select>
+              {!EXAM_TYPES.includes(data.examType || '') && (
+                <input
+                  type="text"
+                  placeholder="Enter custom exam type"
+                  className="w-full bg-background border border-border rounded-xl px-4 py-3 focus:ring-2 focus:ring-indigo-500 outline-none transition-all"
+                  value={data.examType || ''}
+                  onChange={(e) => {
+                    setData({ ...data, examType: e.target.value });
+                  }}
+                />
+              )}
             </div>
 
             <div className="space-y-2">
               <label className="text-sm font-bold text-muted-foreground uppercase tracking-wider">Year</label>
               <select
                 className="w-full bg-background border border-border rounded-xl px-4 py-3 focus:ring-2 focus:ring-indigo-500 outline-none transition-all"
-                value={data.year}
-                onChange={(e) => setData({ ...data, year: e.target.value })}
+                value={YEARS.includes(data.year) ? data.year : 'Other...'}
+                onChange={(e) => handleSelectChange('year', e.target.value)}
               >
                 {YEARS.map(y => <option key={y} value={y}>{y}</option>)}
+                <option value="Other...">Other...</option>
               </select>
+              {!YEARS.includes(data.year) && (
+                <input
+                  type="text"
+                  placeholder="Enter custom year"
+                  className="w-full bg-background border border-border rounded-xl px-4 py-3 focus:ring-2 focus:ring-indigo-500 outline-none transition-all"
+                  value={data.year}
+                  onChange={(e) => {
+                    setData({ ...data, year: e.target.value });
+                  }}
+                />
+              )}
             </div>
 
             <div className="space-y-2">
               <label className="text-sm font-bold text-muted-foreground uppercase tracking-wider">Category</label>
               <select
                 className="w-full bg-background border border-border rounded-xl px-4 py-3 focus:ring-2 focus:ring-indigo-500 outline-none transition-all"
-                value={data.category}
-                onChange={(e) => setData({ ...data, category: e.target.value })}
+                value={categories.includes(data.category) ? data.category : 'Other...'}
+                onChange={(e) => handleSelectChange('category', e.target.value)}
               >
-                {CATEGORIES.map(c => <option key={c} value={c}>{c}</option>)}
+                {categories.map(c => <option key={c} value={c}>{c}</option>)}
+                <option value="Other...">Other...</option>
               </select>
+              {!categories.includes(data.category) && (
+                <input
+                  type="text"
+                  placeholder="Enter custom category"
+                  className="w-full bg-background border border-border rounded-xl px-4 py-3 focus:ring-2 focus:ring-indigo-500 outline-none transition-all"
+                  value={data.category}
+                  onChange={(e) => {
+                    setData({ ...data, category: e.target.value });
+                  }}
+                />
+              )}
             </div>
           </div>
 
@@ -281,13 +430,25 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
                 Resource Files
               </h3>
               <div className="flex items-center gap-2">
-                <label className="flex items-center gap-2 px-4 py-2 bg-muted text-muted-foreground rounded-xl font-bold hover:bg-muted-hover transition-all cursor-pointer">
-                  <FilePlus className="w-4 h-4" /> Bulk Add Files
+                <select
+                  value={selectedSiteId}
+                  onChange={(e) => setSelectedSiteId(e.target.value)}
+                  className="bg-background border border-border rounded-xl px-3 py-2 text-sm focus:ring-2 focus:ring-indigo-500 outline-none"
+                >
+                  <option value="" disabled>Select Site for Uploads</option>
+                  {settings.sites.map(site => (
+                    <option key={site.id} value={site.id}>{site.name}</option>
+                  ))}
+                </select>
+                <label className={`flex items-center gap-2 px-4 py-2 bg-muted text-muted-foreground rounded-xl font-bold transition-all ${isUploadingFiles ? 'opacity-50 cursor-not-allowed' : 'hover:bg-muted-hover cursor-pointer'}`}>
+                  {isUploadingFiles ? <Loader2 className="w-4 h-4 animate-spin" /> : <FilePlus className="w-4 h-4" />}
+                  {isUploadingFiles ? 'Uploading...' : 'Bulk Add Files'}
                   <input 
                     type="file" 
                     multiple 
                     className="hidden" 
                     onChange={handleBulkUpload}
+                    disabled={isUploadingFiles}
                   />
                 </label>
                 <button
@@ -485,8 +646,7 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
                             const newDrafts = drafts.filter(d => d.id !== draft.id);
                             setDrafts(newDrafts);
                             if (auth.currentUser) {
-                              const compressed = LZString.compressToUTF16(JSON.stringify(newDrafts));
-                              await localforage.setItem(`drafts_${auth.currentUser.uid}`, compressed);
+                              saveDraftsLocally(auth.currentUser.uid, newDrafts);
                             }
                           } catch (error) {
                             console.error("Failed to delete resource draft", error);

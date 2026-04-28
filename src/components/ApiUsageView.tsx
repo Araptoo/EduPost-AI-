@@ -50,6 +50,7 @@ export default function ApiUsageView({ isSuperAdmin = false }: { isSuperAdmin?: 
   // Pro: $3.50 / 1M input, $10.50 / 1M output
   // Flash: $0.075 / 1M input, $0.30 / 1M output
   const estimatedCost = usage.reduce((sum, u) => {
+    if (u.estimatedCost !== undefined) return sum + u.estimatedCost;
     const isPro = u.model.includes("pro");
     const inputRate = isPro ? 3.5 / 1000000 : 0.075 / 1000000;
     const outputRate = isPro ? 10.5 / 1000000 : 0.30 / 1000000;

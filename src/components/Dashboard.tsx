@@ -23,12 +23,13 @@ import {
   Trash2
 } from "lucide-react";
 import { ArticleDraft, TrendingTopic, Competitor, ApiOptimizationSettings, Persona, WPSite } from "../types";
-import { generateEducationArticle, getTrendingTopics, generateArticleFromUrl, getCompetitorAlerts, generateArticleFromImage, generateArticleFromText } from "../lib/gemini";
+import { generateEducationArticle, getTrendingTopics, generateArticleFromUrl, getCompetitorAlerts, generateArticleFromImage, generateArticleFromText, generateArticleFromDocument } from "../lib/gemini";
 import { doc, setDoc, getDoc } from "firebase/firestore";
 import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
 import { auth, db, storage, handleFirestoreError, OperationType, sanitizeForFirestore } from "../lib/firebase";
 import localforage from "localforage";
-import LZString from "lz-string";
+import { optimizeImage } from "../lib/imageUtils";
+import { saveDraftsLocally } from "../lib/storage";
 
 export default function Dashboard({
   drafts,
@@ -39,6 +40,7 @@ export default function Dashboard({
   optimization,
   personas = [],
   sites = [],
+  settings,
 }: {
   drafts: ArticleDraft[];
   setDrafts: (d: ArticleDraft[]) => void;
@@ -48,14 +50,30 @@ export default function Dashboard({
   optimization?: ApiOptimizationSettings;
   personas?: Persona[];
   sites?: WPSite[];
+  settings?: any;
 }) {
   const [topic, setTopic] = useState("");
-  const [url, setUrl] = useState("");
+  const [urls, setUrls] = useState<string[]>([""]);
   const [textSnippet, setTextSnippet] = useState("");
-  const [imageFile, setImageFile] = useState<File | null>(null);
-  const [imagePreview, setImagePreview] = useState<string | null>(null);
+  const [imageFiles, setImageFiles] = useState<File[]>([]);
+  const [imagePreviews, setImagePreviews] = useState<string[]>([]);
+  const [documentFiles, setDocumentFiles] = useState<File[]>([]);
+
+  const getEstimatedCost = () => {
+    const isPro = optimization?.level === "quality";
+    const inputRate = isPro ? 3.5 / 1000000 : 0.075 / 1000000;
+    const outputRate = isPro ? 10.5 / 1000000 : 0.30 / 1000000;
+    
+    let estInputTokens = 1500; // Base article prompt
+    if (genMode === "url") estInputTokens += urls.length * 500;
+    if (genMode === "image") estInputTokens += imageFiles.length * 1000;
+    if (genMode === "document") estInputTokens += documentFiles.length * 2000;
+
+    const estOutputTokens = 1000;
+    return (estInputTokens * inputRate) + (estOutputTokens * outputRate);
+  };
   const [selectedPersonaId, setSelectedPersonaId] = useState<string>("");
-  const [genMode, setGenMode] = useState<"topic" | "url" | "text" | "image">("topic");
+  const [genMode, setGenMode] = useState<"topic" | "url" | "text" | "image" | "document">("topic");
   const [isGenerating, setIsGenerating] = useState(false);
   const [error, setError] = useState("");
   const [trending, setTrending] = useState<TrendingTopic[]>([]);
@@ -74,7 +92,7 @@ export default function Dashboard({
 
   useEffect(() => {
     loadCachedData();
-  }, [competitors]);
+  }, [JSON.stringify(competitors)]);
 
   const handleSyncFromWordPress = async () => {
     if (!auth.currentUser || sites.length === 0) return;
@@ -158,8 +176,7 @@ export default function Dashboard({
         }
         
         // Update local storage
-        const compressed = LZString.compressToUTF16(JSON.stringify(updatedDrafts));
-        await localforage.setItem(`drafts_${auth.currentUser.uid}`, compressed);
+        saveDraftsLocally(auth.currentUser.uid, updatedDrafts);
       }
       
       alert(`Successfully synced ${allNewDrafts.length} new posts from WordPress.`);
@@ -259,85 +276,95 @@ export default function Dashboard({
         if (!topic) throw new Error("Please enter a topic");
         result = await generateEducationArticle(topic, personaInstructions, optimization);
       } else if (genMode === "url") {
-        if (!url) throw new Error("Please enter a valid URL");
-        // Extract URL if they pasted text containing a URL
-        const urlMatch = url.match(/https?:\/\/[^\s]+/);
-        const extractedUrl = urlMatch ? urlMatch[0] : url;
-        result = await generateArticleFromUrl(extractedUrl, personaInstructions, optimization);
+        const validUrls = urls.filter(u => u.trim() !== "");
+        if (validUrls.length === 0) throw new Error("Please enter at least one valid URL");
+        result = await generateArticleFromUrl(validUrls, personaInstructions, optimization);
       } else if (genMode === "text") {
         if (!textSnippet) throw new Error("Please enter some text");
         result = await generateArticleFromText(textSnippet, personaInstructions, optimization);
       } else if (genMode === "image") {
-        if (!imageFile) throw new Error("Please select an image");
+        if (imageFiles.length === 0) throw new Error("Please select at least one image");
         
-        // Convert file to base64 for Gemini
-        const reader = new FileReader();
-        const base64Promise = new Promise<string>((resolve, reject) => {
-          reader.onload = () => {
-            const result = reader.result as string;
-            // Extract base64 part
-            const base64 = result.split(',')[1];
-            resolve(base64);
-          };
-          reader.onerror = reject;
-        });
-        reader.readAsDataURL(imageFile);
-        const base64Data = await base64Promise;
+        const imagesData = await Promise.all(imageFiles.map(async (file) => {
+          const reader = new FileReader();
+          const base64Promise = new Promise<string>((resolve, reject) => {
+            reader.onload = () => {
+              const result = reader.result as string;
+              const base64 = result.split(',')[1];
+              resolve(base64);
+            };
+            reader.onerror = reject;
+          });
+          reader.readAsDataURL(file);
+          const base64 = await base64Promise;
+          return { base64, mimeType: file.type };
+        }));
         
-        result = await generateArticleFromImage(base64Data, imageFile.type, personaInstructions, optimization);
+        result = await generateArticleFromImage(imagesData, personaInstructions, optimization);
 
-        // Upload to WordPress (or fallback to Firebase Storage)
+        // Upload images
         if (auth.currentUser) {
-          const imageId = crypto.randomUUID();
-          const targetSite = sites?.[0]; // Use first site as default for new drafts
-          
-          if (targetSite) {
-            try {
-              const res = await fetch("/api/wp-upload", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  wpUrl: targetSite.wpUrl,
-                  username: targetSite.username,
-                  password: targetSite.appPassword,
-                  fileData: `data:${imageFile.type};base64,${base64Data}`,
-                  fileName: imageFile.name,
-                  mimeType: imageFile.type
-                })
-              });
-              
-              const data = await res.json();
-              if (!res.ok) throw new Error(data.error || "Failed to upload to WordPress");
-              
-              uploadedImages.push({
-                id: imageId,
-                url: data.url,
-                name: imageFile.name
-              });
-            } catch (error) {
-              console.error("Failed to upload image to WordPress:", error);
-              // Fallback to Firebase
-              const storageRef = ref(storage, `images/${auth.currentUser.uid}/temp/${imageId}_${imageFile.name}`);
-              await uploadBytes(storageRef, imageFile);
+          for (const file of imageFiles) {
+            const imageId = crypto.randomUUID();
+            const targetSite = sites?.[0];
+            
+            if (targetSite) {
+              try {
+                const { file: optimizedFile, base64: optimizedBase64 } = await optimizeImage(file, settings?.imageOptimization);
+                const res = await fetch("/api/wp-upload", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    wpUrl: targetSite.wpUrl,
+                    username: targetSite.username,
+                    password: targetSite.appPassword,
+                    fileData: optimizedBase64,
+                    fileName: optimizedFile.name,
+                    mimeType: optimizedFile.type,
+                    alt_text: result.title,
+                    caption: result.title,
+                    description: result.title
+                  })
+                });
+                const data = await res.json();
+                if (res.ok) {
+                  uploadedImages.push({ id: imageId, url: data.url, name: optimizedFile.name });
+                } else {
+                  throw new Error(data.error);
+                }
+              } catch (error) {
+                const storageRef = ref(storage, `images/${auth.currentUser.uid}/temp/${imageId}_${file.name}`);
+                await uploadBytes(storageRef, file);
+                const downloadURL = await getDownloadURL(storageRef);
+                uploadedImages.push({ id: imageId, url: downloadURL, name: file.name });
+              }
+            } else {
+              const storageRef = ref(storage, `images/${auth.currentUser.uid}/temp/${imageId}_${file.name}`);
+              await uploadBytes(storageRef, file);
               const downloadURL = await getDownloadURL(storageRef);
-              uploadedImages.push({
-                id: imageId,
-                url: downloadURL,
-                name: imageFile.name
-              });
+              uploadedImages.push({ id: imageId, url: downloadURL, name: file.name });
             }
-          } else {
-            // Fallback to Firebase
-            const storageRef = ref(storage, `images/${auth.currentUser.uid}/temp/${imageId}_${imageFile.name}`);
-            await uploadBytes(storageRef, imageFile);
-            const downloadURL = await getDownloadURL(storageRef);
-            uploadedImages.push({
-              id: imageId,
-              url: downloadURL,
-              name: imageFile.name
-            });
           }
         }
+      } else if (genMode === "document") {
+        if (documentFiles.length === 0) throw new Error("Please select at least one document");
+        
+        const docsData = await Promise.all(documentFiles.map(async (file) => {
+          const reader = new FileReader();
+          const base64Promise = new Promise<string>((resolve, reject) => {
+            reader.onload = () => {
+              const result = reader.result as string;
+              const base64 = result.split(',')[1];
+              resolve(base64);
+            };
+            reader.onerror = reject;
+          });
+          reader.readAsDataURL(file);
+          const base64 = await base64Promise;
+          return { base64, mimeType: file.type };
+        }));
+        
+        result = await generateArticleFromDocument(docsData, personaInstructions, optimization);
       }
 
       const versionId = crypto.randomUUID();
@@ -382,8 +409,7 @@ export default function Dashboard({
           const newDrafts = [...drafts, newDraft];
           setDrafts(newDrafts);
           
-          const compressed = LZString.compressToUTF16(JSON.stringify(newDrafts));
-          await localforage.setItem(`drafts_${auth.currentUser.uid}`, compressed);
+          saveDraftsLocally(auth.currentUser.uid, newDrafts);
 
           // Sync to Firestore
           const draftRef = doc(db, "drafts", newDraft.id);
@@ -396,10 +422,11 @@ export default function Dashboard({
 
       onEdit(newDraft);
       setTopic("");
-      setUrl("");
+      setUrls([""]);
       setTextSnippet("");
-      setImageFile(null);
-      setImagePreview(null);
+      setImageFiles([]);
+      setImagePreviews([]);
+      setDocumentFiles([]);
     } catch (err: any) {
       setError(err.message || "Failed to generate article.");
     } finally {
@@ -450,6 +477,7 @@ export default function Dashboard({
                 { id: "url", icon: Globe, label: "URL Intelligence" },
                 { id: "text", icon: FileText, label: "Text Expansion" },
                 { id: "image", icon: ImageIcon, label: "Visual Context" },
+                { id: "document", icon: Upload, label: "Document Upload" },
               ].map((mode) => (
                 <button
                   key={mode.id}
@@ -490,7 +518,7 @@ export default function Dashboard({
                   
                   <div className="flex-1">
                     <label className="block text-[10px] font-black text-foreground uppercase tracking-widest mb-2 ml-1">
-                      {genMode === "topic" ? "Research Subject" : genMode === "url" ? "Source URL" : genMode === "text" ? "Context Snippet" : "Reference Image"}
+                      {genMode === "topic" ? "Research Subject" : genMode === "url" ? "Source URLs" : genMode === "text" ? "Context Snippet" : genMode === "image" ? "Reference Images" : "Reference Documents"}
                     </label>
                     {genMode === "topic" ? (
                       <input
@@ -502,14 +530,38 @@ export default function Dashboard({
                         disabled={isGenerating}
                       />
                     ) : genMode === "url" ? (
-                      <input
-                        type="url"
-                        placeholder="https://news.example.com/education-update"
-                        value={url}
-                        onChange={(e) => setUrl(e.target.value)}
-                        className="w-full px-6 py-4 bg-muted/50 border border-border rounded-2xl focus:ring-4 focus:ring-primary/10 focus:border-primary outline-none transition-all font-bold text-sm placeholder:text-muted-foreground/60 hover:bg-muted/70 text-foreground"
-                        disabled={isGenerating}
-                      />
+                      <div className="space-y-3">
+                        {urls.map((u, idx) => (
+                          <div key={idx} className="flex gap-2">
+                            <input
+                              type="url"
+                              placeholder="https://news.example.com/education-update"
+                              value={u}
+                              onChange={(e) => {
+                                const newUrls = [...urls];
+                                newUrls[idx] = e.target.value;
+                                setUrls(newUrls);
+                              }}
+                              className="flex-1 px-6 py-4 bg-muted/50 border border-border rounded-2xl focus:ring-4 focus:ring-primary/10 focus:border-primary outline-none transition-all font-bold text-sm placeholder:text-muted-foreground/60 hover:bg-muted/70 text-foreground"
+                              disabled={isGenerating}
+                            />
+                            {urls.length > 1 && (
+                              <button
+                                onClick={() => setUrls(urls.filter((_, i) => i !== idx))}
+                                className="p-4 bg-muted hover:bg-destructive/10 text-muted-foreground hover:text-destructive rounded-2xl transition-all"
+                              >
+                                <Plus className="w-4 h-4 rotate-45" />
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                        <button
+                          onClick={() => setUrls([...urls, ""])}
+                          className="flex items-center gap-2 px-4 py-2 text-[10px] font-black uppercase tracking-widest text-primary hover:bg-primary/5 rounded-xl transition-all"
+                        >
+                          <Plus className="w-4 h-4" /> Add another URL
+                        </button>
+                      </div>
                     ) : genMode === "text" ? (
                       <textarea
                         placeholder="Paste press releases, notes, or social updates..."
@@ -518,41 +570,90 @@ export default function Dashboard({
                         className="w-full px-6 py-4 bg-muted/50 border border-border rounded-2xl focus:ring-4 focus:ring-primary/10 focus:border-primary outline-none transition-all font-bold text-sm placeholder:text-muted-foreground/60 min-h-[120px] resize-none hover:bg-muted/70 text-foreground"
                         disabled={isGenerating}
                       />
-                    ) : (
-                      <div className="flex items-center gap-4">
-                        <label className="flex-1 flex flex-col items-center justify-center px-6 py-8 border-2 border-dashed border-border rounded-2xl cursor-pointer hover:bg-muted/70 hover:border-primary/50 transition-all group/upload bg-muted/30">
-                          <div className="flex flex-col items-center justify-center">
-                            <div className="w-12 h-12 rounded-xl bg-primary/10 flex items-center justify-center mb-3 group-hover/upload:scale-110 transition-transform shadow-lg shadow-primary/5">
-                              <Upload className="w-6 h-6 text-primary" />
+                    ) : genMode === "image" ? (
+                      <div className="space-y-4">
+                        <div className="flex flex-wrap gap-4">
+                          <label className="w-32 h-32 flex flex-col items-center justify-center border-2 border-dashed border-border rounded-2xl cursor-pointer hover:bg-muted/70 hover:border-primary/50 transition-all group/upload bg-muted/30 shrink-0">
+                            <Upload className="w-6 h-6 text-primary mb-1" />
+                            <p className="text-[8px] font-black text-foreground uppercase tracking-widest">Add Image</p>
+                            <input 
+                              type="file" 
+                              className="hidden" 
+                              accept="image/*"
+                              multiple
+                              onChange={(e) => {
+                                const files = Array.from(e.target.files || []);
+                                if (files.length > 0) {
+                                  setImageFiles(prev => [...prev, ...files]);
+                                  files.forEach(file => {
+                                    const reader = new FileReader();
+                                    reader.onloadend = () => setImagePreviews(prev => [...prev, reader.result as string]);
+                                    reader.readAsDataURL(file);
+                                  });
+                                }
+                              }}
+                              disabled={isGenerating}
+                            />
+                          </label>
+                          {imagePreviews.map((preview, idx) => (
+                            <div key={idx} className="relative w-32 h-32 rounded-2xl overflow-hidden border border-border shadow-md shrink-0 group/preview">
+                              <img src={preview} alt="Preview" className="w-full h-full object-cover" referrerPolicy="no-referrer" />
+                              <button
+                                onClick={() => {
+                                  setImageFiles(prev => prev.filter((_, i) => i !== idx));
+                                  setImagePreviews(prev => prev.filter((_, i) => i !== idx));
+                                }}
+                                className="absolute top-2 right-2 bg-black/60 text-white rounded-full p-1.5 hover:bg-destructive transition-all opacity-0 group-hover/preview:opacity-100 scale-75 group-hover/preview:scale-100"
+                              >
+                                <Plus className="w-4 h-4 rotate-45" />
+                              </button>
                             </div>
-                            <p className="text-xs font-black text-foreground uppercase tracking-widest group-hover/upload:text-primary transition-colors">Upload reference</p>
-                            <p className="text-[10px] text-muted-foreground font-bold mt-1">PNG, JPG up to 10MB</p>
-                          </div>
-                          <input 
-                            type="file" 
-                            className="hidden" 
-                            accept="image/*"
-                            onChange={(e) => {
-                              const file = e.target.files?.[0];
-                              if (file) {
-                                setImageFile(file);
-                                const reader = new FileReader();
-                                reader.onloadend = () => setImagePreview(reader.result as string);
-                                reader.readAsDataURL(file);
-                              }
-                            }}
-                            disabled={isGenerating}
-                          />
-                        </label>
-                        {imagePreview && (
-                          <div className="relative w-32 h-32 rounded-2xl overflow-hidden border border-border shadow-2xl shrink-0 group/preview">
-                            <img src={imagePreview} alt="Preview" className="w-full h-full object-cover" referrerPolicy="no-referrer" />
-                            <button
-                              onClick={() => { setImageFile(null); setImagePreview(null); }}
-                              className="absolute top-2 right-2 bg-black/60 text-white rounded-full p-1.5 hover:bg-destructive transition-all opacity-0 group-hover/preview:opacity-100 scale-75 group-hover/preview:scale-100"
-                            >
-                              <Plus className="w-4 h-4 rotate-45" />
-                            </button>
+                          ))}
+                        </div>
+                        <p className="text-[10px] text-muted-foreground font-bold">Upload one or more reference images (PNG, JPG up to 10MB each)</p>
+                      </div>
+                    ) : (
+                      <div className="space-y-4">
+                        <div className="flex flex-wrap gap-4">
+                          <label className="w-full flex flex-col items-center justify-center px-6 py-8 border-2 border-dashed border-border rounded-2xl cursor-pointer hover:bg-muted/70 hover:border-primary/50 transition-all group/upload bg-muted/30">
+                            <div className="flex flex-col items-center justify-center">
+                              <div className="w-12 h-12 rounded-xl bg-primary/10 flex items-center justify-center mb-3 group-hover/upload:scale-110 transition-transform shadow-lg shadow-primary/5">
+                                <Upload className="w-6 h-6 text-primary" />
+                              </div>
+                              <p className="text-xs font-black text-foreground uppercase tracking-widest group-hover/upload:text-primary transition-colors">Upload Documents</p>
+                              <p className="text-[10px] text-muted-foreground font-bold mt-1">PDF, DOCX, TXT up to 20MB</p>
+                            </div>
+                            <input 
+                              type="file" 
+                              className="hidden" 
+                              accept=".pdf,.docx,.doc,.txt"
+                              multiple
+                              onChange={(e) => {
+                                const files = Array.from(e.target.files || []);
+                                if (files.length > 0) {
+                                  setDocumentFiles(prev => [...prev, ...files]);
+                                }
+                              }}
+                              disabled={isGenerating}
+                            />
+                          </label>
+                        </div>
+                        {documentFiles.length > 0 && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            {documentFiles.map((file, idx) => (
+                              <div key={idx} className="flex items-center justify-between p-3 bg-muted/50 border border-border rounded-xl">
+                                <div className="flex items-center gap-3 overflow-hidden">
+                                  <FileText className="w-4 h-4 text-primary shrink-0" />
+                                  <span className="text-xs font-bold truncate">{file.name}</span>
+                                </div>
+                                <button
+                                  onClick={() => setDocumentFiles(prev => prev.filter((_, i) => i !== idx))}
+                                  className="p-1 hover:text-destructive transition-colors"
+                                >
+                                  <Plus className="w-4 h-4 rotate-45" />
+                                </button>
+                              </div>
+                            ))}
                           </div>
                         )}
                       </div>
@@ -580,18 +681,23 @@ export default function Dashboard({
 
                   <button
                     onClick={handleGenerate}
-                    disabled={isGenerating || (genMode === "image" && !imageFile)}
-                    className="w-full sm:w-auto flex items-center justify-center gap-3 bg-primary hover:bg-primary-hover text-white px-12 py-5 rounded-2xl font-black uppercase tracking-[0.15em] transition-all disabled:opacity-50 shadow-xl shadow-primary/30 hover:shadow-primary/40 hover:scale-[1.02] active:scale-[0.98] group/btn"
+                    disabled={isGenerating || (genMode === "image" && imageFiles.length === 0) || (genMode === "document" && documentFiles.length === 0)}
+                    className="w-full sm:w-auto flex flex-col items-center justify-center bg-primary hover:bg-primary-hover text-white px-12 py-4 rounded-2xl font-black uppercase tracking-[0.15em] transition-all disabled:opacity-50 shadow-xl shadow-primary/30 hover:shadow-primary/40 hover:scale-[1.02] active:scale-[0.98] group/btn min-w-[240px]"
                   >
                     {isGenerating ? (
-                      <>
+                      <div className="flex items-center gap-3">
                         <RefreshCw className="w-5 h-5 animate-spin" />
                         Synthesizing...
-                      </>
+                      </div>
                     ) : (
                       <>
-                        <Zap className="w-5 h-5 text-white/70 group-hover/btn:text-white transition-colors group-hover/btn:animate-pulse" />
-                        Initiate Research
+                        <div className="flex items-center gap-3 mb-1">
+                          <Zap className="w-5 h-5 text-white/70 group-hover/btn:text-white transition-colors group-hover/btn:animate-pulse" />
+                          Initiate Research
+                        </div>
+                        <span className="text-[10px] opacity-70 font-bold normal-case tracking-normal">
+                          Est. Cost: ${getEstimatedCost().toFixed(4)}
+                        </span>
                       </>
                     )}
                   </button>
@@ -812,8 +918,7 @@ export default function Dashboard({
                                   const newDrafts = drafts.filter(d => d.id !== draft.id);
                                   setDrafts(newDrafts);
                                   if (auth.currentUser) {
-                                    const compressed = LZString.compressToUTF16(JSON.stringify(newDrafts));
-                                    await localforage.setItem(`drafts_${auth.currentUser.uid}`, compressed);
+                                    saveDraftsLocally(auth.currentUser.uid, newDrafts);
                                   }
                                 } catch (error) {
                                   console.error("Failed to delete draft", error);

@@ -21,15 +21,16 @@ import {
   Image as ImageIcon,
   Sparkles,
   Shield,
-  Bell
+  Bell,
+  X
 } from "lucide-react";
 import { GoogleAuthProvider, signInWithPopup } from "firebase/auth";
-import { WPSettings, WPSite, SocialMediaConfig, BackupSettings, BrandAssets, Competitor, ApiOptimizationSettings } from "../types";
+import { WPSettings, WPSite, SocialMediaConfig, BackupSettings, BrandAssets, Competitor, ApiOptimizationSettings, ImageOptimizationSettings, AiProvider } from "../types";
 import UsageBillingView from "./UsageBillingView";
 import { auth, db, handleFirestoreError, OperationType, sanitizeForFirestore } from "../lib/firebase";
 import { collection, query, where, getDocs, doc, setDoc } from "firebase/firestore";
 import localforage from "localforage";
-import LZString from "lz-string";
+import { loadDraftsLocally, saveDraftsLocally } from "../lib/storage";
 
 export default function Settings({
   settings,
@@ -51,8 +52,68 @@ export default function Settings({
     maxArticleTokens: 1500,
     maxUtilityTokens: 300,
     contextLimit: 2000,
-    enableSearchGrounding: false
+    enableSearchGrounding: false,
+    aiProviders: [
+      {
+        id: "gemini-default",
+        name: "Google Gemini (Built-in)",
+        type: "gemini",
+        isEnabled: true,
+        priority: 10,
+        models: ["gemini-3.1-pro-preview", "gemini-3-flash-preview"],
+        isFree: true
+      }
+    ],
+    activeProviderId: "gemini-default",
+    fallbackToNextProvider: true
   });
+
+  const [newProvider, setNewProvider] = useState<Partial<AiProvider>>({
+    name: "",
+    type: "openai",
+    apiKey: "",
+    isEnabled: true,
+    priority: 5,
+    models: ["gpt-4o", "gpt-4o-mini"]
+  });
+
+  const handleAddProvider = () => {
+    if (newProvider.name && newProvider.type) {
+      const provider: AiProvider = {
+        id: crypto.randomUUID(),
+        name: newProvider.name,
+        type: newProvider.type as any,
+        apiKey: newProvider.apiKey,
+        isEnabled: true,
+        priority: newProvider.priority || 5,
+        models: newProvider.models || [],
+        isFree: false
+      };
+      setOptSettings({
+        ...optSettings,
+        aiProviders: [...(optSettings.aiProviders || []), provider]
+      });
+      setNewProvider({ name: "", type: "openai", apiKey: "", isEnabled: true, priority: 5, models: ["gpt-4o", "gpt-4o-mini"] });
+    }
+  };
+
+  const handleRemoveProvider = (id: string) => {
+    if (id === "gemini-default") {
+      alert("Built-in Gemini provider cannot be removed.");
+      return;
+    }
+    setOptSettings({
+      ...optSettings,
+      aiProviders: (optSettings.aiProviders || []).filter(p => p.id !== id)
+    });
+  };
+
+  const handleUpdateProvider = (id: string, updates: Partial<AiProvider>) => {
+    setOptSettings({
+      ...optSettings,
+      aiProviders: (optSettings.aiProviders || []).map(p => p.id === id ? { ...p, ...updates } : p)
+    });
+  };
   const [socialMedia, setSocialMedia] = useState<SocialMediaConfig>(settings.socialMedia || {});
   const [backup, setBackup] = useState<BackupSettings>(settings.backup || { autoBackup: false, googleDriveEnabled: false });
   const [brandAssets, setBrandAssets] = useState<BrandAssets>(settings.brandAssets || { primaryColor: "#10b981", fontFamily: "sans-serif", borderStyle: "none" });
@@ -60,6 +121,20 @@ export default function Settings({
   const [activeTab, setActiveTab] = useState<"general" | "ai" | "branding" | "sites" | "social" | "data" | "competitors" | "usage">("general");
   const [saved, setSaved] = useState(false);
   const [selectedBrandSiteId, setSelectedBrandSiteId] = useState<string>("global");
+
+  const [categories, setCategories] = useState<string[]>(settings.categories || ['Assessments', 'Notes', 'Schemes of Work', 'Lesson Plans', 'Revision Materials']);
+  const [newCategory, setNewCategory] = useState("");
+
+  const handleAddCategory = () => {
+    if (newCategory.trim() && !categories.includes(newCategory.trim())) {
+      setCategories([...categories, newCategory.trim()]);
+      setNewCategory("");
+    }
+  };
+
+  const handleRemoveCategory = (cat: string) => {
+    setCategories(categories.filter(c => c !== cat));
+  };
 
   const currentBrandAssets = selectedBrandSiteId === "global" 
     ? brandAssets 
@@ -128,6 +203,13 @@ export default function Settings({
     setCompetitors(competitors.map((c) => (c.id === id ? { ...c, ...updates } : c)));
   };
 
+  const [imageOpt, setImageOpt] = useState<ImageOptimizationSettings>(settings.imageOptimization || {
+    enabled: false,
+    maxWidth: 1200,
+    maxSizeKB: 100,
+    format: "webp"
+  });
+
   const handleSave = async () => {
     try {
       onSave({ 
@@ -135,10 +217,12 @@ export default function Settings({
         brandVoice, 
         apiOptimization, 
         apiOptimizationSettings: optSettings,
+        imageOptimization: imageOpt,
         socialMedia, 
         backup,
         brandAssets,
-        competitors
+        competitors,
+        categories
       });
 
       if (isSuperAdmin) {
@@ -229,15 +313,9 @@ export default function Settings({
     try {
       let drafts = [];
       try {
-        const compressedDrafts = await localforage.getItem<string>(`drafts_${auth.currentUser?.uid}`);
-        if (compressedDrafts) {
-          let decompressed = LZString.decompressFromUTF16(compressedDrafts);
-          if (!decompressed) {
-            decompressed = LZString.decompress(compressedDrafts);
-          }
-          if (decompressed) {
-            drafts = JSON.parse(decompressed);
-          }
+        const storedDrafts = await loadDraftsLocally(auth.currentUser?.uid || "");
+        if (storedDrafts) {
+          drafts = storedDrafts;
         }
       } catch (error) {
         console.error("Failed to load local drafts for backup", error);
@@ -296,8 +374,7 @@ export default function Settings({
           
           if (data.drafts && Array.isArray(data.drafts) && auth.currentUser) {
             // Restore drafts to local storage and sync to Firestore
-            const compressed = LZString.compressToUTF16(JSON.stringify(data.drafts));
-            await localforage.setItem(`drafts_${auth.currentUser.uid}`, compressed);
+            saveDraftsLocally(auth.currentUser.uid, data.drafts);
             
             // Sync to Firestore
             for (const draft of data.drafts) {
@@ -386,7 +463,92 @@ export default function Settings({
                   placeholder="Describe your brand voice (e.g., professional, witty, educational, authoritative)..."
                 />
               </div>
+
+              <div className="space-y-2">
+                <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Categories</label>
+                <div className="flex gap-2 mb-4">
+                  <input
+                    type="text"
+                    value={newCategory}
+                    onChange={(e) => setNewCategory(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && handleAddCategory()}
+                    placeholder="Add a new category..."
+                    className="flex-1 px-4 py-2 bg-background border border-border rounded-xl focus:bg-card focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 outline-none transition-all text-sm"
+                  />
+                  <button
+                    onClick={handleAddCategory}
+                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold transition-colors flex items-center gap-2"
+                  >
+                    <Plus className="w-4 h-4" /> Add
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {categories.map((cat) => (
+                    <div key={cat} className="flex items-center gap-1 bg-muted px-3 py-1.5 rounded-lg border border-border">
+                      <span className="text-sm font-medium text-foreground">{cat}</span>
+                      <button
+                        onClick={() => handleRemoveCategory(cat)}
+                        className="p-1 text-muted-foreground hover:text-destructive transition-colors rounded-full hover:bg-destructive/10"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
             </div>
+          </div>
+
+          <div className="bg-card p-6 rounded-2xl border border-border shadow-sm space-y-4">
+            <div className="flex items-center justify-between mb-4">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-info/20 flex items-center justify-center">
+                  <ImageIcon className="w-4 h-4 text-info" />
+                </div>
+                <h3 className="font-bold text-foreground">Image Optimization</h3>
+              </div>
+              <button 
+                onClick={() => setImageOpt({...imageOpt, enabled: !imageOpt.enabled})}
+                className={`w-10 h-5 rounded-full relative transition-all ${imageOpt.enabled ? "bg-emerald-500" : "bg-muted-foreground/30"}`}
+              >
+                <div className={`absolute top-1 w-3 h-3 bg-card rounded-full transition-all ${imageOpt.enabled ? "right-1" : "left-1"}`} />
+              </button>
+            </div>
+            
+            {imageOpt.enabled && (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <div className="space-y-2">
+                  <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Max Width (px)</label>
+                  <input
+                    type="number"
+                    value={imageOpt.maxWidth}
+                    onChange={(e) => setImageOpt({ ...imageOpt, maxWidth: parseInt(e.target.value) || 1200 })}
+                    className="w-full bg-background border border-border rounded-xl px-4 py-2 text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Max Size (KB)</label>
+                  <input
+                    type="number"
+                    value={imageOpt.maxSizeKB}
+                    onChange={(e) => setImageOpt({ ...imageOpt, maxSizeKB: parseInt(e.target.value) || 100 })}
+                    className="w-full bg-background border border-border rounded-xl px-4 py-2 text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  />
+                </div>
+                <div className="space-y-2">
+                  <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Format</label>
+                  <select
+                    value={imageOpt.format}
+                    onChange={(e) => setImageOpt({ ...imageOpt, format: e.target.value as any })}
+                    className="w-full bg-background border border-border rounded-xl px-4 py-2 text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  >
+                    <option value="webp">WebP</option>
+                    <option value="jpeg">JPEG</option>
+                    <option value="png">PNG</option>
+                  </select>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="bg-card p-6 rounded-2xl border border-border shadow-sm space-y-4">
@@ -558,6 +720,125 @@ export default function Settings({
             </div>
           </div>
 
+          <div className="bg-card rounded-2xl shadow-sm border border-border p-6">
+            <div className="flex items-center justify-between mb-6">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-indigo-100 flex items-center justify-center">
+                  <KeyRound className="w-4 h-4 text-indigo-600" />
+                </div>
+                <h3 className="font-bold text-foreground">AI Providers & API Keys</h3>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-muted-foreground mr-2">Auto-fallback:</span>
+                <button 
+                  onClick={() => setOptSettings({...optSettings, fallbackToNextProvider: !optSettings.fallbackToNextProvider})}
+                  className={`w-10 h-5 rounded-full relative transition-all ${optSettings.fallbackToNextProvider ? "bg-emerald-500" : "bg-muted-foreground/30"}`}
+                >
+                  <div className={`absolute top-1 w-3 h-3 bg-card rounded-full transition-all ${optSettings.fallbackToNextProvider ? "right-1" : "left-1"}`} />
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
+                {(optSettings.aiProviders || []).sort((a, b) => b.priority - a.priority).map((provider) => (
+                  <div key={provider.id} className={`p-4 rounded-xl border ${optSettings.activeProviderId === provider.id ? 'border-indigo-500 bg-indigo-50/30' : 'border-border bg-background'}`}>
+                    <div className="flex items-start justify-between mb-3">
+                      <div className="flex items-center gap-2" onClick={() => setOptSettings({...optSettings, activeProviderId: provider.id})}>
+                        <div className={`w-3 h-3 rounded-full ${provider.isEnabled ? 'bg-emerald-500' : 'bg-muted-foreground'}`} />
+                        <span className="font-bold text-sm cursor-pointer hover:text-indigo-600">{provider.name}</span>
+                        {provider.isFree && <span className="text-[10px] bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded font-bold">FREE</span>}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button 
+                          onClick={() => handleUpdateProvider(provider.id, { isEnabled: !provider.isEnabled })}
+                          className={`text-xs font-bold ${provider.isEnabled ? 'text-emerald-600' : 'text-muted-foreground'}`}
+                        >
+                          {provider.isEnabled ? 'Enabled' : 'Disabled'}
+                        </button>
+                        {provider.id !== 'gemini-default' && (
+                          <button onClick={() => handleRemoveProvider(provider.id)} className="text-destructive hover:bg-destructive/10 p-1 rounded transition-colors">
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] font-bold text-muted-foreground uppercase">Priority</span>
+                        <input 
+                          type="number" 
+                          value={provider.priority} 
+                          onChange={(e) => handleUpdateProvider(provider.id, { priority: parseInt(e.target.value) || 0 })}
+                          className="w-16 bg-card border border-border rounded px-2 py-0.5 text-xs text-center"
+                        />
+                      </div>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] font-bold text-muted-foreground uppercase">Models</span>
+                        <span className="text-[10px] font-medium text-muted-foreground truncate max-w-[150px]">{provider.models.join(', ')}</span>
+                      </div>
+                      {provider.id !== 'gemini-default' && (
+                        <div className="mt-2">
+                          <input 
+                            type="password"
+                            placeholder="Store API Key..."
+                            value={provider.apiKey || ""}
+                            onChange={(e) => handleUpdateProvider(provider.id, { apiKey: e.target.value })}
+                            className="w-full bg-card border border-border rounded px-3 py-1.5 text-xs focus:ring-1 focus:ring-indigo-500 outline-none"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="p-4 bg-muted/50 rounded-xl border border-dashed border-border">
+                <h4 className="text-xs font-bold text-foreground mb-3 flex items-center gap-2">
+                  <Plus className="w-3 h-3" /> Add Custom Provider
+                </h4>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-bold text-muted-foreground">Provider Name</label>
+                    <input 
+                      type="text" 
+                      placeholder="e.g. Groq"
+                      value={newProvider.name}
+                      onChange={(e) => setNewProvider({...newProvider, name: e.target.value})}
+                      className="w-full bg-background border border-border rounded px-3 py-2 text-xs outline-none focus:ring-1 focus:ring-indigo-500"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-bold text-muted-foreground">Type</label>
+                    <select 
+                      value={newProvider.type}
+                      onChange={(e) => setNewProvider({...newProvider, type: e.target.value as any})}
+                      className="w-full bg-background border border-border rounded px-3 py-2 text-xs outline-none focus:ring-1 focus:ring-indigo-500"
+                    >
+                      <option value="openai">OpenAI</option>
+                      <option value="groq">Groq (Llama/Qwen)</option>
+                      <option value="anthropic">Anthropic (Claude)</option>
+                      <option value="openrouter">OpenRouter</option>
+                    </select>
+                  </div>
+                  <div className="flex items-end">
+                    <button 
+                      onClick={handleAddProvider}
+                      className="w-full bg-indigo-600 hover:bg-indigo-700 text-white rounded py-2 text-xs font-bold transition-all flex items-center justify-center gap-2 shadow-sm"
+                    >
+                      <Plus className="w-3 h-3" /> Add Provider
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <p className="text-[10px] text-muted-foreground mt-4 leading-relaxed">
+              <Sparkles className="w-3 h-3 inline mr-1 text-indigo-500" />
+              <b>Free Limits Priority:</b> Education Hub will automatically try to use providers marked with higher priority first. If you reach a quota limit (429) or forbidden error (403), it will seamlessly fallback to the next enabled provider in the list if "Auto-fallback" is enabled.
+            </p>
+          </div>
+
           <div className="bg-warning/10 p-6 rounded-2xl border border-warning/20 flex items-start gap-4">
             <div className="w-10 h-10 rounded-xl bg-warning/10 flex items-center justify-center shrink-0">
               <Coins className="w-5 h-5 text-warning" />
@@ -689,6 +970,55 @@ export default function Settings({
                     </button>
                   ))}
                 </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-4">
+                <div className="space-y-2">
+                  <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Text Color</label>
+                  <div className="flex gap-2">
+                    <input
+                      type="color"
+                      value={currentBrandAssets.textColor || "#ffffff"}
+                      onChange={(e) => handleUpdateBrandAssets({ textColor: e.target.value })}
+                      className="w-10 h-10 rounded-lg border-none outline-none cursor-pointer"
+                    />
+                    <input
+                      type="text"
+                      value={currentBrandAssets.textColor || "#ffffff"}
+                      onChange={(e) => handleUpdateBrandAssets({ textColor: e.target.value })}
+                      className="flex-1 bg-background border border-border rounded-xl px-4 py-2 text-sm outline-none"
+                    />
+                  </div>
+                </div>
+                <div className="space-y-2">
+                  <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Textbox Color</label>
+                  <div className="flex gap-2">
+                    <input
+                      type="color"
+                      value={currentBrandAssets.boxColor || "#000000"}
+                      onChange={(e) => handleUpdateBrandAssets({ boxColor: e.target.value })}
+                      className="w-10 h-10 rounded-lg border-none outline-none cursor-pointer"
+                    />
+                    <input
+                      type="text"
+                      value={currentBrandAssets.boxColor || "#000000"}
+                      onChange={(e) => handleUpdateBrandAssets({ boxColor: e.target.value })}
+                      className="flex-1 bg-background border border-border rounded-xl px-4 py-2 text-sm outline-none"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Logo Size ({currentBrandAssets.logoSize || 15}%)</label>
+                <input
+                  type="range"
+                  min="5"
+                  max="50"
+                  value={currentBrandAssets.logoSize || 15}
+                  onChange={(e) => handleUpdateBrandAssets({ logoSize: parseInt(e.target.value) })}
+                  className="w-full h-1.5 bg-muted rounded-lg appearance-none cursor-pointer accent-emerald-500"
+                />
               </div>
             </div>
           </div>

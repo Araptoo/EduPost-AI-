@@ -134,6 +134,14 @@ service cloud.firestore {
              data.topics is list;
     }
 
+    function isValidBrandedImage(data) {
+      return hasRequiredFields(['id', 'userId', 'url', 'createdAt']) &&
+             data.userId == request.auth.uid &&
+             data.id is string &&
+             data.url is string && data.url.size() < 2000 &&
+             data.createdAt is number;
+    }
+
     // ===============================================================
     // Rules
     // ===============================================================
@@ -191,6 +199,11 @@ service cloud.firestore {
     match /bulk_jobs/{jobId} {
       allow read: if isAuthenticated() && (resource.data.userId == request.auth.uid || isSuperAdmin());
       allow write: if isAuthenticated() && (request.resource.data.userId == request.auth.uid || isSuperAdmin()) && isValidBulkJob(request.resource.data);
+    }
+
+    match /branded_images/{imageId} {
+      allow read: if isAuthenticated() && resource.data.userId == request.auth.uid;
+      allow create: if isAuthenticated() && isValidBrandedImage(request.resource.data);
     }
 
     // Collection Group rule for calendar view

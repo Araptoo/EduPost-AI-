@@ -55,8 +55,11 @@ export const sanitizeForFirestore = (obj: any): any => {
 };
 
 export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
+  const isOffline = !navigator.onLine;
+  const message = error instanceof Error ? error.message : String(error);
+  
   const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
+    error: isOffline ? "Your device appears to be offline. Firestore will sync when you reconnect." : message,
     authInfo: {
       userId: auth.currentUser?.uid,
       email: auth.currentUser?.email,
@@ -73,6 +76,11 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
     operationType,
     path
   }
+  
+  if (message.toLowerCase().includes("quota") || message.toLowerCase().includes("limit exceeded")) {
+    errInfo.error = "Firebase Quota exceeded. This usually means the free tier limits for your project have been reached for today. Please enable billing or wait for the quota to reset tomorrow.";
+  }
+
   console.error('Firestore Error: ', JSON.stringify(errInfo));
   // We don't throw here to avoid crashing the app, but we log it clearly
 }

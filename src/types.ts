@@ -29,6 +29,7 @@ export interface ApiUsage {
   promptTokens: number;
   candidatesTokens: number;
   totalTokens: number;
+  estimatedCost?: number;
   timestamp: number;
 }
 
@@ -58,6 +59,7 @@ export interface ArticleVersion {
   socialMediaSnippets?: SocialMediaSnippet[];
   personaId?: string | null;
   resourceData?: ResourceData; // New field for structured resource data
+  repurposedContent?: { [platform: string]: any }; // Change to object
 }
 
 export interface ResourceData {
@@ -162,6 +164,7 @@ export interface BulkJob {
   progress: number;
   results: { topic: string; draftId?: string; error?: string }[];
   personaId?: string;
+  estimatedCost?: number;
   createdAt: number;
 }
 
@@ -169,8 +172,43 @@ export interface BrandAssets {
   logoUrl?: string;
   primaryColor?: string;
   secondaryColor?: string;
+  textColor?: string;
+  boxColor?: string;
   fontFamily?: string;
   borderStyle?: "none" | "thin" | "thick";
+  logoSize?: number; // percentage of canvas width
+}
+
+export interface BrandingPreset {
+  id: string;
+  name: string;
+  brandAssets: BrandAssets;
+  textOverlay: string;
+  position: "bottom" | "top" | "center";
+  boxWidth: number;
+  boxHeight: number;
+  showBox: boolean;
+  showDate: boolean;
+  datePosition: "bottom-right" | "bottom-left" | "top-right" | "top-left";
+  dateColor: string;
+  specificText: string;
+  showSpecificText: boolean;
+  specificTextPosition: "top-left" | "top-center" | "top-right" | "bottom-left" | "bottom-center" | "bottom-right";
+  specificTextColor: string;
+  specificTextBoxColor: string;
+}
+
+export type AiProviderType = 'gemini' | 'openai' | 'groq' | 'anthropic' | 'openrouter';
+
+export interface AiProvider {
+  id: string;
+  name: string;
+  type: AiProviderType;
+  apiKey?: string;
+  isEnabled: boolean;
+  priority: number; // Higher number = higher priority
+  models: string[];
+  isFree?: boolean;
 }
 
 export interface ApiOptimizationSettings {
@@ -182,6 +220,16 @@ export interface ApiOptimizationSettings {
   maxUtilityTokens: number;
   contextLimit: number;
   enableSearchGrounding?: boolean;
+  aiProviders?: AiProvider[];
+  activeProviderId?: string;
+  fallbackToNextProvider?: boolean;
+}
+
+export interface ImageOptimizationSettings {
+  enabled: boolean;
+  maxWidth: number;
+  maxSizeKB: number;
+  format: "jpeg" | "png" | "webp";
 }
 
 export interface WPSettings {
@@ -190,11 +238,14 @@ export interface WPSettings {
   brandVoice?: string;
   apiOptimization?: "quality" | "balanced" | "cost"; // Keep for backward compatibility
   apiOptimizationSettings?: ApiOptimizationSettings;
+  imageOptimization?: ImageOptimizationSettings;
   socialMedia?: SocialMediaConfig;
   backup?: BackupSettings;
   defaultPersonaId?: string;
   brandAssets?: BrandAssets;
+  presets?: BrandingPreset[];
   competitors?: Competitor[];
+  categories?: string[];
 }
 
 export interface Competitor {

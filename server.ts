@@ -8,8 +8,8 @@ async function startServer() {
   const app = express();
   const PORT = 3000;
 
-  app.use(express.json({ limit: "50mb" }));
-  app.use(express.urlencoded({ limit: "50mb", extended: true }));
+  app.use(express.json({ limit: "200mb" }));
+  app.use(express.urlencoded({ limit: "200mb", extended: true }));
 
   // API routes FIRST
   app.post("/api/backup/drive", async (req, res) => {
@@ -47,8 +47,10 @@ async function startServer() {
   });
 
   app.post("/api/publish", async (req, res) => {
+    console.log("Received request to /api/publish");
     const { wpUrl, username, password, title, content, status, tags, categories, excerpt, wpPostId, featuredImageUrl } = req.body;
     if (!wpUrl || !username || !password) {
+      console.error("Missing WordPress credentials in request");
       return res.status(400).json({ error: "Missing WordPress credentials" });
     }
 
@@ -246,6 +248,7 @@ async function startServer() {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 120000); // 120 second timeout for publishing
 
+      console.log(`Sending request to WP: ${url}`);
       let wpRes = await fetch(url, {
         method,
         headers,
@@ -253,6 +256,7 @@ async function startServer() {
         body: JSON.stringify(postData),
       });
       clearTimeout(timeoutId);
+      console.log(`Received response from WP: ${wpRes.status} ${wpRes.statusText}`);
 
       let data = await wpRes.json();
       if (!wpRes.ok && data.message && data.message.includes("not allowed to assign the provided terms")) {
@@ -322,7 +326,7 @@ async function startServer() {
   });
 
   app.post("/api/wp-upload", async (req, res) => {
-    const { wpUrl, username, password, fileData, fileName, mimeType } = req.body;
+    const { wpUrl, username, password, fileData, fileName, mimeType, alt_text, caption, description } = req.body;
     if (!wpUrl || !username || !password || !fileData) {
       return res.status(400).json({ error: "Missing required fields" });
     }
@@ -331,7 +335,22 @@ async function startServer() {
       const cleanUrl = wpUrl.replace(/\/$/, "");
       const auth = Buffer.from(`${username}:${password}`).toString("base64");
       
-      const base64Data = fileData.replace(/^data:image\/\w+;base64,/, "");
+      let base64Data = fileData;
+      let finalMimeType = mimeType || "application/octet-stream";
+      
+      if (fileData.startsWith("data:")) {
+        const matches = fileData.match(/^data:([^;]+);base64,(.+)$/);
+        if (matches) {
+          finalMimeType = matches[1];
+          base64Data = matches[2];
+        } else {
+          // Fallback if regex fails but starts with data:
+          base64Data = fileData.includes(',') ? fileData.split(',')[1] : fileData;
+        }
+      } else if (fileData.includes(',')) {
+        base64Data = fileData.split(',')[1];
+      }
+
       const buffer = Buffer.from(base64Data, "base64");
 
       const controller = new AbortController();
@@ -342,16 +361,51 @@ async function startServer() {
         signal: controller.signal,
         headers: {
           "Authorization": `Basic ${auth}`,
-          "Content-Disposition": `attachment; filename=${fileName || 'image.png'}`,
-          "Content-Type": mimeType || "image/png",
+          "Content-Disposition": `attachment; filename=${fileName || 'file.bin'}`,
+          "Content-Type": finalMimeType,
         },
         body: buffer,
       });
       clearTimeout(timeoutId);
 
-      const data = await uploadRes.json();
+      let data;
+      const contentType = uploadRes.headers.get("content-type");
+      if (contentType && contentType.includes("application/json")) {
+        data = await uploadRes.json();
+      } else {
+        const text = await uploadRes.text();
+        console.error("Non-JSON Response from WP Media Upload:", text);
+        if (uploadRes.status === 403) {
+          throw new Error("WordPress returned 403 Forbidden. Check your Application Password and security settings.");
+        }
+        throw new Error(`WordPress returned status ${uploadRes.status}: ${text.slice(0, 100)}`);
+      }
+      
       if (!uploadRes.ok) {
         throw new Error(data.message || "Failed to upload to WordPress");
+      }
+
+      // Update media details if provided
+      if (alt_text || caption || description) {
+        const updateData: any = {};
+        if (alt_text) updateData.alt_text = alt_text;
+        if (caption) updateData.caption = caption;
+        if (description) updateData.description = description;
+
+        const updateController = new AbortController();
+        const updateTimeoutId = setTimeout(() => updateController.abort(), 60000);
+        
+        await fetch(`${cleanUrl}/wp-json/wp/v2/media/${data.id}`, {
+          method: "POST",
+          signal: updateController.signal,
+          headers: {
+            "Authorization": `Basic ${auth}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(updateData),
+        }).catch(err => console.error("Failed to update media details:", err));
+        
+        clearTimeout(updateTimeoutId);
       }
 
       res.json({ url: data.source_url, id: data.id });
@@ -465,6 +519,29 @@ async function startServer() {
       res.json(data);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
+    }
+  });
+
+  app.get("/api/proxy-image", async (req, res) => {
+    const { url } = req.query;
+    if (!url || typeof url !== 'string') {
+      return res.status(400).json({ error: "Missing image URL" });
+    }
+
+    try {
+      const response = await fetch(url);
+      if (!response.ok) {
+        throw new Error(`Failed to fetch image: ${response.statusText}`);
+      }
+      const buffer = await response.arrayBuffer();
+      const contentType = response.headers.get("Content-Type");
+      
+      res.setHeader("Content-Type", contentType || "image/jpeg");
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.send(Buffer.from(buffer));
+    } catch (error: any) {
+      console.error("Proxy Image Error:", error);
+      res.status(500).json({ error: error.message || "Failed to proxy image" });
     }
   });
 
