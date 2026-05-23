@@ -1,4 +1,3 @@
-import { Type, GoogleGenAI } from "@google/genai";
 import { AiProvider, ApiOptimizationSettings, ApiUsage } from "../types";
 import { auth, db, handleFirestoreError, OperationType } from "./firebase";
 import { collection, addDoc, query, where, getDocs } from "firebase/firestore";
@@ -89,7 +88,7 @@ export async function logApiUsage(model: string, usageData: any) {
 }
 
 export async function callAiApi(params: {
-  contents: string;
+  contents: any;
   model?: string;
   config?: any;
   provider?: AiProvider;
@@ -98,70 +97,36 @@ export async function callAiApi(params: {
 
   if (!provider) throw new Error("No AI provider specified.");
 
-  const modelName = requestedModel || (provider.models?.[0] || "default");
-
-  if (provider.type === 'gemini') {
-    const apiKey = provider.apiKey || process.env.GEMINI_API_KEY || process.env.API_KEY;
-    if (!apiKey) throw new Error("Gemini API key is missing.");
-
-    const ai = new GoogleGenAI({ apiKey });
-    
-    const response = await ai.models.generateContent({
-      model: modelName,
-      contents: contents,
-      config: config,
-    } as any);
-
-    return {
-      text: response.text || "",
-      usage: {
-        promptTokens: response.usageMetadata?.promptTokenCount || 0,
-        candidatesTokens: response.usageMetadata?.candidatesTokenCount || 0,
-        totalTokens: response.usageMetadata?.totalTokenCount || 0,
-      }
-    };
-  }
-
-  // OpenAI / Groq / OpenRouter / Anthropic (simplified fetch implementations)
-  if (provider.type === 'openai' || provider.type === 'groq' || provider.type === 'openrouter') {
-    const baseUrl = provider.type === 'openai' ? 'https://api.openai.com/v1' : 
-                    provider.type === 'groq' ? 'https://api.groq.com/openai/v1' :
-                    'https://openrouter.ai/api/v1';
-    
-    if (!provider.apiKey) throw new Error(`${provider.name} API key is missing.`);
-
-    const response = await fetch(`${baseUrl}/chat/completions`, {
-      method: 'POST',
+  let response;
+  try {
+    response = await fetch("/api/ai", {
+      method: "POST",
       headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${provider.apiKey}`,
-        ...(provider.type === 'openrouter' ? { 'HTTP-Referer': window.location.origin, 'X-Title': 'EduAuto' } : {})
+        "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        model: modelName,
-        messages: [{ role: 'user', content: contents }],
-        ...(config?.responseMimeType === 'application/json' ? { response_format: { type: 'json_object' } } : {}),
-        max_tokens: config?.maxOutputTokens || 2000,
-      })
+        provider,
+        contents,
+        model: requestedModel,
+        config
+      }),
     });
-
-    if (!response.ok) {
-      const err = await response.json();
-      throw new Error(err.error?.message || `AI API Error: ${response.statusText}`);
-    }
-
-    const result = await response.json();
-    return {
-      text: result.choices[0]?.message?.content || "",
-      usage: {
-        promptTokens: result.usage?.prompt_tokens || 0,
-        candidatesTokens: result.usage?.completion_tokens || 0,
-        totalTokens: result.usage?.total_tokens || 0,
-      }
-    };
+  } catch (fetchErr: any) {
+    console.error("AI API Fetch Error (Network):", fetchErr);
+    throw new Error(`Failed to connect to AI server. Please check if the server is running. (Error: ${fetchErr.message})`);
   }
 
-  throw new Error(`Unsupported provider type: ${provider.type}`);
+  if (!response.ok) {
+    let err;
+    try {
+      err = await response.json();
+    } catch (e) {
+      throw new Error(`AI API Server Error: ${response.status} ${response.statusText}`);
+    }
+    throw new Error(err.error || `AI API Error: ${response.statusText}`);
+  }
+
+  return await response.json();
 }
 
 export async function unifiedAiCall(params: {

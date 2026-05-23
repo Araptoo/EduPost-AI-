@@ -79,6 +79,9 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
   
   if (message.toLowerCase().includes("quota") || message.toLowerCase().includes("limit exceeded")) {
     errInfo.error = "Firebase Quota exceeded. This usually means the free tier limits for your project have been reached for today. Please enable billing or wait for the quota to reset tomorrow.";
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("firestore-quota-exceeded", { detail: errInfo }));
+    }
   }
 
   console.error('Firestore Error: ', JSON.stringify(errInfo));

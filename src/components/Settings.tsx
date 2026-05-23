@@ -775,20 +775,24 @@ export default function Settings({
                         />
                       </div>
                       <div className="flex items-center justify-between">
-                        <span className="text-[10px] font-bold text-muted-foreground uppercase">Models</span>
-                        <span className="text-[10px] font-medium text-muted-foreground truncate max-w-[150px]">{provider.models.join(', ')}</span>
+                        <span className="text-[10px] font-bold text-muted-foreground uppercase">Models (Comma separated)</span>
+                        <input 
+                          type="text" 
+                          value={provider.models.join(", ")} 
+                          onChange={(e) => handleUpdateProvider(provider.id, { models: e.target.value.split(",").map(m => m.trim()).filter(Boolean) })}
+                          className="w-32 bg-card border border-border rounded px-2 py-0.5 text-[10px]"
+                        />
                       </div>
-                      {provider.id !== 'gemini-default' && (
-                        <div className="mt-2">
-                          <input 
-                            type="password"
-                            placeholder="Store API Key..."
-                            value={provider.apiKey || ""}
-                            onChange={(e) => handleUpdateProvider(provider.id, { apiKey: e.target.value })}
-                            className="w-full bg-card border border-border rounded px-3 py-1.5 text-xs focus:ring-1 focus:ring-indigo-500 outline-none"
-                          />
-                        </div>
-                      )}
+                      <div className="mt-2">
+                        <label className="text-[10px] font-bold text-muted-foreground uppercase block mb-1">API Key</label>
+                        <input 
+                          type="password"
+                          placeholder={provider.id === 'gemini-default' ? "Using environment key (optional override)..." : "Store API Key..."}
+                          value={provider.apiKey || ""}
+                          onChange={(e) => handleUpdateProvider(provider.id, { apiKey: e.target.value })}
+                          className="w-full bg-card border border-border rounded px-3 py-1.5 text-xs focus:ring-1 focus:ring-indigo-500 outline-none"
+                        />
+                      </div>
                     </div>
                   </div>
                 ))}
@@ -796,14 +800,14 @@ export default function Settings({
 
               <div className="p-4 bg-muted/50 rounded-xl border border-dashed border-border">
                 <h4 className="text-xs font-bold text-foreground mb-3 flex items-center gap-2">
-                  <Plus className="w-3 h-3" /> Add Custom Provider
+                  <Plus className="w-3 h-3" /> Add Custom AI Provider
                 </h4>
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
                   <div className="space-y-1">
                     <label className="text-[10px] font-bold text-muted-foreground">Provider Name</label>
                     <input 
                       type="text" 
-                      placeholder="e.g. Groq"
+                      placeholder="e.g. My Anthropic"
                       value={newProvider.name}
                       onChange={(e) => setNewProvider({...newProvider, name: e.target.value})}
                       className="w-full bg-background border border-border rounded px-3 py-2 text-xs outline-none focus:ring-1 focus:ring-indigo-500"
@@ -813,14 +817,32 @@ export default function Settings({
                     <label className="text-[10px] font-bold text-muted-foreground">Type</label>
                     <select 
                       value={newProvider.type}
-                      onChange={(e) => setNewProvider({...newProvider, type: e.target.value as any})}
+                      onChange={(e) => {
+                        const type = e.target.value as any;
+                        let models = ["gpt-4o", "gpt-4o-mini"];
+                        if (type === 'gemini') models = ["gemini-1.5-pro", "gemini-1.5-flash"];
+                        if (type === 'anthropic') models = ["claude-3-5-sonnet-latest", "claude-3-haiku-20240307"];
+                        if (type === 'groq') models = ["llama-3.1-70b-versatile", "mixtral-8x7b-32768"];
+                        setNewProvider({...newProvider, type, models});
+                      }}
                       className="w-full bg-background border border-border rounded px-3 py-2 text-xs outline-none focus:ring-1 focus:ring-indigo-500"
                     >
                       <option value="openai">OpenAI</option>
-                      <option value="groq">Groq (Llama/Qwen)</option>
-                      <option value="anthropic">Anthropic (Claude)</option>
+                      <option value="gemini">Google Gemini</option>
+                      <option value="anthropic">Anthropic</option>
+                      <option value="groq">Groq</option>
                       <option value="openrouter">OpenRouter</option>
                     </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-bold text-muted-foreground">API Key</label>
+                    <input 
+                      type="password" 
+                      placeholder="API Key"
+                      value={newProvider.apiKey}
+                      onChange={(e) => setNewProvider({...newProvider, apiKey: e.target.value})}
+                      className="w-full bg-background border border-border rounded px-3 py-2 text-xs outline-none focus:ring-1 focus:ring-indigo-500"
+                    />
                   </div>
                   <div className="flex items-end">
                     <button 

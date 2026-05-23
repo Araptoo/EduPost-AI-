@@ -10,14 +10,26 @@
     <link rel="icon" href="/icon.png" />
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <div style="height: 100vh; width: 100vw; display: flex; align-items: center; justify-content: center; background: #f8fafc; color: #0f172a; font-family: sans-serif;">
+        <div style="text-align: center;">
+          <div style="width: 40px; height: 40px; border: 3px solid #e2e8f0; border-top-color: #4f46e5; border-radius: 50%; animation: spin 1s linear infinite; margin: 0 auto 20px;"></div>
+          <style>@keyframes spin { to { transform: rotate(360deg); } }</style>
+          <h2 style="font-size: 18px; font-weight: 600; margin: 0;">EduAuto Post</h2>
+          <p style="font-size: 14px; color: #64748b; margin: 8px 0 0;">Preparing your workspace...</p>
+        </div>
+      </div>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
     <script>
+      // Service worker disabled to prevent caching issues in development
+      /*
       if ('serviceWorker' in navigator) {
         window.addEventListener('load', () => {
           navigator.serviceWorker.register('/sw.js');
         });
       }
+      */
     </script>
   </body>
 </html>

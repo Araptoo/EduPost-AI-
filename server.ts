@@ -1,17 +1,42 @@
 import express from "express";
+console.log("SERVER BOOTING...");
 import { createServer as createViteServer } from "vite";
 import path from "path";
 
 import { google } from "googleapis";
+import { GoogleGenAI } from "@google/genai";
 
 async function startServer() {
+  console.log("Starting server function called...");
   const app = express();
   const PORT = 3000;
+  console.log("Express app initialized.");
 
   app.use(express.json({ limit: "200mb" }));
   app.use(express.urlencoded({ limit: "200mb", extended: true }));
 
+  // Request logger
+  app.use((req, res, next) => {
+    console.log(`${new Date().toISOString()} - ${req.method} ${req.url}`);
+    next();
+  });
+
+  // CORS middleware for local API
+  app.use((req, res, next) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+    if (req.method === "OPTIONS") {
+      return res.sendStatus(200);
+    }
+    next();
+  });
+
   // API routes FIRST
+  app.get("/api/health", (req, res) => {
+    res.json({ status: "ok", time: Date.now() });
+  });
+
   app.post("/api/backup/drive", async (req, res) => {
     const { token, data, fileName } = req.body;
     if (!token || !data) {
@@ -47,10 +72,11 @@ async function startServer() {
   });
 
   app.post("/api/publish", async (req, res) => {
-    console.log("Received request to /api/publish");
+    console.log("POST /api/publish - Request received");
     const { wpUrl, username, password, title, content, status, tags, categories, excerpt, wpPostId, featuredImageUrl } = req.body;
+    
     if (!wpUrl || !username || !password) {
-      console.error("Missing WordPress credentials in request");
+      console.error("POST /api/publish - Missing credentials");
       return res.status(400).json({ error: "Missing WordPress credentials" });
     }
 
@@ -161,43 +187,123 @@ async function startServer() {
 
       // Helper to get or create a term (category or tag)
       const getOrCreateTerm = async (taxonomy: "categories" | "tags", name: string) => {
+        if (!name || typeof name !== "string" || name.trim() === "") return null;
+        const termName = name.trim();
+        
+        // Simple slugify helper to look up by slug to bypass search quirks
+        const slugify = (text: string) => {
+          return text
+            .toLowerCase()
+            .replace(/[^\w\s-]/g, "")
+            .replace(/[\s_]+/g, "-")
+            .replace(/^-+|-+$/g, "");
+        };
+
         try {
-          // Search for existing term
+          // 1. Search for existing term by name search
           const controller1 = new AbortController();
           const timeout1 = setTimeout(() => controller1.abort(), 30000);
-          const searchRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}?search=${encodeURIComponent(name)}`, { 
+          const searchRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}?search=${encodeURIComponent(termName)}`, { 
             headers,
             signal: controller1.signal
           });
           clearTimeout(timeout1);
-          const existingTerms: any[] = await searchRes.json();
           
-          const exactMatch = Array.isArray(existingTerms) && existingTerms.find(t => t.name.toLowerCase() === name.toLowerCase());
-          if (exactMatch) return exactMatch.id;
+          if (searchRes.ok) {
+            const existingTerms: any = await searchRes.json();
+            if (Array.isArray(existingTerms)) {
+              const exactMatch = existingTerms.find(t => t.name.toLowerCase() === termName.toLowerCase());
+              if (exactMatch) return exactMatch.id;
+            }
+          }
 
-          // Create new term if not found
+          // 2. Fallback: Search by slug in case text search didn't find it
+          const termSlug = slugify(termName);
+          if (termSlug) {
+            try {
+              const slugController = new AbortController();
+              const slugTimeout = setTimeout(() => slugController.abort(), 30000);
+              const slugRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}?slug=${encodeURIComponent(termSlug)}`, {
+                headers,
+                signal: slugController.signal
+              });
+              clearTimeout(slugTimeout);
+              
+              if (slugRes.ok) {
+                const slugTerms: any = await slugRes.json();
+                if (Array.isArray(slugTerms) && slugTerms.length > 0) {
+                  return slugTerms[0].id;
+                }
+              }
+            } catch (slugErr) {
+              console.warn(`Slug search ignored:`, slugErr);
+            }
+          }
+
+          // 3. Create new term if not found
+          console.log(`Term "${termName}" not found in ${taxonomy}, attempting to create...`);
           const controller2 = new AbortController();
           const timeout2 = setTimeout(() => controller2.abort(), 30000);
           const createRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}`, {
             method: "POST",
             headers,
             signal: controller2.signal,
-            body: JSON.stringify({ name }),
+            body: JSON.stringify({ name: termName }),
           });
           clearTimeout(timeout2);
-          const newTerm = await createRes.json();
-          if (createRes.ok) return newTerm.id;
+          
+          if (createRes.ok) {
+            const newTerm = await createRes.json();
+            return newTerm.id;
+          } else {
+            const errData = await createRes.json().catch(() => ({}));
+            
+            // If the term already exists (WP REST returns term_exists or term_already_exists for duplicate tags/categories)
+            if (errData.code === "term_exists" || errData.code === "term_already_exists" || (errData.message && errData.message.toLowerCase().includes("already exists"))) {
+              console.log(`Detected pre-existing term error for "${termName}". Extracting ID...`);
+              
+              // WP REST API includes term_id in error data when available
+              const existingId = errData.term_id || (errData.data && (errData.data.term_id || errData.data.id));
+              if (existingId) {
+                return existingId;
+              }
+              
+              // Final fallback: fetch again by slug to get the ID
+              if (termSlug) {
+                const finalController = new AbortController();
+                const finalTimeout = setTimeout(() => finalController.abort(), 30000);
+                const finalRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}?slug=${encodeURIComponent(termSlug)}`, {
+                  headers,
+                  signal: finalController.signal
+                });
+                clearTimeout(finalTimeout);
+                if (finalRes.ok) {
+                  const finalTerms: any = await finalRes.json();
+                  if (Array.isArray(finalTerms) && finalTerms.length > 0) {
+                    return finalTerms[0].id;
+                  }
+                }
+              }
+            }
+            console.warn(`Failed to create ${taxonomy} "${termName}":`, errData.message || createRes.statusText);
+          }
           
           return null;
         } catch (e) {
-          console.error(`Error handling term ${name} in ${taxonomy}:`, e);
+          console.error(`Error handling term "${termName}" in ${taxonomy}:`, e);
           return null;
         }
       };
 
       // Map category and tag names to IDs
-      const categoryIds = categories ? (await Promise.all(categories.map((c: string) => getOrCreateTerm("categories", c)))).filter(id => id !== null) : [];
-      const tagIds = tags ? (await Promise.all(tags.map((t: string) => getOrCreateTerm("tags", t)))).filter(id => id !== null) : [];
+      const categoryIds = categories && Array.isArray(categories) 
+        ? (await Promise.all(categories.map((c: any) => getOrCreateTerm("categories", String(c))))).filter(id => id !== null) 
+        : [];
+      const tagIds = tags && Array.isArray(tags) 
+        ? (await Promise.all(tags.map((t: any) => getOrCreateTerm("tags", String(t))))).filter(id => id !== null) 
+        : [];
+      
+      console.log(`Prepared terms - Categories: ${JSON.stringify(categoryIds)}, Tags: ${JSON.stringify(tagIds)}`);
       
       // Handle featured image
       let featuredMediaId = null;
@@ -240,15 +346,10 @@ async function startServer() {
       }
 
       console.log(`Publishing to WP: ${method} ${url}`);
-      console.log("Post Data (keys):", Object.keys(postData));
-      if (postData.featured_media) {
-        console.log("Featured Media ID:", postData.featured_media);
-      }
-
+      
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 120000); // 120 second timeout for publishing
+      const timeoutId = setTimeout(() => controller.abort(), 120000); 
 
-      console.log(`Sending request to WP: ${url}`);
       let wpRes = await fetch(url, {
         method,
         headers,
@@ -256,11 +357,12 @@ async function startServer() {
         body: JSON.stringify(postData),
       });
       clearTimeout(timeoutId);
-      console.log(`Received response from WP: ${wpRes.status} ${wpRes.statusText}`);
 
       let data = await wpRes.json();
-      if (!wpRes.ok && data.message && data.message.includes("not allowed to assign the provided terms")) {
-        console.warn("Retrying without terms due to permission error");
+      
+      // Handle the specific "not allowed to assign terms" error
+      if (!wpRes.ok && data.message && (data.message.toLowerCase().includes("not allowed to assign") || data.code === "rest_cannot_assign_term")) {
+        console.warn(`[WP] Permission error assigning terms. Retrying without categories/tags... Original Error: ${data.message}`);
         const postDataWithoutTerms = { ...postData, categories: [], tags: [] };
         
         const retryController = new AbortController();
@@ -543,6 +645,140 @@ async function startServer() {
       console.error("Proxy Image Error:", error);
       res.status(500).json({ error: error.message || "Failed to proxy image" });
     }
+  });
+
+  app.post("/api/ai", async (req, res) => {
+    const { provider, contents, model: requestedModel, config } = req.body;
+    console.log(`POST /api/ai - Provider: ${provider?.type}, Model: ${requestedModel}`);
+
+    if (!provider) {
+      return res.status(400).json({ error: "No AI provider specified." });
+    }
+
+    const modelName = requestedModel || (provider.models?.[0] || "default");
+
+    try {
+      if (provider.type === "gemini") {
+        const apiKey = provider.apiKey || process.env.GEMINI_API_KEY || process.env.API_KEY;
+        if (!apiKey) {
+          throw new Error("Gemini API key is missing on the server.");
+        }
+
+        const genAI = new GoogleGenAI({ apiKey });
+        
+        let formattedContents = contents;
+        // The @google/genai library expects specific structure
+        if (typeof contents === 'string') {
+          formattedContents = contents;
+        } else if (contents.parts) {
+          formattedContents = [contents];
+        } else if (Array.isArray(contents)) {
+          formattedContents = contents;
+        } else {
+          // Fallback
+          formattedContents = [{ role: "user", parts: [{ text: JSON.stringify(contents) }] }];
+        }
+
+        const response = await genAI.models.generateContent({
+          model: modelName,
+          contents: formattedContents,
+          config: config
+        });
+
+        return res.json({
+          text: response.text || "",
+          usage: {
+            promptTokens: response.usageMetadata?.promptTokenCount || 0,
+            candidatesTokens: response.usageMetadata?.candidatesTokenCount || 0,
+            totalTokens: (response.usageMetadata?.promptTokenCount || 0) + (response.usageMetadata?.candidatesTokenCount || 0),
+          }
+        });
+      }
+
+      if (provider.type === "anthropic") {
+        if (!provider.apiKey) throw new Error("Anthropic API key is missing.");
+        
+        const response = await fetch("https://api.anthropic.com/v1/messages", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "x-api-key": provider.apiKey,
+            "anthropic-version": "2023-06-01"
+          },
+          body: JSON.stringify({
+            model: modelName,
+            max_tokens: config?.maxOutputTokens || 2048,
+            messages: [{ role: "user", content: typeof contents === "string" ? contents : JSON.stringify(contents) }],
+            temperature: config?.temperature || 0.7,
+          })
+        });
+
+        if (!response.ok) {
+          const err = await response.json();
+          throw new Error(err.error?.message || `Anthropic API Error: ${response.statusText}`);
+        }
+
+        const result = await response.json();
+        return res.json({
+          text: result.content?.[0]?.text || "",
+          usage: {
+            promptTokens: result.usage?.input_tokens || 0,
+            candidatesTokens: result.usage?.output_tokens || 0,
+            totalTokens: (result.usage?.input_tokens || 0) + (result.usage?.output_tokens || 0),
+          }
+        });
+      }
+
+      if (provider.type === "openai" || provider.type === "groq" || provider.type === "openrouter") {
+        const baseUrl = provider.type === "openai" ? "https://api.openai.com/v1" : 
+                        provider.type === "groq" ? "https://api.groq.com/openai/v1" :
+                        "https://openrouter.ai/api/v1";
+        
+        if (!provider.apiKey) throw new Error(`${provider.name} API key is missing.`);
+
+        const response = await fetch(`${baseUrl}/chat/completions`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": `Bearer ${provider.apiKey}`,
+            ...(provider.type === "openrouter" ? { "X-Title": "EduAuto" } : {})
+          },
+          body: JSON.stringify({
+            model: modelName,
+            messages: [{ role: "user", content: typeof contents === "string" ? contents : JSON.stringify(contents) }],
+            ...(config?.responseMimeType === "application/json" ? { response_format: { type: "json_object" } } : {}),
+            max_tokens: config?.maxOutputTokens || 2000,
+            temperature: config?.temperature || 0.7,
+          })
+        });
+
+        if (!response.ok) {
+          const err = await response.json();
+          throw new Error(err.error?.message || `AI API Error: ${response.statusText}`);
+        }
+
+        const result = await response.json();
+        return res.json({
+          text: result.choices[0]?.message?.content || "",
+          usage: {
+            promptTokens: result.usage?.prompt_tokens || 0,
+            candidatesTokens: result.usage?.completion_tokens || 0,
+            totalTokens: result.usage?.total_tokens || 0,
+          }
+        });
+      }
+
+      res.status(400).json({ error: `Unsupported provider type: ${provider.type}` });
+    } catch (error: any) {
+      console.error("AI API Proxy Error:", error);
+      res.status(500).json({ error: error.message || "Internal server error during AI call" });
+    }
+  });
+
+  // Global Error Handler
+  app.use((err: any, req: any, res: any, next: any) => {
+    console.error("GLOBAL SERVER ERROR:", err);
+    res.status(500).json({ error: err.message || "Internal server error" });
   });
 
   // Vite middleware for development

@@ -1,5 +1,4 @@
-import { Type } from "@google/genai";
-import { ApiOptimizationSettings } from "../types";
+import { ApiOptimizationSettings, AiType as Type } from "../types";
 import { unifiedAiCall, logApiUsage, withRetry, checkBudget } from "./ai";
 
 export { logApiUsage, withRetry, checkBudget };
@@ -47,16 +46,6 @@ export async function generateEducationArticle(topic?: string, personaInstructio
     const cached = getCachedResponse(cacheKey);
     if (cached) return cached;
   }
-
-  // Optimization 2: Budget
-  if (!(await checkBudget(optimization.dailyTokenBudget))) {
-    throw new Error("Daily AI budget exceeded. Please increase your limit in Settings.");
-  }
-
-  // Optimization 3: Dynamic Routing
-  // Use gemini-flash-latest for standard tasks if no preference, it's more widely available
-  const baseModel = optimization.level === "quality" ? "gemini-3.1-pro-preview" : "gemini-3-flash-preview";
-  let model = baseModel;
   
   // Optimization 4: Prompt Compression
   const baseInstructions = personaInstructions || `Natural, authoritative Kenyan journalist style. No cliches.`;
@@ -223,17 +212,97 @@ export async function generateInternalLinkSuggestions(article: { title: string; 
   return JSON.parse(cleanText);
 }
 
-export async function checkContentRefresh(article: { title: string; content: string }, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
-  const model = optimization.autoFlashForUtilities ? "gemini-3-flash-preview" : (optimization.level === "quality" ? "gemini-3.1-pro-preview" : "gemini-3-flash-preview");
+export async function generateAutomaticInterlinkSuggestions(
+  article: { title: string; content: string },
+  allArticles: { id: string; title: string; type: string }[],
+  optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }
+): Promise<string[]> {
+  if (!allArticles || allArticles.length === 0) return [];
 
+  const truncatedContent = article.content.substring(0, optimization.contextLimit || 2000);
+  
+  // Format articles list for Gemini - up to 40 most relevant ones
+  const articlesList = allArticles.slice(0, 40).map(a => `- ID: ${a.id} | Title: "${a.title}" | Type: ${a.type}`).join("\n");
+
+  const prompt = `You are an expert SEO optimizer. Your task is to analyze the current article's titles and content context and select 2 to 3 most relevant internal links (interlinks) from the list of available items.
+
+Current Article Info:
+Title: "${article.title}"
+Content snippet: "${truncatedContent.substring(0, 1000)}"
+
+Available Posts & Resource Pages (Pick top 2-3 most relevant ones):
+${articlesList}
+
+Provide your recommendation as a JSON array containing ONLY the selected IDs. Do not include markdown code block, explanation, or any other keys. 
+Example Output:
+["draft_id_123", "draft_id_456"]`;
+
+  try {
+    const response = await callGeminiApi({
+      contents: prompt,
+      config: {
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.STRING,
+            description: "An ID of the selected article"
+          }
+        }
+      }
+    }, optimization);
+
+    const text = response.text;
+    if (!text) return [];
+
+    const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "").trim();
+    const ids = JSON.parse(cleanText);
+    if (Array.isArray(ids)) {
+      return ids.filter(id => typeof id === "string" && allArticles.some(a => a.id === id));
+    }
+    return [];
+  } catch (error) {
+    console.error("AI automated interlinking suggestion failed, falling back to local term heuristic:", error);
+    
+    // Heuristic fallback: Score items by common significant words in title
+    const currentWords = article.title.toLowerCase()
+      .replace(/[^a-z0-9\s]/g, "")
+      .split(/\s+/)
+      .filter(w => w.length > 3);
+
+    const scored = allArticles.map(art => {
+      const artWords = art.title.toLowerCase()
+        .replace(/[^a-z0-9\s]/g, "")
+        .split(/\s+/)
+        .filter(w => w.length > 3);
+      
+      const intersection = artWords.filter(w => currentWords.includes(w));
+      let score = intersection.length;
+      
+      // Bonus content/type relevance
+      if (art.title.toLowerCase().includes(article.title.toLowerCase()) || article.title.toLowerCase().includes(art.title.toLowerCase())) {
+        score += 5;
+      }
+      
+      return { id: art.id, score };
+    });
+
+    return scored
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 3)
+      .filter(x => x.score > 0)
+      .map(x => x.id);
+  }
+}
+
+export async function checkContentRefresh(article: { title: string; content: string }, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
   const prompt = `Analyze if this article needs a refresh based on recent trends:
   Title: ${article.title}
   Content: ${article.content.substring(0, optimization.contextLimit)}
   
   Suggest updates if necessary.`;
 
-  const response = await withRetry(() => callGeminiApi({
-    model,
+  const response = await callGeminiApi({
     contents: prompt,
     config: {
       responseMimeType: "application/json",
@@ -247,9 +316,7 @@ export async function checkContentRefresh(article: { title: string; content: str
         required: ["needsRefresh", "suggestions"],
       },
     },
-  }));
-
-  await logApiUsage(model, response.usage);
+  }, optimization);
 
   const text = response.text;
   if (!text) throw new Error("No refresh analysis generated");
@@ -258,12 +325,9 @@ export async function checkContentRefresh(article: { title: string; content: str
 }
 
 export async function tweakSEOTitle(title: string, content: string, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
-  const model = optimization.autoFlashForUtilities ? "gemini-3-flash-preview" : (optimization.level === "quality" ? "gemini-3.1-pro-preview" : "gemini-3-flash-preview");
-
   const prompt = `SEO titles for: ${title}. Content: ${content.substring(0, optimization.contextLimit)}`;
 
-  const response = await withRetry(() => callGeminiApi({
-    model,
+  const response = await callGeminiApi({
     contents: prompt,
     config: {
       responseMimeType: "application/json",
@@ -273,9 +337,7 @@ export async function tweakSEOTitle(title: string, content: string, optimization
         items: { type: Type.STRING },
       },
     },
-  }));
-
-  await logApiUsage(model, response.usage);
+  }, optimization);
 
   const text = response.text;
   if (!text) throw new Error("No SEO titles generated");
@@ -284,71 +346,34 @@ export async function tweakSEOTitle(title: string, content: string, optimization
 }
 
 export async function generateContentRepurposing(article: { title: string; content: string }, platform: string, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
-  let model = optimization.autoFlashForUtilities ? "gemini-3-flash-preview" : (optimization.level === "quality" ? "gemini-3.1-pro-preview" : "gemini-3-flash-preview");
-
   const prompt = `Repurpose this article for ${platform}:
   Title: ${article.title}
   Content: ${article.content.substring(0, optimization.contextLimit)}
   
   Create a series of posts/threads suitable for ${platform}.`;
 
-  try {
-    const response = await withRetry(() => callGeminiApi({
-      model,
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-        maxOutputTokens: optimization.maxArticleTokens,
-        responseSchema: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              content: { type: Type.STRING, description: "The post content" },
-            },
-            required: ["content"],
+  const response = await callGeminiApi({
+    contents: prompt,
+    config: {
+      responseMimeType: "application/json",
+      maxOutputTokens: optimization.maxArticleTokens,
+      responseSchema: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            content: { type: Type.STRING, description: "The post content" },
           },
+          required: ["content"],
         },
       },
-    }));
+    },
+  }, optimization);
 
-    await logApiUsage(model, response.usage);
-
-    const text = response.text;
-    if (!text) throw new Error("No repurposed content generated");
-    const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
-    return JSON.parse(cleanText);
-  } catch (error: any) {
-    if (model.includes("pro") && (error.message?.includes("Forbidden") || error.message?.includes("forbidden") || error.message?.includes("403"))) {
-      console.warn("Pro model forbidden, falling back to Flash for repurposing...");
-      model = "gemini-3-flash-preview";
-      const response = await withRetry(() => callGeminiApi({
-        model,
-        contents: prompt,
-        config: {
-          responseMimeType: "application/json",
-          maxOutputTokens: optimization.maxArticleTokens,
-          responseSchema: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                content: { type: Type.STRING, description: "The post content" },
-              },
-              required: ["content"],
-            },
-          },
-        },
-      }));
-
-      await logApiUsage(model, response.usage);
-      const text = response.text;
-      if (!text) throw new Error("No repurposed content generated (fallback)");
-      const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
-      return JSON.parse(cleanText);
-    }
-    throw error;
-  }
+  const text = response.text;
+  if (!text) throw new Error("No repurposed content generated");
+  const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
+  return JSON.parse(cleanText);
 }
 
 export async function generateImage(prompt: string) {
@@ -366,13 +391,10 @@ export async function generateImage(prompt: string) {
 }
 
 export async function getTrendingTopics(filters?: { period: string; location: string; keywords: string; sortBy?: "recent" | "hits" | "traffic" }, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
-  const model = "gemini-3-flash-preview"; // Always Flash for research
-
   const prompt = `Trending Kenyan education topics. ${filters?.location || ""} ${filters?.period || ""} ${filters?.keywords || ""}`;
 
   try {
-    const response = await withRetry(() => callGeminiApi({
-      model,
+    const response = await callGeminiApi({
       contents: prompt,
       config: {
         responseMimeType: "application/json",
@@ -391,9 +413,7 @@ export async function getTrendingTopics(filters?: { period: string; location: st
           },
         },
       },
-    }));
-
-    await logApiUsage(model, response.usage);
+    }, optimization);
 
     const text = response.text;
     if (!text) throw new Error("No trending topics found");
@@ -439,16 +459,13 @@ export async function getTrendingTopics(filters?: { period: string; location: st
 
 export async function getCompetitorAlerts(competitors: { name: string; url: string }[], optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
   if (competitors.length === 0) return [];
-
-  const model = "gemini-3-flash-preview"; // Always Flash for research
   
   const competitorList = competitors.map(c => `${c.name} (${c.url})`).join(", ");
   
   const prompt = `Search latest from: ${competitorList}. 3 topics. Strategy.`;
 
   try {
-    const response = await withRetry(() => callGeminiApi({
-      model,
+    const response = await callGeminiApi({
       contents: prompt,
       config: {
         responseMimeType: "application/json",
@@ -472,9 +489,8 @@ export async function getCompetitorAlerts(competitors: { name: string; url: stri
           }
         }
       }
-    }));
+    }, optimization);
 
-    await logApiUsage(model, response.usage);
     const text = response.text;
     if (!text) return [];
     const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
@@ -486,16 +502,13 @@ export async function getCompetitorAlerts(competitors: { name: string; url: stri
 }
 
 export async function generateArticleFromUrl(urls: string | string[], personaInstructions?: string, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
-  const model = optimization.level === "quality" ? "gemini-3.1-pro-preview" : "gemini-3-flash-preview";
-
   const baseInstructions = personaInstructions || `Professional Kenyan journalist style. No AI traces.`;
   const urlList = Array.isArray(urls) ? urls.join(", ") : urls;
 
   const prompt = `Rewrite content from these URLs: ${urlList}. 
   RULES: ${baseInstructions}. Short paras. H2/H3. Links: teacher.co.ke. 3 image prompts. JSON format.`;
 
-  const response = await withRetry(() => callGeminiApi({
-    model,
+  const response = await callGeminiApi({
     contents: prompt,
     config: {
       tools: optimization.enableSearchGrounding ? [{ urlContext: {} }, { googleSearch: {} }] : [{ urlContext: {} }],
@@ -545,9 +558,7 @@ export async function generateArticleFromUrl(urls: string | string[], personaIns
         required: ["title", "content", "excerpt", "seoKeywords", "tags", "categories", "imageSuggestions", "scores", "socialMediaSnippets"],
       },
     },
-  }));
-
-  await logApiUsage(model, response.usage);
+  }, optimization);
 
   const text = response.text;
   if (!text) throw new Error("No content generated from URL");
@@ -562,8 +573,6 @@ export async function generateArticleFromUrl(urls: string | string[], personaIns
 }
 
 export async function generateArticleFromText(textSnippet: string, personaInstructions?: string, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
-  const model = optimization.level === "quality" ? "gemini-3.1-pro-preview" : "gemini-3-flash-preview";
-
   const baseInstructions = personaInstructions || `Professional Kenyan journalist style. No AI traces.`;
 
   const prompt = `Write an article based on the following text/snippet:
@@ -572,8 +581,7 @@ export async function generateArticleFromText(textSnippet: string, personaInstru
   
   RULES: ${baseInstructions}. Short paras. H2/H3. Links: teacher.co.ke. 3 image prompts. JSON format.`;
 
-  const response = await withRetry(() => callGeminiApi({
-    model,
+  const response = await callGeminiApi({
     contents: prompt,
     config: {
       ...(optimization.enableSearchGrounding ? { tools: [{ googleSearch: {} }] } : {}),
@@ -623,7 +631,7 @@ export async function generateArticleFromText(textSnippet: string, personaInstru
         required: ["title", "content", "excerpt", "seoKeywords", "tags", "categories", "imageSuggestions", "scores", "socialMediaSnippets"],
       },
     },
-  }));
+  }, optimization);
 
   const text = response.text;
   if (!text) throw new Error("Empty response from Gemini");
@@ -638,15 +646,12 @@ export async function generateArticleFromText(textSnippet: string, personaInstru
 }
 
 export async function generateArticleFromImage(images: { base64: string; mimeType: string }[], personaInstructions?: string, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
-  const model = optimization.level === "quality" ? "gemini-3.1-pro-preview" : "gemini-3-flash-preview";
-
   const baseInstructions = personaInstructions || `Professional Kenyan journalist style. No AI traces.`;
 
   const prompt = `Write an article based on these images/screenshots. 
   RULES: ${baseInstructions}. Short paras. H2/H3. Links: teacher.co.ke. 3 image prompts. JSON format.`;
 
-  const response = await withRetry(() => callGeminiApi({
-    model,
+  const response = await callGeminiApi({
     contents: {
       parts: [
         ...images.map(img => ({
@@ -708,7 +713,7 @@ export async function generateArticleFromImage(images: { base64: string; mimeTyp
         required: ["title", "content", "excerpt", "seoKeywords", "tags", "categories", "imageSuggestions", "scores", "socialMediaSnippets"],
       },
     },
-  }));
+  }, optimization);
 
   const text = response.text;
   if (!text) throw new Error("Empty response from Gemini");
@@ -723,15 +728,12 @@ export async function generateArticleFromImage(images: { base64: string; mimeTyp
 }
 
 export async function generateArticleFromDocument(documents: { base64: string; mimeType: string }[], personaInstructions?: string, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
-  const model = optimization.level === "quality" ? "gemini-3.1-pro-preview" : "gemini-3-flash-preview";
-
   const baseInstructions = personaInstructions || `Professional Kenyan journalist style. No AI traces.`;
 
   const prompt = `Write a high-quality article based on the attached documents. 
   RULES: ${baseInstructions}. Short paras. H2/H3. Links: teacher.co.ke. 3 image prompts. JSON format.`;
 
-  const response = await withRetry(() => callGeminiApi({
-    model,
+  const response = await callGeminiApi({
     contents: {
       parts: [
         ...documents.map(doc => ({
@@ -793,9 +795,7 @@ export async function generateArticleFromDocument(documents: { base64: string; m
         required: ["title", "content", "excerpt", "seoKeywords", "tags", "categories", "imageSuggestions", "scores", "socialMediaSnippets"],
       },
     },
-  }));
-
-  await logApiUsage(model, response.usage);
+  }, optimization);
 
   const text = response.text;
   if (!text) throw new Error("Empty response from Gemini");
@@ -810,13 +810,10 @@ export async function generateArticleFromDocument(documents: { base64: string; m
 }
 
 export async function analyzeCompetitorGap(siteUrl: string, competitors: string[], optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
-  const model = optimization.autoFlashForUtilities ? "gemini-3-flash-preview" : (optimization.level === "quality" ? "gemini-3.1-pro-preview" : "gemini-3-flash-preview");
-
   const prompt = `Gap analysis: ${siteUrl} vs ${competitors.join(", ")}. Missing topics.`;
 
   try {
-    const response = await withRetry(() => callGeminiApi({
-      model,
+    const response = await callGeminiApi({
       contents: prompt,
       config: {
         responseMimeType: "application/json",
@@ -826,9 +823,7 @@ export async function analyzeCompetitorGap(siteUrl: string, competitors: string[
           items: { type: Type.STRING },
         },
       },
-    }));
-
-    await logApiUsage(model, response.usage);
+    }, optimization);
 
     const text = response.text;
     if (!text) throw new Error("No gaps found");
@@ -841,12 +836,9 @@ export async function analyzeCompetitorGap(siteUrl: string, competitors: string[
 }
 
 export async function getPerformanceInsights(siteId: string, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
-  const model = optimization.autoFlashForUtilities ? "gemini-3-flash-preview" : (optimization.level === "quality" ? "gemini-3.1-pro-preview" : "gemini-3-flash-preview");
-
   const prompt = `Insights for site ${siteId}. Actionable views/clicks recommendations.`;
 
-  const response = await withRetry(() => callGeminiApi({
-    model,
+  const response = await callGeminiApi({
     contents: prompt,
     config: {
       responseMimeType: "application/json",
@@ -860,9 +852,8 @@ export async function getPerformanceInsights(siteId: string, optimization: ApiOp
         required: ["insights", "recommendations"],
       },
     },
-  }));
+  }, optimization);
 
-  await logApiUsage(model, response.usage);
   const text = response.text;
   if (!text) throw new Error("No insights found");
   const cleanText = text.replace(/^```json\n/, "").replace(/\n```$/, "");
@@ -870,8 +861,6 @@ export async function getPerformanceInsights(siteId: string, optimization: ApiOp
 }
 
 export async function generateResourceContent(resourceData: any, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
-  const model = optimization.level === "quality" ? "gemini-3.1-pro-preview" : "gemini-3-flash-preview";
-
   const prompt = `Generate a high-quality, SEO-optimized resource page for Kenyan education.
   
   Details:
@@ -896,8 +885,7 @@ export async function generateResourceContent(resourceData: any, optimization: A
   
   JSON format.`;
 
-  const response = await withRetry(() => callGeminiApi({
-    model,
+  const response = await callGeminiApi({
     contents: prompt,
     config: {
       ...(optimization.enableSearchGrounding ? { tools: [{ googleSearch: {} }] } : {}),
@@ -935,9 +923,7 @@ export async function generateResourceContent(resourceData: any, optimization: A
         required: ["title", "content", "excerpt", "seoKeywords", "tags", "categories", "scores", "socialMediaSnippets"],
       },
     },
-  }));
-
-  await logApiUsage(model, response.usage);
+  }, optimization);
 
   const text = response.text;
   if (!text) throw new Error("No content generated for resource");
@@ -952,11 +938,9 @@ export async function generateResourceContent(resourceData: any, optimization: A
 }
 
 export async function generateKeywordSuggestions(topic: string, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
-  const model = "gemini-3-flash-preview";
   const prompt = `Suggest 10 high-volume, low-competition keywords for: ${topic}. Include search volume and difficulty (1-100).`;
 
-  const response = await withRetry(() => callGeminiApi({
-    model,
+  const response = await callGeminiApi({
     contents: prompt,
     config: {
       responseMimeType: "application/json",
@@ -973,19 +957,16 @@ export async function generateKeywordSuggestions(topic: string, optimization: Ap
         }
       }
     }
-  }));
+  }, optimization);
 
-  await logApiUsage(model, response.usage);
   const cleanText = response.text.replace(/^```json\n/, "").replace(/\n```$/, "");
   return JSON.parse(cleanText);
 }
 
-export async function generateImageMetadataAI(imageDescription: string, topic: string) {
-  const model = "gemini-3-flash-preview";
+export async function generateImageMetadataAI(imageDescription: string, topic: string, optimization?: ApiOptimizationSettings) {
   const prompt = `Generate SEO-rich metadata for an image described as: "${imageDescription}". Context: ${topic}.`;
 
-  const response = await withRetry(() => callGeminiApi({
-    model,
+  const response = await callGeminiApi({
     contents: prompt,
     config: {
       responseMimeType: "application/json",
@@ -999,7 +980,7 @@ export async function generateImageMetadataAI(imageDescription: string, topic: s
         required: ["alt", "caption", "description"]
       }
     }
-  }));
+  }, optimization);
 
   const cleanText = response.text.replace(/^```json\n/, "").replace(/\n```$/, "");
   return JSON.parse(cleanText);
@@ -1118,12 +1099,10 @@ export async function suggestProductRecommendations(content: string) {
   return JSON.parse(cleanText);
 }
 
-export async function generateLeadMagnet(title: string, content: string) {
-  const model = "gemini-3-flash-preview";
+export async function generateLeadMagnet(title: string, content: string, optimization?: ApiOptimizationSettings) {
   const prompt = `Create a Lead Magnet (Checklist, Template, or Summary) for: ${title}. Content: ${content.substring(0, 1000)}`;
 
-  const response = await withRetry(() => callGeminiApi({
-    model,
+  const response = await callGeminiApi({
     contents: prompt,
     config: {
       responseMimeType: "application/json",
@@ -1137,23 +1116,20 @@ export async function generateLeadMagnet(title: string, content: string) {
         required: ["type", "title", "content"]
       }
     }
-  }));
+  }, optimization);
 
   const cleanText = response.text.replace(/^```json\n/, "").replace(/\n```$/, "");
   return JSON.parse(cleanText);
 }
 
 export async function generateSEOAnalysis(article: { title: string; content: string }, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
-  const model = optimization.autoFlashForUtilities ? "gemini-3-flash-preview" : (optimization.level === "quality" ? "gemini-3.1-pro-preview" : "gemini-3-flash-preview");
-
   const prompt = `Analyze the SEO for this article:
   Title: ${article.title}
   Content: ${article.content.substring(0, optimization.contextLimit)}
   
   Provide SEO analysis.`;
 
-  const response = await withRetry(() => callGeminiApi({
-    model,
+  const response = await callGeminiApi({
     contents: prompt,
     config: {
       responseMimeType: "application/json",
@@ -1168,9 +1144,7 @@ export async function generateSEOAnalysis(article: { title: string; content: str
         required: ["score", "suggestions", "keywords"],
       },
     },
-  }));
-
-  await logApiUsage(model, response.usage);
+  }, optimization);
 
   const text = response.text;
   if (!text) throw new Error("No SEO analysis generated");

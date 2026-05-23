@@ -1,5 +1,6 @@
 {
   "name": "EduAuto Post",
   "description": "AI-driven Content Automation Pipeline for teacher.co.ke",
-  "requestFramePermissions": []
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

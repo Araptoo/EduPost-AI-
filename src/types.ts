@@ -198,6 +198,17 @@ export interface BrandingPreset {
   specificTextBoxColor: string;
 }
 
+export enum AiType {
+  TYPE_UNSPECIFIED = "TYPE_UNSPECIFIED",
+  STRING = "STRING",
+  NUMBER = "NUMBER",
+  INTEGER = "INTEGER",
+  BOOLEAN = "BOOLEAN",
+  ARRAY = "ARRAY",
+  OBJECT = "OBJECT",
+  NULL = "NULL",
+}
+
 export type AiProviderType = 'gemini' | 'openai' | 'groq' | 'anthropic' | 'openrouter';
 
 export interface AiProvider {
