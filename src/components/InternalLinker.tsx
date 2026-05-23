@@ -52,29 +52,22 @@ export default function InternalLinker({
 
   // Helper to extract clean content of drafts
   const availableItems = useMemo(() => {
-    const draftsList = Array.isArray(allDrafts) ? allDrafts : [];
-    return draftsList
-      .map(d => {
-        if (!d) return null;
-        const versions = Array.isArray(d.versions) ? d.versions : [];
-        const activeVersion = versions.find(v => v && v.id === d.activeVersionId) || versions[0];
-        const title = activeVersion?.title || "Untitled Draft";
-        
-        // Determine clean URL
-        const url = activeVersion?.publishedUrl || d.publishedUrl || `/articles/${title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "")}`;
-        
-        return {
-          id: d.id,
-          title,
-          url,
-          type: d.type || "article", // 'article' or 'resource'
-          status: activeVersion?.status || "draft",
-          seoKeywords: activeVersion?.seoKeywords || []
-        };
-      })
-      .filter((item): item is NonNullable<typeof item> => 
-        !!item && !!item.title && item.title !== "Untitled" && item.title !== article.title
-      );
+    return allDrafts.map(d => {
+      const activeVersion = d.versions.find(v => v.id === d.activeVersionId) || d.versions[0];
+      const title = activeVersion?.title || "Untitled Draft";
+      
+      // Determine clean URL
+      const url = activeVersion?.publishedUrl || d.publishedUrl || `/articles/${title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "")}`;
+      
+      return {
+        id: d.id,
+        title,
+        url,
+        type: d.type || "article", // 'article' or 'resource'
+        status: activeVersion?.status || "draft",
+        seoKeywords: activeVersion?.seoKeywords || []
+      };
+    }).filter(item => item.title && item.title !== "Untitled" && item.title !== article.title);
   }, [allDrafts, article.title]);
 
   // Compute Word & Paragraph density for placing inbetween
@@ -239,15 +232,12 @@ export default function InternalLinker({
   const handleGenerateInline = async () => {
     setIsGeneratingInline(true);
     try {
-      const draftsList = Array.isArray(allDrafts) ? allDrafts : [];
-      const allArticles = draftsList
+      const allArticles = allDrafts
         .map(d => {
-          if (!d) return null;
-          const versions = Array.isArray(d.versions) ? d.versions : [];
-          const activeVersion = versions.find(v => v && v.id === d.activeVersionId) || versions[0];
+          const activeVersion = d.versions.find(v => v.id === d.activeVersionId) || d.versions[0];
           return { title: activeVersion?.title || "Untitled", url: activeVersion?.publishedUrl || "" };
         })
-        .filter((a): a is { title: string; url: string } => !!a && !!a.url);
+        .filter(a => a.url);
       
       const result = await generateInternalLinkSuggestions(article, allArticles, optimization);
       setInlineSuggestions(result);

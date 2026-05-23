@@ -22,14 +22,15 @@ import {
   Sparkles,
   Shield,
   Bell,
-  X
+  X,
+  Loader2
 } from "lucide-react";
 import { GoogleAuthProvider, signInWithPopup } from "firebase/auth";
 import { WPSettings, WPSite, SocialMediaConfig, BackupSettings, BrandAssets, Competitor, ApiOptimizationSettings, ImageOptimizationSettings, AiProvider } from "../types";
 import UsageBillingView from "./UsageBillingView";
 import { auth, db, handleFirestoreError, OperationType, sanitizeForFirestore } from "../lib/firebase";
-import { collection, query, where, getDocs, doc, setDoc } from "firebase/firestore";
-import localforage from "localforage";
+import { collection, query, where, getDocs, doc, setDoc, collectionGroup } from "firebase/firestore";
+import { handleExportDatabase } from "../lib/dbExport";
 import { loadDraftsLocally, saveDraftsLocally } from "../lib/storage";
 
 export default function Settings({
@@ -124,6 +125,8 @@ export default function Settings({
 
   const [categories, setCategories] = useState<string[]>(settings.categories || ['Assessments', 'Notes', 'Schemes of Work', 'Lesson Plans', 'Revision Materials']);
   const [newCategory, setNewCategory] = useState("");
+  const [isExportingDb, setIsExportingDb] = useState(false);
+  const [exportDbStatus, setExportDbStatus] = useState("");
 
   const handleAddCategory = () => {
     if (newCategory.trim() && !categories.includes(newCategory.trim())) {
@@ -284,6 +287,11 @@ export default function Settings({
     URL.revokeObjectURL(url);
   };
 
+
+  const handleExportDatabaseWrapper = async () => {
+    await handleExportDatabase(isSuperAdmin, setIsExportingDb, setExportDbStatus);
+  };
+
   const handleConnectDrive = async () => {
     try {
       const provider = new GoogleAuthProvider();
@@ -363,7 +371,79 @@ export default function Settings({
       reader.onload = async (event: any) => {
         try {
           const data = JSON.parse(event.target.result);
-          if (!data.settings) throw new Error("Invalid backup file");
+          
+          if (data.collections) {
+            const isSuper = isSuperAdmin || auth.currentUser?.email === "fredaraptoo@gmail.com";
+            const confirmRestore = window.confirm("This file contains a complete database export. Do you want to restore all collections to Firestore? This will overwrite or create documents with matching IDs.");
+            if (!confirmRestore) return;
+
+            setExportDbStatus("Restoring database collections...");
+            const collections = data.collections;
+
+            if (collections.personas && Array.isArray(collections.personas)) {
+              setExportDbStatus("Restoring personas...");
+              for (const p of collections.personas) {
+                if (isSuper && p.id) {
+                  await setDoc(doc(db, "personas", p.id), sanitizeForFirestore(p));
+                }
+              }
+            }
+
+            if (collections.sites && Array.isArray(collections.sites)) {
+              setExportDbStatus("Restoring WordPress sites...");
+              for (const s of collections.sites) {
+                if (isSuper && s.id) {
+                  await setDoc(doc(db, "sites", s.id), sanitizeForFirestore(s));
+                }
+              }
+            }
+
+            if (collections.drafts && Array.isArray(collections.drafts)) {
+              setExportDbStatus("Restoring article drafts...");
+              for (const draft of collections.drafts) {
+                if (draft.id && (isSuper || draft.userId === auth.currentUser?.uid)) {
+                  await setDoc(doc(db, "drafts", draft.id), sanitizeForFirestore(draft));
+                }
+              }
+            }
+
+            if (collections.versions && Array.isArray(collections.versions)) {
+              setExportDbStatus("Restoring draft versions...");
+              for (const ver of collections.versions) {
+                if (ver.id && ver.parentDraftId && (isSuper || ver.userId === auth.currentUser?.uid)) {
+                  await setDoc(doc(db, "drafts", ver.parentDraftId, "versions", ver.id), sanitizeForFirestore(ver));
+                }
+              }
+            }
+
+            if (collections.settings && Array.isArray(collections.settings)) {
+              setExportDbStatus("Restoring user settings...");
+              for (const s of collections.settings) {
+                if (s.userId && (isSuper || s.userId === auth.currentUser?.uid)) {
+                  await setDoc(doc(db, "settings", s.userId), sanitizeForFirestore(s));
+                }
+              }
+            }
+
+            const myRestoredSettings = collections.settings?.find((s: any) => s.userId === auth.currentUser?.uid);
+            if (myRestoredSettings) {
+              setSites(myRestoredSettings.sites || []);
+              setBrandVoice(myRestoredSettings.brandVoice || "");
+              setApiOptimization(myRestoredSettings.apiOptimization || "balanced");
+              setSocialMedia(myRestoredSettings.socialMedia || {});
+              setBackup(myRestoredSettings.backup || { autoBackup: false, googleDriveEnabled: false });
+              setBrandAssets(myRestoredSettings.brandAssets || { primaryColor: "#10b981", fontFamily: "sans-serif", borderStyle: "none" });
+              setCompetitors(myRestoredSettings.competitors || []);
+              setCategories(myRestoredSettings.categories || []);
+            }
+
+            setExportDbStatus("Full database restore completed successfully!");
+            setTimeout(() => setExportDbStatus(""), 4000);
+            alert("Database export restored successfully!");
+            return;
+          }
+
+          if (!data.settings) throw new Error("Invalid backup file: settings field not found");
           
           setSites(data.settings.sites || []);
           setBrandVoice(data.settings.brandVoice || "");
@@ -373,10 +453,8 @@ export default function Settings({
           setBrandAssets(data.settings.brandAssets || { primaryColor: "#10b981", fontFamily: "sans-serif", borderStyle: "none" });
           
           if (data.drafts && Array.isArray(data.drafts) && auth.currentUser) {
-            // Restore drafts to local storage and sync to Firestore
             saveDraftsLocally(auth.currentUser.uid, data.drafts);
             
-            // Sync to Firestore
             for (const draft of data.drafts) {
               const draftRef = doc(db, "drafts", draft.id);
               const activeVersion = draft.versions?.find((v: any) => v.id === draft.activeVersionId) || draft.versions?.[0];
@@ -1259,7 +1337,30 @@ export default function Settings({
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {exportDbStatus && (
+              <div className="p-4 bg-emerald-500/10 border border-emerald-500/20 rounded-xl text-xs text-foreground font-mono flex items-center gap-3 animate-pulse">
+                <Loader2 className="w-4 h-4 text-emerald-500 animate-spin shrink-0" />
+                <span>{exportDbStatus}</span>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <button 
+                onClick={handleExportDatabaseWrapper} 
+                disabled={isExportingDb}
+                className="flex items-center justify-center gap-3 p-4 bg-emerald-600/10 border border-emerald-500/20 rounded-2xl hover:bg-emerald-600/20 transition-all group disabled:opacity-50"
+              >
+                {isExportingDb ? (
+                  <Loader2 className="w-5 h-5 text-emerald-500 animate-spin" />
+                ) : (
+                  <Database className="w-5 h-5 text-emerald-500 animate-pulse" />
+                )}
+                <div className="text-left font-sans">
+                  <p className="font-bold text-foreground text-sm">Export Database</p>
+                  <p className="text-[10px] text-muted-foreground">Full DB backup</p>
+                </div>
+              </button>
+
               <button onClick={handleBackupNow} className="flex items-center justify-center gap-3 p-4 bg-card border border-border rounded-2xl hover:bg-background transition-all group">
                 <Download className="w-5 h-5 text-primary-foreground/70 group-hover:text-emerald-500" />
                 <div className="text-left">
@@ -1267,6 +1368,7 @@ export default function Settings({
                   <p className="text-[10px] text-muted-foreground">Export to JSON</p>
                 </div>
               </button>
+
               <button onClick={handleRestore} className="flex items-center justify-center gap-3 p-4 bg-card border border-border rounded-2xl hover:bg-background transition-all group">
                 <Upload className="w-5 h-5 text-primary-foreground/70 group-hover:text-info" />
                 <div className="text-left">
@@ -1274,6 +1376,7 @@ export default function Settings({
                   <p className="text-[10px] text-muted-foreground">Import from file</p>
                 </div>
               </button>
+
               <button onClick={handleGenerateIcon} className="flex items-center justify-center gap-3 p-4 bg-card border border-border rounded-2xl hover:bg-background transition-all group">
                 <Layout className="w-5 h-5 text-primary-foreground/70 group-hover:text-warning" />
                 <div className="text-left">

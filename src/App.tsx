@@ -45,7 +45,6 @@ import {
 } from "firebase/firestore";
 import { auth, db, googleProvider, handleFirestoreError, OperationType, storage } from "./lib/firebase";
 import { ref, uploadString, getDownloadURL } from "firebase/storage";
-import { motion, AnimatePresence } from "framer-motion";
 import Dashboard from "./components/Dashboard";
 import CalendarView from "./components/CalendarView";
 import Settings from "./components/Settings";
@@ -139,19 +138,9 @@ export default function App() {
   const [user, setUser] = useState<FirebaseUser | null>(null);
   const [appUser, setAppUser] = useState<AppUser | null>(null);
   const [isAuthReady, setIsAuthReady] = useState(false);
-  const [quotaExceeded, setQuotaExceeded] = useState(false);
   const [activeTab, setActiveTab] = useState<
     "dashboard" | "settings" | "editor" | "calendar" | "competitors" | "team" | "analytics" | "activity" | "usage" | "personas" | "bulk" | "branding" | "resources" | "help"
   >("dashboard");
-
-  // Subscribe to quota exceeded events from firebase client
-  useEffect(() => {
-    const handleQuotaExceeded = () => {
-      setQuotaExceeded(true);
-    };
-    window.addEventListener("firestore-quota-exceeded", handleQuotaExceeded);
-    return () => window.removeEventListener("firestore-quota-exceeded", handleQuotaExceeded);
-  }, []);
   const [drafts, setDrafts] = useState<ArticleDraft[]>([]);
   const [personas, setPersonas] = useState<Persona[]>([]);
   const [settings, setSettings] = useState<WPSettings>({
@@ -251,16 +240,6 @@ export default function App() {
           setIsAuthReady(true);
         }, (error) => {
           handleFirestoreError(error, OperationType.GET, "user_sync");
-          // Fallback user state so app remains fully functional in local offline/quota-exceeded fallback mode
-          const fallbackUser: AppUser = {
-            id: currentUser.uid,
-            email: currentUser.email || "",
-            role: currentUser.email === SUPER_ADMIN_EMAIL ? "superadmin" : "writer",
-            name: currentUser.displayName || "User (Local Offline Mode)",
-            allowedSiteIds: [],
-            createdAt: Date.now()
-          };
-          setAppUser(fallbackUser);
           setIsAuthReady(true);
         });
         return () => unsubscribeUser();
@@ -650,57 +629,7 @@ export default function App() {
       </aside>
 
       {/* Main Content */}
-      <div className={`flex-1 relative bg-background flex flex-col ${activeTab === "editor" ? "overflow-hidden" : "overflow-auto"}`}>
-        <AnimatePresence>
-          {quotaExceeded && (
-            <motion.div 
-              initial={{ height: 0, opacity: 0 }}
-              animate={{ height: "auto", opacity: 1 }}
-              exit={{ height: 0, opacity: 0 }}
-              className="bg-amber-500/10 border-b border-amber-500/20 text-amber-950 dark:text-amber-200 overflow-hidden shrink-0"
-            >
-              <div className="p-5">
-                <div className="max-w-7xl mx-auto flex flex-col md:flex-row gap-4 items-start md:items-center justify-between">
-                  <div className="flex gap-3 items-start">
-                    <div className="bg-amber-500 text-white rounded-xl p-2 flex-shrink-0 flex items-center justify-center">
-                      <span className="text-base">⚠️</span>
-                    </div>
-                    <div>
-                      <h4 className="font-bold text-sm">Firebase Firestore Quota Exceeded</h4>
-                      <p className="text-xs text-amber-850 dark:text-amber-300/80 mt-1 max-w-3xl leading-relaxed">
-                        The daily Spark/Free tier limits for this database has been reached. We've automatically initiated <strong>Offline-First Local Storage Mode</strong>. All edits, interlinks, designs, and content drafts continue saving securely right inside your browser's IndexedDB.
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap gap-2.5">
-                    <a 
-                      href="https://console.firebase.google.com/project/gen-lang-client-0048117781/firestore/databases/ai-studio-80fc449e-8e7b-4c21-943d-bfdf5651f960/data?openUpgradeDialog=true"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs py-2 px-4 rounded-xl transition-all flex items-center gap-1.5"
-                    >
-                      Configure Firebase Billing
-                    </a>
-                    <button
-                      onClick={() => {
-                        const jsonString = `data:text/json;charset=utf-8,${encodeURIComponent(JSON.stringify(drafts, null, 2))}`;
-                        const downloadAnchor = document.createElement('a');
-                        downloadAnchor.setAttribute("href", jsonString);
-                        downloadAnchor.setAttribute("download", `eduauto-drafts-backup-${new Date().toISOString().split('T')[0]}.json`);
-                        document.body.appendChild(downloadAnchor);
-                        downloadAnchor.click();
-                        downloadAnchor.remove();
-                      }}
-                      className="bg-muted hover:bg-muted-hover text-foreground border border-border font-bold text-xs py-2 px-4 rounded-xl transition-all"
-                    >
-                      Download Backup (.json)
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </motion.div>
-          )}
-        </AnimatePresence>
+      <div className="flex-1 overflow-auto relative bg-background">
         {activeTab === "dashboard" && (
           <Dashboard
             drafts={drafts}

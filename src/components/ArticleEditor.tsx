@@ -1,5 +1,4 @@
 import { useState, useMemo, ChangeEvent, useRef, useEffect } from "react";
-import { motion, AnimatePresence } from "framer-motion";
 import {
   ArrowLeft,
   Send,
@@ -574,21 +573,8 @@ export default function ArticleEditor({
     return "text-destructive";
   };
 
-  if (activeVersion.title === "Loading...") {
-    return (
-      <div className="flex-1 flex items-center justify-center bg-background min-h-[400px]">
-        <div className="flex flex-col items-center gap-4">
-          <div className="w-16 h-16 bg-primary/10 rounded-2xl flex items-center justify-center animate-pulse">
-            <Loader2 className="w-8 h-8 text-primary animate-spin" />
-          </div>
-          <p className="text-xs font-black text-muted-foreground uppercase tracking-widest animate-pulse">Loading Editor Content...</p>
-        </div>
-      </div>
-    );
-  }
-
   return (
-    <div className="flex flex-col h-full bg-background overflow-hidden">
+    <div className="flex flex-col h-full bg-background">
       <header className="bg-card border-b border-border flex flex-col shrink-0 sticky top-0 z-10 shadow-sm">
         <div className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-center justify-between sm:justify-start gap-4">
@@ -748,259 +734,237 @@ export default function ArticleEditor({
         </div>
       </header>
 
-      <div className="flex-1 overflow-y-auto overflow-x-hidden scroll-smooth">
-        <div className="w-full min-h-full p-4 grid grid-cols-1 xl:grid-cols-4 gap-6">
+      <div className="flex-1 overflow-auto">
+        <div className="w-full h-full p-4 grid grid-cols-1 xl:grid-cols-4 gap-6">
           {/* Main Content Area */}
-          <div className="xl:col-span-3 space-y-6 flex flex-col">
-            <AnimatePresence mode="wait">
-              {publishError && (
-                <motion.div 
-                  initial={{ opacity: 0, y: -10 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={{ opacity: 0, y: -10 }}
-                  className="p-4 bg-destructive/10 text-destructive rounded-xl border border-destructive/20 text-sm font-medium shrink-0"
-                >
-                  {publishError}
-                </motion.div>
-              )}
-            </AnimatePresence>
+          <div className="xl:col-span-3 space-y-6">
+            {publishError && (
+              <div className="p-4 bg-destructive/10 text-destructive rounded-xl border border-destructive/20 text-sm font-medium">
+                {publishError}
+              </div>
+            )}
 
-            <div className="flex-1 min-h-0">
-              <AnimatePresence mode="wait">
-                {viewMode === "edit" ? (
-                  <motion.div 
-                    key="edit"
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    exit={{ opacity: 0 }}
-                    transition={{ duration: 0.2 }}
-                    className="bg-card rounded-2xl shadow-sm border border-border p-6 space-y-6 min-h-[600px] flex flex-col"
-                  >
-                    {activeVersion.resourceData && (
-                      <div className="p-4 bg-info/10 rounded-xl border border-info/20 flex flex-wrap gap-4 items-center shrink-0">
-                        <div className="flex items-center gap-2">
-                          <span className="text-[10px] font-bold text-info uppercase tracking-widest">Grade</span>
-                          <span className="text-xs font-bold text-info">{activeVersion.resourceData.grade}</span>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <span className="text-[10px] font-bold text-info uppercase tracking-widest">Term</span>
-                          <span className="text-xs font-bold text-info">{activeVersion.resourceData.term}</span>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <span className="text-[10px] font-bold text-info uppercase tracking-widest">Year</span>
-                          <span className="text-xs font-bold text-info">{activeVersion.resourceData.year}</span>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <span className="text-[10px] font-bold text-info uppercase tracking-widest">Category</span>
-                          <span className="text-xs font-bold text-info">{activeVersion.resourceData.category}</span>
-                        </div>
-                        <div className="ml-auto flex items-center gap-2">
-                          <span className="text-[10px] font-bold text-info uppercase tracking-widest">Files</span>
-                          <span className="text-xs font-bold text-info">{activeVersion.resourceData.files.length}</span>
-                        </div>
-                      </div>
-                    )}
-                    <div className="shrink-0">
-                      <div className="flex items-center justify-between mb-2">
-                        <label className="block text-[10px] font-black text-foreground uppercase tracking-widest">
-                          Article Title
-                        </label>
-                        <button
-                          onClick={handleTweakTitle}
-                          disabled={isTweakingTitle}
-                          className="flex items-center gap-1.5 text-[10px] font-black text-primary hover:text-primary-hover transition-colors disabled:opacity-50 uppercase tracking-widest"
-                        >
-                          {isTweakingTitle ? (
-                            <Loader2 className="w-3 h-3 animate-spin" />
-                          ) : (
-                            <Sparkles className="w-3 h-3" />
-                          )}
-                          Tweak SEO Title
-                        </button>
-                      </div>
-                      <input
-                        type="text"
-                        className="w-full px-0 py-2 bg-transparent border-b-2 border-border focus:border-primary focus:outline-none font-black text-2xl text-foreground transition-all placeholder:text-muted-foreground/30"
-                        value={activeVersion.title}
-                        onChange={(e) => updateActiveVersion({ title: e.target.value })}
-                      />
-                      <AnimatePresence>
-                        {suggestedTitles.length > 0 && (
-                          <motion.div 
-                            initial={{ opacity: 0, height: 0 }}
-                            animate={{ opacity: 1, height: "auto" }}
-                            exit={{ opacity: 0, height: 0 }}
-                            className="mt-3 p-4 bg-emerald-50 rounded-xl border border-emerald-100 space-y-2 overflow-hidden"
-                          >
-                            <div className="flex items-center justify-between">
-                              <span className="text-[10px] font-bold text-emerald-700 uppercase tracking-wider">Suggested SEO Titles</span>
-                              <button onClick={() => setSuggestedTitles([])} className="text-emerald-400 hover:text-emerald-600">
-                                <X className="w-3 h-3" />
-                              </button>
-                            </div>
-                            <div className="space-y-1.5">
-                              {suggestedTitles.map((title, i) => (
-                                <button
-                                  key={i}
-                                  onClick={() => {
-                                    updateActiveVersion({ title });
-                                    setSuggestedTitles([]);
-                                  }}
-                                  className="w-full text-left p-2 bg-card border border-emerald-200 rounded-lg text-xs text-muted-foreground hover:border-emerald-400 hover:shadow-sm transition-all"
-                                >
-                                  {title}
-                                </button>
-                              ))}
-                            </div>
-                          </motion.div>
-                        )}
-                      </AnimatePresence>
+            {viewMode === "edit" ? (
+              <div className="bg-card rounded-2xl shadow-sm border border-border p-6 space-y-6 h-full">
+                {activeVersion.resourceData && (
+                  <div className="p-4 bg-info/10 rounded-xl border border-info/20 flex flex-wrap gap-4 items-center">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] font-bold text-info uppercase tracking-widest">Grade</span>
+                      <span className="text-xs font-bold text-info">{activeVersion.resourceData.grade}</span>
                     </div>
-
-                    <div className="shrink-0">
-                      <label className="block text-[10px] font-black text-foreground uppercase tracking-widest mb-2">
-                        SEO Excerpt
-                      </label>
-                      <textarea
-                        className="w-full px-4 py-3 bg-muted/30 border border-border rounded-xl focus:bg-card focus:ring-4 focus:ring-primary/10 focus:border-primary outline-none transition-all text-foreground font-semibold text-sm leading-relaxed h-24 resize-none hover:bg-muted/50"
-                        value={activeVersion.excerpt}
-                        onChange={(e) => updateActiveVersion({ excerpt: e.target.value })}
-                      />
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] font-bold text-info uppercase tracking-widest">Term</span>
+                      <span className="text-xs font-bold text-info">{activeVersion.resourceData.term}</span>
                     </div>
-
-                    <div className="flex-1 flex flex-col min-h-[400px]">
-                      <label className="block text-[10px] font-black text-foreground uppercase tracking-widest mb-2 flex justify-between shrink-0">
-                        Article Content (HTML)
-                        <button 
-                          onClick={() => {
-                            const title = activeVersion.title;
-                            const content = activeVersion.content;
-                            if (content.startsWith(title)) {
-                              updateActiveVersion({ content: content.replace(title, "").trim() });
-                            }
-                          }}
-                          className="text-primary hover:text-primary-hover font-black"
-                        >
-                          Clean Title
-                        </button>
-                      </label>
-                      <textarea
-                        ref={contentRef}
-                        className="flex-1 w-full px-4 py-4 bg-muted/30 border border-border rounded-xl focus:bg-card focus:ring-4 focus:ring-primary/10 focus:border-primary outline-none transition-all font-mono text-sm leading-relaxed hover:bg-muted/50 min-h-[300px]"
-                        value={activeVersion.content}
-                        onChange={(e) => updateActiveVersion({ content: e.target.value })}
-                        onPaste={async (e) => {
-                          const items = e.clipboardData?.items;
-                          if (!items) return;
-                          
-                          for (let i = 0; i < items.length; i++) {
-                            if (items[i].type.indexOf('image') !== -1) {
-                              e.preventDefault();
-                              const file = items[i].getAsFile();
-                              if (!file) continue;
-                              
-                              const siteIdToUse = activeVersion.targetSiteId || settings.sites?.[0]?.id;
-                              const targetSite = settings.sites?.find(s => s.id === siteIdToUse);
-                              
-                              if (!targetSite) {
-                                setPublishError("Please select a WordPress site to paste images.");
-                                return;
-                              }
-                              
-                              setIsUploading(true);
-                              try {
-                                const { file: optimizedFile, base64 } = await optimizeImage(file, settings.imageOptimization);
-
-                                let res;
-                                try {
-                                  res = await fetch("/api/wp-upload", {
-                                    method: "POST",
-                                    headers: { "Content-Type": "application/json" },
-                                    body: JSON.stringify({
-                                      wpUrl: targetSite.wpUrl,
-                                      username: targetSite.username,
-                                      password: targetSite.appPassword,
-                                      fileData: base64,
-                                      fileName: `pasted_${Date.now()}.${optimizedFile.name.split('.').pop()}`,
-                                      mimeType: optimizedFile.type,
-                                      alt_text: activeVersion.title || "Untitled Image",
-                                      caption: activeVersion.title || "Untitled Image",
-                                      description: activeVersion.title || "Untitled Image"
-                                    })
-                                  });
-                                } catch (fetchErr: any) {
-                                  console.error("Fetch error:", fetchErr);
-                                  throw new Error("Network error while uploading. The image might be too large.");
-                                }
-                                
-                                const data = await res.json();
-                                if (!res.ok) throw new Error(data.error || "Failed to upload pasted image");
-                                
-                                const textarea = contentRef.current;
-                                if (textarea) {
-                                  const start = textarea.selectionStart;
-                                  const end = textarea.selectionEnd;
-                                  const text = activeVersion.content;
-                                  const imgHtml = `<figure style="text-align: center;"><img src="${data.url}" alt="Pasted Image" class="wp-image-pasted" referrerPolicy="no-referrer" /></figure>`;
-                                  const newContent = text.substring(0, start) + imgHtml + text.substring(end);
-                                  updateActiveVersion({ content: newContent });
-                                  
-                                  setTimeout(() => {
-                                    textarea.focus();
-                                    textarea.setSelectionRange(start + imgHtml.length, start + imgHtml.length);
-                                  }, 0);
-                                }
-                              } catch (err: any) {
-                                setPublishError("Failed to upload pasted image: " + err.message);
-                              } finally {
-                                setIsUploading(false);
-                              }
-                              break; // Only handle the first image
-                            }
-                          }
-                        }}
-                      />
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] font-bold text-info uppercase tracking-widest">Year</span>
+                      <span className="text-xs font-bold text-info">{activeVersion.resourceData.year}</span>
                     </div>
-                  </motion.div>
-                ) : (
-                  <motion.div 
-                    key="preview"
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    exit={{ opacity: 0 }}
-                    transition={{ duration: 0.2 }}
-                    className="bg-card rounded-2xl shadow-sm border border-border min-h-screen journalist-content p-6 sm:p-12"
-                  >
-                    <div className="max-w-4xl mx-auto">
-                      {activeVersion.featuredImageUrl && (
-                        <div className="relative aspect-video mb-8 overflow-hidden rounded-xl bg-muted shrink-0">
-                          <img 
-                            src={activeVersion.featuredImageUrl} 
-                            alt="Featured" 
-                            className="w-full h-full object-cover"
-                            referrerPolicy="no-referrer"
-                          />
-                        </div>
-                      )}
-                      <h1 
-                        className="text-4xl font-bold text-foreground mb-8 outline-none break-words"
-                        contentEditable
-                        suppressContentEditableWarning={true}
-                        onBlur={(e) => updateActiveVersion({ title: e.currentTarget.innerText })}
-                        dangerouslySetInnerHTML={{ __html: activeVersion.title }}
-                      />
-                      <div 
-                        className="leading-relaxed space-y-6 outline-none break-words"
-                        contentEditable
-                        suppressContentEditableWarning={true}
-                        onBlur={(e) => updateActiveVersion({ content: e.currentTarget.innerHTML })}
-                        dangerouslySetInnerHTML={{ __html: activeVersion.content.replace(/<img(?![^>]*referrerPolicy)/g, '<img referrerPolicy="no-referrer"') }} 
-                      />
+                    <div className="flex items-center gap-2">
+                      <span className="text-[10px] font-bold text-info uppercase tracking-widest">Category</span>
+                      <span className="text-xs font-bold text-info">{activeVersion.resourceData.category}</span>
                     </div>
-                  </motion.div>
+                    <div className="ml-auto flex items-center gap-2">
+                      <span className="text-[10px] font-bold text-info uppercase tracking-widest">Files</span>
+                      <span className="text-xs font-bold text-info">{activeVersion.resourceData.files.length}</span>
+                    </div>
+                  </div>
                 )}
-              </AnimatePresence>
-            </div>
+                <div>
+                  <div className="flex items-center justify-between mb-2">
+                    <label className="block text-[10px] font-black text-foreground uppercase tracking-widest">
+                      Article Title
+                    </label>
+                    <button
+                      onClick={handleTweakTitle}
+                      disabled={isTweakingTitle}
+                      className="flex items-center gap-1.5 text-[10px] font-black text-primary hover:text-primary-hover transition-colors disabled:opacity-50 uppercase tracking-widest"
+                    >
+                      {isTweakingTitle ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3 h-3" />
+                      )}
+                      Tweak SEO Title
+                    </button>
+                  </div>
+                  <input
+                    type="text"
+                    className="w-full px-0 py-2 bg-transparent border-b-2 border-border focus:border-primary focus:outline-none font-black text-2xl text-foreground transition-all placeholder:text-muted-foreground/30"
+                    value={activeVersion.title}
+                    onChange={(e) => updateActiveVersion({ title: e.target.value })}
+                  />
+                  {suggestedTitles.length > 0 && (
+                    <div className="mt-3 p-4 bg-emerald-50 rounded-xl border border-emerald-100 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] font-bold text-emerald-700 uppercase tracking-wider">Suggested SEO Titles</span>
+                        <button onClick={() => setSuggestedTitles([])} className="text-emerald-400 hover:text-emerald-600">
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                      <div className="space-y-1.5">
+                        {suggestedTitles.map((title, i) => (
+                          <button
+                            key={i}
+                            onClick={() => {
+                              updateActiveVersion({ title });
+                              setSuggestedTitles([]);
+                            }}
+                            className="w-full text-left p-2 bg-card border border-emerald-200 rounded-lg text-xs text-muted-foreground hover:border-emerald-400 hover:shadow-sm transition-all"
+                          >
+                            {title}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-black text-foreground uppercase tracking-widest mb-2">
+                    SEO Excerpt
+                  </label>
+                  <textarea
+                    className="w-full px-4 py-3 bg-muted/30 border border-border rounded-xl focus:bg-card focus:ring-4 focus:ring-primary/10 focus:border-primary outline-none transition-all text-foreground font-semibold text-sm leading-relaxed h-24 resize-none hover:bg-muted/50"
+                    value={activeVersion.excerpt}
+                    onChange={(e) => updateActiveVersion({ excerpt: e.target.value })}
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[10px] font-black text-foreground uppercase tracking-widest mb-2 flex justify-between">
+                    Article Content (HTML)
+                    <button 
+                      onClick={() => {
+                        const title = activeVersion.title;
+                        const content = activeVersion.content;
+                        if (content.startsWith(title)) {
+                          updateActiveVersion({ content: content.replace(title, "").trim() });
+                        }
+                      }}
+                      className="text-primary hover:text-primary-hover font-black"
+                    >
+                      Clean Title
+                    </button>
+                  </label>
+                  <textarea
+                    ref={contentRef}
+                    className="w-full px-4 py-4 bg-muted/30 border border-border rounded-xl focus:bg-card focus:ring-4 focus:ring-primary/10 focus:border-primary outline-none transition-all font-mono text-sm h-[calc(100vh-300px)] leading-relaxed hover:bg-muted/50"
+                    value={activeVersion.content}
+                    onChange={(e) => updateActiveVersion({ content: e.target.value })}
+                    onPaste={async (e) => {
+                      const items = e.clipboardData?.items;
+                      if (!items) return;
+                      
+                      for (let i = 0; i < items.length; i++) {
+                        if (items[i].type.indexOf('image') !== -1) {
+                          e.preventDefault();
+                          const file = items[i].getAsFile();
+                          if (!file) continue;
+                          
+                          const siteIdToUse = activeVersion.targetSiteId || settings.sites?.[0]?.id;
+                          const targetSite = settings.sites?.find(s => s.id === siteIdToUse);
+                          
+                          if (!targetSite) {
+                            setPublishError("Please select a WordPress site to paste images.");
+                            return;
+                          }
+                          
+                          setIsUploading(true);
+                          try {
+                            const { file: optimizedFile, base64 } = await optimizeImage(file, settings.imageOptimization);
+
+                            let res;
+                            try {
+                              res = await fetch("/api/wp-upload", {
+                                method: "POST",
+                                headers: { "Content-Type": "application/json" },
+                                body: JSON.stringify({
+                                  wpUrl: targetSite.wpUrl,
+                                  username: targetSite.username,
+                                  password: targetSite.appPassword,
+                                  fileData: base64,
+                                  fileName: `pasted_${Date.now()}.${optimizedFile.name.split('.').pop()}`,
+                                  mimeType: optimizedFile.type,
+                                  alt_text: activeVersion.title || "Untitled Image",
+                                  caption: activeVersion.title || "Untitled Image",
+                                  description: activeVersion.title || "Untitled Image"
+                                })
+                              });
+                            } catch (fetchErr: any) {
+                              console.error("Fetch error:", fetchErr);
+                              throw new Error("Network error while uploading. The image might be too large.");
+                            }
+                            
+                            const data = await res.json();
+                            if (!res.ok) throw new Error(data.error || "Failed to upload pasted image");
+                            
+                            const textarea = contentRef.current;
+                            if (textarea) {
+                              const start = textarea.selectionStart;
+                              const end = textarea.selectionEnd;
+                              const text = activeVersion.content;
+                              const imgHtml = `<figure style="text-align: center;"><img src="${data.url}" alt="Pasted Image" class="wp-image-pasted" referrerPolicy="no-referrer" /></figure>`;
+                              const newContent = text.substring(0, start) + imgHtml + text.substring(end);
+                              updateActiveVersion({ content: newContent });
+                              
+                              setTimeout(() => {
+                                textarea.focus();
+                                textarea.setSelectionRange(start + imgHtml.length, start + imgHtml.length);
+                              }, 0);
+                            }
+                          } catch (err: any) {
+                            setPublishError("Failed to upload pasted image: " + err.message);
+                          } finally {
+                            setIsUploading(false);
+                          }
+                          break; // Only handle the first image
+                        }
+                      }
+                    }}
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="bg-card rounded-2xl shadow-sm border border-border overflow-hidden h-full">
+                <div className="bg-background border-b border-border px-6 py-3 flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <div className="flex gap-1">
+                      <div className="w-2.5 h-2.5 rounded-full bg-red-400" />
+                      <div className="w-2.5 h-2.5 rounded-full bg-amber-400" />
+                      <div className="w-2.5 h-2.5 rounded-full bg-emerald-400" />
+                    </div>
+                    <span className="text-[10px] font-bold text-primary-foreground/70 uppercase ml-2">
+                      Live Preview (Editable)
+                    </span>
+                  </div>
+                </div>
+                <div className="p-12 max-w-4xl mx-auto journalist-content">
+                  {activeVersion.featuredImageUrl && (
+                    <img 
+                      src={activeVersion.featuredImageUrl} 
+                      alt="Featured" 
+                      className="w-full aspect-video object-cover rounded-xl mb-8"
+                      referrerPolicy="no-referrer"
+                    />
+                  )}
+                  <h1 
+                    className="text-4xl font-bold text-foreground mb-8 outline-none"
+                    contentEditable
+                    suppressContentEditableWarning={true}
+                    onBlur={(e) => updateActiveVersion({ title: e.currentTarget.innerText })}
+                    dangerouslySetInnerHTML={{ __html: activeVersion.title }}
+                  />
+                  <div 
+                    className="leading-relaxed space-y-6 outline-none"
+                    contentEditable
+                    suppressContentEditableWarning={true}
+                    onBlur={(e) => updateActiveVersion({ content: e.currentTarget.innerHTML })}
+                    dangerouslySetInnerHTML={{ __html: activeVersion.content.replace(/<img(?![^>]*referrerPolicy)/g, '<img referrerPolicy="no-referrer"') }} 
+                  />
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Sidebar - Metadata & Scores */}

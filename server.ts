@@ -7,10 +7,8 @@ import { google } from "googleapis";
 import { GoogleGenAI } from "@google/genai";
 
 async function startServer() {
-  console.log("Starting server function called...");
   const app = express();
   const PORT = 3000;
-  console.log("Express app initialized.");
 
   app.use(express.json({ limit: "200mb" }));
   app.use(express.urlencoded({ limit: "200mb", extended: true }));
@@ -190,17 +188,8 @@ async function startServer() {
         if (!name || typeof name !== "string" || name.trim() === "") return null;
         const termName = name.trim();
         
-        // Simple slugify helper to look up by slug to bypass search quirks
-        const slugify = (text: string) => {
-          return text
-            .toLowerCase()
-            .replace(/[^\w\s-]/g, "")
-            .replace(/[\s_]+/g, "-")
-            .replace(/^-+|-+$/g, "");
-        };
-
         try {
-          // 1. Search for existing term by name search
+          // Search for existing term
           const controller1 = new AbortController();
           const timeout1 = setTimeout(() => controller1.abort(), 30000);
           const searchRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}?search=${encodeURIComponent(termName)}`, { 
@@ -217,30 +206,7 @@ async function startServer() {
             }
           }
 
-          // 2. Fallback: Search by slug in case text search didn't find it
-          const termSlug = slugify(termName);
-          if (termSlug) {
-            try {
-              const slugController = new AbortController();
-              const slugTimeout = setTimeout(() => slugController.abort(), 30000);
-              const slugRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}?slug=${encodeURIComponent(termSlug)}`, {
-                headers,
-                signal: slugController.signal
-              });
-              clearTimeout(slugTimeout);
-              
-              if (slugRes.ok) {
-                const slugTerms: any = await slugRes.json();
-                if (Array.isArray(slugTerms) && slugTerms.length > 0) {
-                  return slugTerms[0].id;
-                }
-              }
-            } catch (slugErr) {
-              console.warn(`Slug search ignored:`, slugErr);
-            }
-          }
-
-          // 3. Create new term if not found
+          // Create new term if not found and user has create search found nothing
           console.log(`Term "${termName}" not found in ${taxonomy}, attempting to create...`);
           const controller2 = new AbortController();
           const timeout2 = setTimeout(() => controller2.abort(), 30000);
@@ -257,34 +223,6 @@ async function startServer() {
             return newTerm.id;
           } else {
             const errData = await createRes.json().catch(() => ({}));
-            
-            // If the term already exists (WP REST returns term_exists or term_already_exists for duplicate tags/categories)
-            if (errData.code === "term_exists" || errData.code === "term_already_exists" || (errData.message && errData.message.toLowerCase().includes("already exists"))) {
-              console.log(`Detected pre-existing term error for "${termName}". Extracting ID...`);
-              
-              // WP REST API includes term_id in error data when available
-              const existingId = errData.term_id || (errData.data && (errData.data.term_id || errData.data.id));
-              if (existingId) {
-                return existingId;
-              }
-              
-              // Final fallback: fetch again by slug to get the ID
-              if (termSlug) {
-                const finalController = new AbortController();
-                const finalTimeout = setTimeout(() => finalController.abort(), 30000);
-                const finalRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}?slug=${encodeURIComponent(termSlug)}`, {
-                  headers,
-                  signal: finalController.signal
-                });
-                clearTimeout(finalTimeout);
-                if (finalRes.ok) {
-                  const finalTerms: any = await finalRes.json();
-                  if (Array.isArray(finalTerms) && finalTerms.length > 0) {
-                    return finalTerms[0].id;
-                  }
-                }
-              }
-            }
             console.warn(`Failed to create ${taxonomy} "${termName}":`, errData.message || createRes.statusText);
           }
           
