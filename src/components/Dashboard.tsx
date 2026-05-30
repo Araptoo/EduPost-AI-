@@ -191,34 +191,43 @@ export default function Dashboard({
     if (!auth.currentUser) return;
 
     // Load Trending Cache
-    const trendingRef = doc(db, "cache", "trending");
-    const trendingSnap = await getDoc(trendingRef);
-    if (trendingSnap.exists()) {
-      const data = trendingSnap.data();
-      // Cache valid for 12 hours
-      if (Date.now() - data.timestamp < 12 * 60 * 60 * 1000) {
-        setTrending(data.topics);
+    try {
+      const trendingRef = doc(db, "cache", "trending");
+      const trendingSnap = await getDoc(trendingRef);
+      if (trendingSnap.exists()) {
+        const data = trendingSnap.data();
+        // Cache valid for 12 hours
+        if (Date.now() - data.timestamp < 12 * 60 * 60 * 1000) {
+          setTrending(data.topics);
+        } else {
+          fetchTrending();
+        }
       } else {
         fetchTrending();
       }
-    } else {
-      fetchTrending();
+    } catch (err) {
+      console.warn("Could not load trending cache from firestore (client might be offline):", err);
+      // Fallback: we could also attempt to retrieve or generate if online, but if offline we just fail silently or do nothing
     }
 
     // Load Alerts Cache
     if (competitors && competitors.length > 0) {
-      const alertsRef = doc(db, "cache", "alerts");
-      const alertsSnap = await getDoc(alertsRef);
-      if (alertsSnap.exists()) {
-        const data = alertsSnap.data();
-        // Cache valid for 6 hours
-        if (Date.now() - data.timestamp < 6 * 60 * 60 * 1000) {
-          setCompetitorAlerts(data.alerts);
+      try {
+        const alertsRef = doc(db, "cache", "alerts");
+        const alertsSnap = await getDoc(alertsRef);
+        if (alertsSnap.exists()) {
+          const data = alertsSnap.data();
+          // Cache valid for 6 hours
+          if (Date.now() - data.timestamp < 6 * 60 * 60 * 1000) {
+            setCompetitorAlerts(data.alerts);
+          } else {
+            fetchCompetitorAlerts();
+          }
         } else {
           fetchCompetitorAlerts();
         }
-      } else {
-        fetchCompetitorAlerts();
+      } catch (err) {
+        console.warn("Could not load alerts cache from firestore (client might be offline):", err);
       }
     }
   };

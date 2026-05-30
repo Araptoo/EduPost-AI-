@@ -131,9 +131,16 @@ export async function callAiApi(params: {
     try {
       err = await response.json();
     } catch (e) {
-      throw new Error(`AI API Server Error: ${response.status} ${response.statusText}`);
+      const text = await response.text().catch(() => "");
+      throw new Error(`AI API Server Error: ${response.status} ${response.statusText}. Response: ${text.substring(0, 150)}`);
     }
-    throw new Error(err.error || `AI API Error: ${response.statusText}`);
+    throw new Error(err?.error || `AI API Error: ${response.statusText}`);
+  }
+
+  const contentType = response.headers.get("content-type");
+  if (!contentType || !contentType.includes("application/json")) {
+    const text = await response.text().catch(() => "");
+    throw new Error(`Expected JSON response from AI server, but got "${contentType}". Response: ${text.substring(0, 150)}`);
   }
 
   return await response.json();

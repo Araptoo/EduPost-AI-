@@ -628,8 +628,22 @@ export default function ArticleEditor({
               onClick={handleSave}
               className="flex items-center gap-1.5 px-3 py-1.5 bg-card border border-border text-muted-foreground rounded-lg text-xs font-bold hover:bg-background transition-all shrink-0"
             >
-              <Save className="w-3.5 h-3.5" /> Save
+              <Save className="w-3.5 h-3.5" /> Save (Local)
             </button>
+            {activeVersion.wpPostId && (
+              <button
+                onClick={handlePublish}
+                disabled={isPublishing || isSyncing}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition-all disabled:opacity-50 shrink-0 shadow-sm shadow-emerald-500/10"
+              >
+                {isPublishing ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Globe className="w-3.5 h-3.5" />
+                )}
+                Update WP
+              </button>
+            )}
             {activeVersion.wpPostId && (
               <button
                 onClick={handleSync}
@@ -663,7 +677,10 @@ export default function ArticleEditor({
               ) : (
                 <Send className="w-3.5 h-3.5" />
               )}
-              {publishStatus === "publish" ? (scheduledAt ? "Schedule" : "Publish") : "Save to WP"}
+              {activeVersion.wpPostId 
+                ? "Update WP Post" 
+                : (publishStatus === "publish" ? (scheduledAt ? "Schedule" : "Publish") : "Save to WP")
+              }
             </button>
           </div>
         </div>
@@ -671,8 +688,12 @@ export default function ArticleEditor({
         <div className="px-4 py-2 bg-background border-t border-border flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
             <select
-              value={activeVersion.targetSiteId || filteredSites[0]?.id || ""}
-              onChange={(e) => updateActiveVersion({ targetSiteId: e.target.value })}
+              value={activeVersion.targetSiteId || targetSiteId || filteredSites[0]?.id || ""}
+              onChange={(e) => {
+                const val = e.target.value;
+                setTargetSiteId(val);
+                updateActiveVersion({ targetSiteId: val });
+              }}
               className="bg-card text-muted-foreground text-[10px] font-bold px-2 py-1 rounded-md border border-border outline-none max-w-[150px]"
               disabled={isPublishing}
             >
@@ -687,8 +708,12 @@ export default function ArticleEditor({
               })}
             </select>
             <select
-              value={activeVersion.personaId || settings.defaultPersonaId || ""}
-              onChange={(e) => updateActiveVersion({ personaId: e.target.value })}
+              value={activeVersion.personaId || personaId || settings.defaultPersonaId || ""}
+              onChange={(e) => {
+                const val = e.target.value;
+                setPersonaId(val);
+                updateActiveVersion({ personaId: val });
+              }}
               className="bg-card text-muted-foreground text-[10px] font-bold px-2 py-1 rounded-md border border-border outline-none max-w-[150px]"
               disabled={isPublishing}
             >

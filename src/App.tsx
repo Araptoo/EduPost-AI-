@@ -341,11 +341,20 @@ export default function App() {
   useEffect(() => {
     const checkHealthWithRetry = (retryCount = 0) => {
       fetch("/api/health")
-        .then(res => res.json())
+        .then(res => {
+          if (!res.ok) {
+            throw new Error(`Server returned status ${res.status}`);
+          }
+          const contentType = res.headers.get("content-type");
+          if (!contentType || !contentType.includes("application/json")) {
+            throw new Error(`Expected JSON but got "${contentType}"`);
+          }
+          return res.json();
+        })
         .then(data => console.log("API Server Health:", data))
         .catch(err => {
           if (retryCount < 10) {
-            console.warn(`API Server Health check failed (attempt ${retryCount + 1}), retrying in 3s... (This is normal during dev server restarts)`);
+            console.warn(`API Server Health check failed (attempt ${retryCount + 1}), retrying in 3s... (This is normal during dev server restarts or container boots)`);
             setTimeout(() => checkHealthWithRetry(retryCount + 1), 3000);
           } else {
             console.error("API Server Health Check Failed after 10 attempts:", err);
@@ -404,6 +413,7 @@ export default function App() {
                     socialMediaSnippets: activeVersion.socialMediaSnippets,
                   }),
                 });
+                
                 publishSuccess = true;
                 break;
               } catch (netErr: any) {
@@ -422,6 +432,12 @@ export default function App() {
             }
   
             if (res.ok) {
+              const contentType = res.headers.get("content-type");
+              if (!contentType || !contentType.includes("application/json")) {
+                const text = await res.text();
+                throw new Error(`WordPress server returned OK but content-type is "${contentType}" instead of JSON. Response text: ${text.substring(0, 200)}`);
+              }
+
               const data = await res.json();
               
               // Update the active version and draft in localforage
@@ -452,6 +468,18 @@ export default function App() {
               saveDraftsLocally(user.uid, updatedDrafts);
               
               await logActivity("auto_publish", `Auto-published scheduled post: ${activeVersion.title}`);
+            } else {
+              // Handle response error gracefully
+              const contentType = res.headers.get("content-type");
+              let errMsg = `Server returned status ${res.status}`;
+              if (contentType && contentType.includes("application/json")) {
+                const errData = await res.json();
+                errMsg = errData.error || errMsg;
+              } else {
+                const text = await res.text();
+                errMsg = `${errMsg}. Response text: ${text.substring(0, 150)}`;
+              }
+              throw new Error(errMsg);
             }
           } catch (error) {
             console.error(`Failed to auto-publish draft ${draft.id}:`, error);
@@ -801,6 +829,7 @@ export default function App() {
             settings={settings}
             isSuperAdmin={isSuperAdmin}
             allowedSiteIds={appUser?.allowedSiteIds || []}
+            personas={personas}
             onSave={async (updated) => {
               if (!user) return;
               try {

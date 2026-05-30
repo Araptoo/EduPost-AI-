@@ -101,9 +101,20 @@ async function startServer() {
             clearTimeout(timeoutId);
             if (searchRes.ok) {
               const searchData = await searchRes.json();
-              if (searchData && searchData.length > 0) {
-                console.log("Found existing media ID:", searchData[0].id);
-                return searchData[0].id;
+              if (Array.isArray(searchData) && searchData.length > 0) {
+                const targetNorm = imageUrl.replace(/^https?:\/\//i, "").replace(/\/$/, "");
+                const exactMatch = searchData.find((item: any) => {
+                  const itemUrl = item.source_url || item.guid?.rendered;
+                  if (!itemUrl) return false;
+                  const itemNorm = itemUrl.replace(/^https?:\/\//i, "").replace(/\/$/, "");
+                  return itemNorm === targetNorm;
+                });
+                if (exactMatch) {
+                  console.log("Found exact existing media ID:", exactMatch.id);
+                  return exactMatch.id;
+                } else {
+                  console.log("wp/v2/media query returned results but none matched imageUrl exactly. Uploading image to prevent incorrect matching.");
+                }
               }
             }
           }
@@ -409,9 +420,16 @@ async function startServer() {
       let data = await wpRes.json();
       
       // Handle the specific "not allowed to assign terms" error
-      if (!wpRes.ok && data.message && (data.message.toLowerCase().includes("not allowed to assign") || data.code === "rest_cannot_assign_term")) {
+      if (!wpRes.ok && data.message && (
+        data.message.toLowerCase().includes("not allowed to assign") || 
+        data.message.toLowerCase().includes("cannot assign") ||
+        data.code === "rest_cannot_assign_term" ||
+        data.code === "rest_forbidden_term"
+      )) {
         console.warn(`[WP] Permission error assigning terms. Retrying without categories/tags... Original Error: ${data.message}`);
-        const postDataWithoutTerms = { ...postData, categories: [], tags: [] };
+        const postDataWithoutTerms = { ...postData };
+        delete postDataWithoutTerms.categories;
+        delete postDataWithoutTerms.tags;
         
         const retryController = new AbortController();
         const retryTimeout = setTimeout(() => retryController.abort(), 120000);
