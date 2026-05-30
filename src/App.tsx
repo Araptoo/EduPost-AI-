@@ -337,14 +337,26 @@ export default function App() {
     };
   }, [user, appUser]);
 
+  // API Server Health Check on mount
+  useEffect(() => {
+    const checkHealthWithRetry = (retryCount = 0) => {
+      fetch("/api/health")
+        .then(res => res.json())
+        .then(data => console.log("API Server Health:", data))
+        .catch(err => {
+          if (retryCount < 10) {
+            console.warn(`API Server Health check failed (attempt ${retryCount + 1}), retrying in 3s... (This is normal during dev server restarts)`);
+            setTimeout(() => checkHealthWithRetry(retryCount + 1), 3000);
+          } else {
+            console.error("API Server Health Check Failed after 10 attempts:", err);
+          }
+        });
+    };
+    checkHealthWithRetry();
+  }, []);
+
   // Check Scheduled Posts
   useEffect(() => {
-    // Health check for API server
-    fetch("/api/health")
-      .then(res => res.json())
-      .then(data => console.log("API Server Health:", data))
-      .catch(err => console.error("API Server Health Check Failed:", err));
-
     if (!user || drafts.length === 0) return;
 
     const checkScheduled = async () => {
@@ -367,29 +379,46 @@ export default function App() {
             console.log(`Auto-publishing scheduled post: ${draft.id}`);
             
             let res;
-            try {
-              res = await fetch("/api/publish", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  wpUrl: targetSite.wpUrl,
-                  username: targetSite.username,
-                  password: targetSite.appPassword,
-                  title: activeVersion.title,
-                  content: activeVersion.content,
-                  excerpt: activeVersion.excerpt,
-                  status: "publish",
-                  tags: activeVersion.tags,
-                  categories: activeVersion.categories,
-                  wpPostId: activeVersion.wpPostId,
-                  featuredImageUrl: activeVersion.featuredImageUrl,
-                  socialMedia: settings.socialMedia,
-                  socialMediaSnippets: activeVersion.socialMediaSnippets,
-                }),
-              });
-            } catch (netErr: any) {
-              console.error(`Network error during auto-publish for draft ${draft.id}:`, netErr);
-              continue; // Skip this one and try the next later
+            let publishSuccess = false;
+            let publishAttempt = 0;
+            const maxPublishRetries = 10;
+
+            while (publishAttempt < maxPublishRetries) {
+              try {
+                res = await fetch("/api/publish", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    wpUrl: targetSite.wpUrl,
+                    username: targetSite.username,
+                    password: targetSite.appPassword,
+                    title: activeVersion.title,
+                    content: activeVersion.content,
+                    excerpt: activeVersion.excerpt,
+                    status: "publish",
+                    tags: activeVersion.tags,
+                    categories: activeVersion.categories,
+                    wpPostId: activeVersion.wpPostId,
+                    featuredImageUrl: activeVersion.featuredImageUrl,
+                    socialMedia: settings.socialMedia,
+                    socialMediaSnippets: activeVersion.socialMediaSnippets,
+                  }),
+                });
+                publishSuccess = true;
+                break;
+              } catch (netErr: any) {
+                publishAttempt++;
+                if (publishAttempt >= maxPublishRetries) {
+                  console.warn(`Unreachable network error during auto-publish for draft ${draft.id} after ${maxPublishRetries} attempts. Will retry later.`, netErr);
+                  break;
+                }
+                console.warn(`Auto-publish network error for draft ${draft.id} (attempt ${publishAttempt}/${maxPublishRetries}), retrying in 3s...`);
+                await new Promise(resolve => setTimeout(resolve, 3000));
+              }
+            }
+
+            if (!publishSuccess || !res) {
+              continue; // Skip this one since it failed network retries
             }
   
             if (res.ok) {

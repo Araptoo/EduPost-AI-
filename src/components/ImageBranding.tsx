@@ -157,6 +157,10 @@ export default function ImageBranding({
     try {
       const img = await loadMainImage();
       const canvas = canvasRef.current;
+      if (!canvas) {
+        console.warn("Canvas element is no longer available/unmounted, skipping branding.");
+        return;
+      }
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
 

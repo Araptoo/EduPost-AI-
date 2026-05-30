@@ -53,7 +53,7 @@ export default function InternalLinker({
   // Helper to extract clean content of drafts
   const availableItems = useMemo(() => {
     return allDrafts.map(d => {
-      const activeVersion = d.versions.find(v => v.id === d.activeVersionId) || d.versions[0];
+      const activeVersion = (d.versions || []).find(v => v.id === d.activeVersionId) || (d.versions || [])[0];
       const title = activeVersion?.title || "Untitled Draft";
       
       // Determine clean URL
@@ -234,7 +234,7 @@ export default function InternalLinker({
     try {
       const allArticles = allDrafts
         .map(d => {
-          const activeVersion = d.versions.find(v => v.id === d.activeVersionId) || d.versions[0];
+          const activeVersion = (d.versions || []).find(v => v.id === d.activeVersionId) || (d.versions || [])[0];
           return { title: activeVersion?.title || "Untitled", url: activeVersion?.publishedUrl || "" };
         })
         .filter(a => a.url);

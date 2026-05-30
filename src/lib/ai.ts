@@ -98,22 +98,32 @@ export async function callAiApi(params: {
   if (!provider) throw new Error("No AI provider specified.");
 
   let response;
-  try {
-    response = await fetch("/api/ai", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        provider,
-        contents,
-        model: requestedModel,
-        config
-      }),
-    });
-  } catch (fetchErr: any) {
-    console.error("AI API Fetch Error (Network):", fetchErr);
-    throw new Error(`Failed to connect to AI server. Please check if the server is running. (Error: ${fetchErr.message})`);
+  const maxRetries = 3;
+  let attempt = 0;
+  while (attempt < maxRetries) {
+    try {
+      response = await fetch("/api/ai", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          provider,
+          contents,
+          model: requestedModel,
+          config
+        }),
+      });
+      break; // Success, exit retry loop
+    } catch (fetchErr: any) {
+      attempt++;
+      if (attempt >= maxRetries) {
+        console.error("AI API Fetch Error (Network) after retries:", fetchErr);
+        throw new Error(`Failed to connect to AI server. Please check if the server is running. (Error: ${fetchErr.message})`);
+      }
+      console.warn(`AI API Fetch failed (attempt ${attempt}/${maxRetries}), retrying in 1.5s... Error: ${fetchErr.message}`);
+      await new Promise(resolve => setTimeout(resolve, 1500));
+    }
   }
 
   if (!response.ok) {

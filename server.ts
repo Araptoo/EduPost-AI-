@@ -187,26 +187,69 @@ async function startServer() {
       const getOrCreateTerm = async (taxonomy: "categories" | "tags", name: string) => {
         if (!name || typeof name !== "string" || name.trim() === "") return null;
         const termName = name.trim();
+        const slug = termName.toLowerCase()
+          .replace(/[^a-z0-9\s-]/g, '')
+          .trim()
+          .replace(/\s+/g, '-');
+        
+        const verifyTermId = async (tax: "categories" | "tags", id: number) => {
+          try {
+            const checkRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${tax}/${id}`, { headers });
+            return checkRes.ok;
+          } catch (e) {
+            return false;
+          }
+        };
         
         try {
-          // Search for existing term
-          const controller1 = new AbortController();
-          const timeout1 = setTimeout(() => controller1.abort(), 30000);
-          const searchRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}?search=${encodeURIComponent(termName)}`, { 
-            headers,
-            signal: controller1.signal
-          });
-          clearTimeout(timeout1);
-          
-          if (searchRes.ok) {
-            const existingTerms: any = await searchRes.json();
-            if (Array.isArray(existingTerms)) {
-              const exactMatch = existingTerms.find(t => t.name.toLowerCase() === termName.toLowerCase());
-              if (exactMatch) return exactMatch.id;
+          // 1. Prioritize and try exact match slug search first
+          if (slug) {
+            try {
+              const controllerSlug = new AbortController();
+              const timeoutSlug = setTimeout(() => controllerSlug.abort(), 15000);
+              const slugRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}?slug=${encodeURIComponent(slug)}`, {
+                headers,
+                signal: controllerSlug.signal
+              });
+              clearTimeout(timeoutSlug);
+              
+              if (slugRes.ok) {
+                const slugTerms = await slugRes.json();
+                if (Array.isArray(slugTerms) && slugTerms.length > 0) {
+                  const exactMatch = slugTerms.find((t: any) => t.slug === slug || t.name.toLowerCase() === termName.toLowerCase());
+                  if (exactMatch) {
+                    console.log(`Found existing term using slug "${slug}" with ID: ${exactMatch.id}`);
+                    return exactMatch.id;
+                  }
+                }
+              }
+            } catch (slugErr) {
+              console.warn(`Slug search failed for "${termName}" in ${taxonomy}:`, slugErr);
             }
           }
 
-          // Create new term if not found and user has create search found nothing
+          // 2. Fallback to fuzzy text search
+          try {
+            const controller1 = new AbortController();
+            const timeout1 = setTimeout(() => controller1.abort(), 30000);
+            const searchRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}?search=${encodeURIComponent(termName)}`, { 
+              headers,
+              signal: controller1.signal
+            });
+            clearTimeout(timeout1);
+            
+            if (searchRes.ok) {
+              const existingTerms: any = await searchRes.json();
+              if (Array.isArray(existingTerms)) {
+                const exactMatch = existingTerms.find(t => t.name.toLowerCase() === termName.toLowerCase());
+                if (exactMatch) return exactMatch.id;
+              }
+            }
+          } catch (searchErr) {
+            console.warn(`Search failed for "${termName}" in ${taxonomy}:`, searchErr);
+          }
+
+          // 3. Attempt creation if both search strategies yielded nothing
           console.log(`Term "${termName}" not found in ${taxonomy}, attempting to create...`);
           const controller2 = new AbortController();
           const timeout2 = setTimeout(() => controller2.abort(), 30000);
@@ -223,6 +266,73 @@ async function startServer() {
             return newTerm.id;
           } else {
             const errData = await createRes.json().catch(() => ({}));
+            
+            // Check if term already exists error
+            if (errData && (errData.code === 'term_exists' || errData.message?.includes("already exists"))) {
+              // Exact term_id sometimes directly returned in data properties
+              const termIdFromError = errData.term_id || errData.data?.term_id;
+              if (termIdFromError) {
+                const isCorrectTax = await verifyTermId(taxonomy, Number(termIdFromError));
+                if (isCorrectTax) {
+                  console.log(`Found existing term "${termName}" ID ${termIdFromError} directly from error data (verified for ${taxonomy}).`);
+                  return termIdFromError;
+                } else {
+                  console.warn(`Term ID ${termIdFromError} from conflict error does NOT belong to ${taxonomy}. It probably belongs to another taxonomy.`);
+                }
+              }
+
+              console.log(`Term "${termName}" creation failed because it already exists, checking via deeper slug & search...`);
+              
+              // Try slug recheck
+              try {
+                const slugRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}?slug=${encodeURIComponent(slug)}`, { headers });
+                if (slugRes.ok) {
+                  const slugTerms: any = await slugRes.json();
+                  if (Array.isArray(slugTerms) && slugTerms.length > 0) {
+                    console.log(`Found existing term "${termName}" via slug after conflict check with ID: ${slugTerms[0].id}`);
+                    return slugTerms[0].id;
+                  }
+                }
+              } catch (e) {}
+
+              // Try searching all as last-ditch effort to find any partial/exact match
+              try {
+                const searchRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}?search=${encodeURIComponent(termName)}&per_page=100`, { headers });
+                if (searchRes.ok) {
+                  const existingTerms: any = await searchRes.json();
+                  if (Array.isArray(existingTerms)) {
+                    const exactMatch = existingTerms.find((t: any) => t.name.toLowerCase() === termName.toLowerCase());
+                    if (exactMatch) {
+                      console.log(`Found existing term "${termName}" with ID: ${exactMatch.id} after final conflict search`);
+                      return exactMatch.id;
+                    }
+                  }
+                }
+              } catch (e) {}
+
+              // If we reached here, the term exists in WP database but DOES NOT exist under this requested taxonomy.
+              // This is a cross-taxonomy slug/name conflict!
+              // Let's create it with a unique slug suffix to bypass WordPress's unique slug/name constraint.
+              const uniqueSlug = `${slug}-${taxonomy === "categories" ? "cat" : "tag"}`;
+              console.log(`Bypassing cross-taxonomy conflict for "${termName}". Creating with unique slug "${uniqueSlug}" under ${taxonomy}...`);
+              try {
+                const retryCreateRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}`, {
+                  method: "POST",
+                  headers,
+                  body: JSON.stringify({ name: termName, slug: uniqueSlug }),
+                });
+                if (retryCreateRes.ok) {
+                  const retryNewTerm = await retryCreateRes.json();
+                  console.log(`Successfully created term "${termName}" with unique slug under ${taxonomy}. ID: ${retryNewTerm.id}`);
+                  return retryNewTerm.id;
+                } else {
+                  const retryErr = await retryCreateRes.json().catch(() => ({}));
+                  console.warn(`Failed unique-slug retry to create ${taxonomy} "${termName}":`, retryErr.message || retryCreateRes.statusText);
+                }
+              } catch (retryErr) {
+                console.error(`Error during unique-slug retry for "${termName}":`, retryErr);
+              }
+            }
             console.warn(`Failed to create ${taxonomy} "${termName}":`, errData.message || createRes.statusText);
           }
           
@@ -588,20 +698,24 @@ async function startServer() {
   app.post("/api/ai", async (req, res) => {
     const { provider, contents, model: requestedModel, config } = req.body;
     console.log(`POST /api/ai - Provider: ${provider?.type}, Model: ${requestedModel}`);
-
+    
     if (!provider) {
+      console.error("AI API: No provider specified.");
       return res.status(400).json({ error: "No AI provider specified." });
     }
 
     const modelName = requestedModel || (provider.models?.[0] || "default");
+    console.log(`AI API: Using model ${modelName}`);
 
     try {
       if (provider.type === "gemini") {
         const apiKey = provider.apiKey || process.env.GEMINI_API_KEY || process.env.API_KEY;
         if (!apiKey) {
+          console.error("AI API: Gemini API key is missing on the server.");
           throw new Error("Gemini API key is missing on the server.");
         }
-
+        
+        console.log("AI API: Gemini provider, API key present, initiating call...");
         const genAI = new GoogleGenAI({ apiKey });
         
         let formattedContents = contents;
@@ -721,11 +835,24 @@ async function startServer() {
 
   // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa",
-    });
-    app.use(vite.middlewares);
+    try {
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: "spa",
+      });
+      app.use(vite.middlewares);
+    } catch (viteError) {
+      console.error("Vite server failed to start in middlewareMode. Falling back to static files:", viteError);
+      const distPath = path.join(process.cwd(), "dist");
+      app.use(express.static(distPath));
+      app.get("*", (req, res) => {
+        res.sendFile(path.join(distPath, "index.html"), (err) => {
+          if (err && !res.headersSent) {
+            res.status(500).send("Vite server failed to start and dist/index.html is missing. Rebuild may be needed.");
+          }
+        });
+      });
+    }
   } else {
     const distPath = path.join(process.cwd(), "dist");
     app.use(express.static(distPath));
@@ -734,9 +861,18 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);
+  });
+
+  server.on("error", (err: any) => {
+    console.error("EXPRESS SERVER ERROR EVENT:", err);
+    if (err.code === "EADDRINUSE") {
+      console.error(`Port ${PORT} is already in use by another process. Please restart the dev server or terminate other processes.`);
+    }
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error("FATAL: Critical error occurred while running startServer():", err);
+});

@@ -158,6 +158,10 @@ service cloud.firestore {
       allow write: if isAuthenticated(); // Shared cache for trending/alerts
     }
 
+    match /user_sync/{userId} {
+      allow read, write: if isAuthenticated() && request.auth.uid == userId;
+    }
+
     match /drafts/{draftId} {
       allow read: if isDocOwner();
       allow write: if isAuthenticated() && isValidDraft(request.resource.data) && (request.resource.data.userId == request.auth.uid || isSuperAdmin());
