@@ -1261,21 +1261,32 @@ export default function ArticleEditor({
                   onClick={async () => {
                     setIsMediaGalleryOpen(true);
                     setIsFetchingMedia(true);
-                    const targetSite = (settings.sites || []).find((s) => s.id === activeVersion.targetSiteId);
-                    if (targetSite) {
-                      const res = await fetch("/api/media", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({
-                          wpUrl: targetSite.wpUrl,
-                          username: targetSite.username,
-                          password: targetSite.appPassword,
-                        }),
-                      });
-                      const data = await res.json();
-                      setMediaItems(data);
+                    try {
+                      const targetSite = (settings.sites || []).find((s) => s.id === activeVersion.targetSiteId);
+                      if (targetSite) {
+                        const res = await fetch("/api/media", {
+                          method: "POST",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({
+                            wpUrl: targetSite.wpUrl,
+                            username: targetSite.username,
+                            password: targetSite.appPassword,
+                          }),
+                        });
+                        if (!res.ok) {
+                          throw new Error(`Server returned ${res.status}`);
+                        }
+                        const data = await res.json();
+                        setMediaItems(data);
+                      } else {
+                        throw new Error("No target site found.");
+                      }
+                    } catch (galleryErr: any) {
+                      console.error("Gallery fetch error:", galleryErr);
+                      setPublishError("Failed to fetch media gallery. Please make sure the WP site is reachable and your credentials are correct.");
+                    } finally {
+                      setIsFetchingMedia(false);
                     }
-                    setIsFetchingMedia(false);
                   }}
                   className="bg-background hover:bg-muted text-muted-foreground px-3 py-1.5 rounded-lg text-[10px] font-bold transition-all flex items-center gap-1"
                 >

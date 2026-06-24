@@ -430,9 +430,19 @@ export default function App() {
             if (!publishSuccess || !res) {
               continue; // Skip this one since it failed network retries
             }
+
+            const contentType = res.headers.get("content-type");
+            const isHtml = contentType && contentType.includes("text/html");
+            if (isHtml) {
+              const text = await res.text();
+              if (text.includes("Starting Server...") || text.includes("<title>Starting Server...")) {
+                console.warn("API Server is currently starting up or restarting. Skipping schedule check and will retry on next tick.");
+                continue;
+              }
+              throw new Error(`WordPress server returned HTML instead of JSON. Response text: ${text.substring(0, 150)}`);
+            }
   
             if (res.ok) {
-              const contentType = res.headers.get("content-type");
               if (!contentType || !contentType.includes("application/json")) {
                 const text = await res.text();
                 throw new Error(`WordPress server returned OK but content-type is "${contentType}" instead of JSON. Response text: ${text.substring(0, 200)}`);

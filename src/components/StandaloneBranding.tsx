@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import { Upload, Image as ImageIcon, Sparkles, Download, Trash2, Loader2 } from "lucide-react";
 import ImageBranding from "./ImageBranding";
 import { BrandingPreset, WPSettings } from "../types";
+import { optimizeBase64Image } from "../lib/imageUtils";
 import { collection, addDoc, query, where, orderBy, onSnapshot } from "firebase/firestore";
 import { db, auth, storage } from "../lib/firebase";
 import { ref, uploadBytesResumable, getDownloadURL } from "firebase/storage";
@@ -232,6 +233,16 @@ export default function StandaloneBranding({ settings, onSaveSettings }: Standal
 
                     setIsUploadingToWP(true);
                     try {
+                      let optimizedBase64 = url;
+                      let fileMimeType = 'image/png';
+                      try {
+                        const opt = await optimizeBase64Image(url, settings.imageOptimization);
+                        optimizedBase64 = opt.base64;
+                        fileMimeType = opt.mimeType;
+                      } catch (optErr) {
+                        console.warn("Branded image pre-upload optimization failed, proceeding with original:", optErr);
+                      }
+
                       let response;
                       try {
                         response = await fetch('/api/wp-upload', {
@@ -241,9 +252,9 @@ export default function StandaloneBranding({ settings, onSaveSettings }: Standal
                             wpUrl: site.wpUrl,
                             username: site.username,
                             password: site.appPassword,
-                            fileData: url,
-                            fileName: `branded-image-${Date.now()}.png`,
-                            mimeType: 'image/png'
+                            fileData: optimizedBase64,
+                            fileName: `branded-image-${Date.now()}.${fileMimeType.split('/')[1] || 'png'}`,
+                            mimeType: fileMimeType
                           })
                         });
                       } catch (fetchErr: any) {

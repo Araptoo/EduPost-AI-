@@ -16,6 +16,6 @@ export async function logActivity(action: string, details: string) {
     };
     await addDoc(collection(db, "activity_logs"), log);
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, "activity_logs");
+    console.warn("Non-critical background activity log write failed:", error);
   }
 }

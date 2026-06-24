@@ -83,7 +83,7 @@ export async function logApiUsage(model: string, usageData: any) {
     };
     await addDoc(collection(db, "api_usage"), usage);
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, "api_usage");
+    console.warn("Non-critical background API usage log write failed:", error);
   }
 }
 
