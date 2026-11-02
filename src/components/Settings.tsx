@@ -61,7 +61,7 @@ export default function Settings({
         type: "gemini",
         isEnabled: true,
         priority: 10,
-        models: ["gemini-3.1-pro-preview", "gemini-3-flash-preview"],
+        models: ["gemini-3.8-flash", "gemini-3.1-flash-lite"],
         isFree: true
       }
     ],

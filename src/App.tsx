@@ -492,7 +492,7 @@ export default function App() {
               throw new Error(errMsg);
             }
           } catch (error) {
-            console.error(`Failed to auto-publish draft ${draft.id}:`, error);
+            console.warn(`Failed to auto-publish draft ${draft.id}:`, error);
           }
       }
     };

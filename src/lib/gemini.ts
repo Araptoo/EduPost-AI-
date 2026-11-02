@@ -987,7 +987,7 @@ export async function generateImageMetadataAI(imageDescription: string, topic: s
 }
 
 export async function analyzeContentIntent(title: string, content: string) {
-  const model = "gemini-3-flash-preview";
+  const model = "gemini-3.8-flash";
   const prompt = `Analyze search intent (Informational, Transactional, Navigational) and suggest improvements for: 
   Title: ${title}
   Content: ${content.substring(0, 1000)}`;
@@ -1014,7 +1014,7 @@ export async function analyzeContentIntent(title: string, content: string) {
 }
 
 export async function suggestContentRefresh(article: { title: string; content: string; createdAt: number }) {
-  const model = "gemini-3-flash-preview";
+  const model = "gemini-3.8-flash";
   const prompt = `Suggest updates for this article published on ${new Date(article.createdAt).toLocaleDateString()}:
   Title: ${article.title}
   Content: ${article.content.substring(0, 1000)}`;
@@ -1044,7 +1044,7 @@ export async function suggestContentRefresh(article: { title: string; content: s
 }
 
 export async function suggestAffiliateLinks(content: string) {
-  const model = "gemini-3-flash-preview";
+  const model = "gemini-3.8-flash";
   const prompt = `Identify keywords for affiliate links in this content: ${content.substring(0, 2000)}`;
 
   const response = await withRetry(() => callGeminiApi({
@@ -1072,7 +1072,7 @@ export async function suggestAffiliateLinks(content: string) {
 }
 
 export async function suggestProductRecommendations(content: string) {
-  const model = "gemini-3-flash-preview";
+  const model = "gemini-3.8-flash";
   const prompt = `Suggest 3 products to feature in this article: ${content.substring(0, 2000)}`;
 
   const response = await withRetry(() => callGeminiApi({
@@ -1153,7 +1153,7 @@ export async function generateSEOAnalysis(article: { title: string; content: str
 }
 
 export async function findSponsoredOpportunities(topic: string) {
-  const model = "gemini-3-flash-preview";
+  const model = "gemini-3.8-flash";
   const prompt = `Find potential sponsored content opportunities or brands for: ${topic}`;
 
   const response = await withRetry(() => callGeminiApi({

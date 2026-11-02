@@ -764,8 +764,40 @@ export default function ArticleEditor({
           {/* Main Content Area */}
           <div className="xl:col-span-3 space-y-6">
             {publishError && (
-              <div className="p-4 bg-destructive/10 text-destructive rounded-xl border border-destructive/20 text-sm font-medium">
-                {publishError}
+              <div className={`p-4 rounded-xl border text-sm font-medium ${
+                publishError.toLowerCase().includes("prepayment credits") || publishError.toLowerCase().includes("402")
+                  ? "bg-amber-500/10 text-amber-900 dark:text-amber-200 border-amber-500/30"
+                  : "bg-destructive/10 text-destructive border-destructive/20"
+              }`}>
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <p className="font-semibold">{publishError}</p>
+                    {(publishError.toLowerCase().includes("prepayment credits") || publishError.toLowerCase().includes("402")) && (
+                      <div className="mt-2 flex items-center gap-3">
+                        <a
+                          href="https://ai.studio/projects"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 px-3 py-1 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold transition-all shadow-sm"
+                        >
+                          Top up Credits in AI Studio
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                        <a
+                          href="https://ai.google.dev/gemini-api/docs/billing#prepay"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="text-xs text-amber-700 dark:text-amber-300 underline font-semibold"
+                        >
+                          Billing Docs
+                        </a>
+                      </div>
+                    )}
+                  </div>
+                  <button onClick={() => setPublishError("")} className="p-1 hover:opacity-70 transition-opacity" title="Dismiss">
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
             )}
 

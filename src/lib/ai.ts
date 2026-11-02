@@ -36,6 +36,15 @@ export async function withRetry<T>(fn: () => Promise<T>, retries = 3, delay = 20
     
     const message = error.message || String(error);
     
+    // Do NOT retry credit depletion errors (402) - user must top up or switch keys
+    const isCreditDepleted = error?.status === 402 || 
+                            error?.isCreditDepleted ||
+                            message.includes("402") || 
+                            message.toLowerCase().includes("prepayment credits are depleted");
+    if (isCreditDepleted) {
+      throw error;
+    }
+    
     // Check for rate limit errors (429) or server errors (5xx)
     const isRateLimit = error?.status === 429 || 
                        message.includes("429") || 
@@ -127,14 +136,19 @@ export async function callAiApi(params: {
   }
 
   if (!response.ok) {
-    let err;
+    let err: any = null;
     try {
       err = await response.json();
     } catch (e) {
       const text = await response.text().catch(() => "");
-      throw new Error(`AI API Server Error: ${response.status} ${response.statusText}. Response: ${text.substring(0, 150)}`);
+      err = { error: text ? `AI API Error (${response.status}): ${text.substring(0, 150)}` : response.statusText };
     }
-    throw new Error(err?.error || `AI API Error: ${response.statusText}`);
+    const errMessage = err?.error || `AI API Error: ${response.statusText}`;
+    const apiError: any = new Error(errMessage);
+    apiError.status = err?.code || response.status;
+    apiError.isCreditDepleted = err?.isCreditDepleted || response.status === 402;
+    apiError.isRateLimited = err?.isRateLimited || response.status === 429;
+    throw apiError;
   }
 
   const contentType = response.headers.get("content-type");
@@ -169,7 +183,7 @@ export async function unifiedAiCall(params: {
       type: "gemini",
       isEnabled: true,
       priority: 10,
-      models: ["gemini-3.1-pro-preview", "gemini-3-flash-preview"],
+      models: ["gemini-3.8-flash", "gemini-3.1-flash-lite"],
       isFree: true
     });
   }

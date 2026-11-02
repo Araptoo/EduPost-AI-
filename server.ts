@@ -489,7 +489,11 @@ async function startServer() {
       res.json({ success: true, postUrl: data.link, wpPostId: data.id });
     } catch (error: any) {
       console.error("WP Publish Error:", error);
-      res.status(500).json({ error: error.message || "Internal server error" });
+      let errorMessage = error.message || "Internal server error";
+      if (errorMessage.toLowerCase().includes("fetch failed") || error.name === "TypeError") {
+        errorMessage = "WordPress server is unreachable. Please verify your WordPress URL and ensure your site is online.";
+      }
+      res.status(500).json({ error: errorMessage });
     }
   });
 
@@ -579,7 +583,11 @@ async function startServer() {
       res.json({ url: data.source_url, id: data.id });
     } catch (error: any) {
       console.error("WP Upload Error:", error);
-      res.status(500).json({ error: error.message || "Failed to upload image to WordPress" });
+      let errorMessage = error.message || "Failed to upload image to WordPress";
+      if (errorMessage.toLowerCase().includes("fetch failed") || error.name === "TypeError") {
+        errorMessage = "WordPress server is unreachable. Please verify your WordPress URL and ensure your site is online.";
+      }
+      res.status(500).json({ error: errorMessage });
     }
   });
 
@@ -622,7 +630,11 @@ async function startServer() {
       res.json(posts);
     } catch (error: any) {
       console.error("WP Posts Fetch Error:", error);
-      res.status(500).json({ error: error.message || "Internal server error" });
+      let errorMessage = error.message || "Internal server error";
+      if (errorMessage.toLowerCase().includes("fetch failed") || error.name === "TypeError") {
+        errorMessage = "WordPress server is unreachable. Please verify your WordPress URL and ensure your site is online.";
+      }
+      res.status(500).json({ error: errorMessage });
     }
   });
 
@@ -669,7 +681,11 @@ async function startServer() {
       });
     } catch (error: any) {
       console.error("WP Sync Error:", error);
-      res.status(500).json({ error: error.message || "Internal server error" });
+      let errorMessage = error.message || "Internal server error";
+      if (errorMessage.toLowerCase().includes("fetch failed") || error.name === "TypeError") {
+        errorMessage = "WordPress server is unreachable. Please verify your WordPress URL and ensure your site is online.";
+      }
+      res.status(500).json({ error: errorMessage });
     }
   });
 
@@ -686,7 +702,11 @@ async function startServer() {
       const data = await response.json();
       res.json(data);
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      let errorMessage = err.message || "Failed to fetch media from WordPress";
+      if (errorMessage.toLowerCase().includes("fetch failed") || err.name === "TypeError") {
+        errorMessage = "WordPress server is unreachable. Please verify your WordPress URL and ensure your site is online.";
+      }
+      res.status(500).json({ error: errorMessage });
     }
   });
 
@@ -722,7 +742,15 @@ async function startServer() {
       return res.status(400).json({ error: "No AI provider specified." });
     }
 
-    const modelName = requestedModel || (provider.models?.[0] || "default");
+    let modelName = requestedModel || (provider.models?.[0] || "gemini-3.8-flash");
+    if (provider.type === "gemini") {
+      // Normalize deprecated or preview model aliases to standard Gemini 3 models
+      if (modelName === "gemini-3-flash-preview" || modelName === "default" || modelName === "gemini-flash") {
+        modelName = "gemini-3.8-flash";
+      } else if (modelName === "gemini-3.1-pro-preview") {
+        modelName = "gemini-3.8-flash";
+      }
+    }
     console.log(`AI API: Using model ${modelName}`);
 
     try {
@@ -734,7 +762,14 @@ async function startServer() {
         }
         
         console.log("AI API: Gemini provider, API key present, initiating call...");
-        const genAI = new GoogleGenAI({ apiKey });
+        const genAI = new GoogleGenAI({
+          apiKey,
+          httpOptions: {
+            headers: {
+              'User-Agent': 'aistudio-build',
+            }
+          }
+        });
         
         let formattedContents = contents;
         // The @google/genai library expects specific structure
@@ -841,7 +876,43 @@ async function startServer() {
       res.status(400).json({ error: `Unsupported provider type: ${provider.type}` });
     } catch (error: any) {
       console.error("AI API Proxy Error:", error);
-      res.status(500).json({ error: error.message || "Internal server error during AI call" });
+      let errorMessage = error.message || "Internal server error during AI call";
+      let isCreditDepleted = false;
+      let isRateLimited = false;
+
+      // Unpack stringified JSON error message if present
+      try {
+        if (typeof errorMessage === "string" && (errorMessage.startsWith("{") || errorMessage.includes('{"error"'))) {
+          const jsonStart = errorMessage.indexOf('{');
+          const jsonEnd = errorMessage.lastIndexOf('}');
+          if (jsonStart !== -1 && jsonEnd !== -1) {
+            const parsed = JSON.parse(errorMessage.substring(jsonStart, jsonEnd + 1));
+            if (parsed?.error?.message) {
+              errorMessage = parsed.error.message;
+            }
+            if (parsed?.error?.code === 402 || parsed?.error?.status === "RESOURCE_EXHAUSTED" || parsed?.error?.message?.toLowerCase().includes("prepayment credits")) {
+              isCreditDepleted = true;
+            }
+          }
+        }
+      } catch (e) {
+        // ignore JSON parse error
+      }
+
+      const lower = String(errorMessage).toLowerCase();
+      if (lower.includes("prepayment credits are depleted") || lower.includes("code\":402") || lower.includes("402")) {
+        isCreditDepleted = true;
+        errorMessage = "Your prepayment credits are depleted. Please go to AI Studio at https://ai.studio/projects to manage your project and billing. Learn more at https://ai.google.dev/gemini-api/docs/billing#prepay.";
+      } else if (lower.includes("resource_exhausted") || lower.includes("quota") || lower.includes("rate limit") || lower.includes("429")) {
+        isRateLimited = true;
+      }
+
+      res.status(isCreditDepleted ? 402 : 500).json({ 
+        error: errorMessage, 
+        isCreditDepleted, 
+        isRateLimited,
+        code: isCreditDepleted ? 402 : (isRateLimited ? 429 : 500)
+      });
     }
   });
 

@@ -20,7 +20,9 @@ import {
   Upload,
   Download,
   Target,
-  Trash2
+  Trash2,
+  AlertCircle,
+  X
 } from "lucide-react";
 import { ArticleDraft, TrendingTopic, Competitor, ApiOptimizationSettings, Persona, WPSite } from "../types";
 import { generateEducationArticle, getTrendingTopics, generateArticleFromUrl, getCompetitorAlerts, generateArticleFromImage, generateArticleFromText, generateArticleFromDocument } from "../lib/gemini";
@@ -681,10 +683,17 @@ export default function Dashboard({
                     </div>
                     <div>
                       <p className="text-[10px] font-black text-foreground uppercase tracking-widest leading-none mb-1">AI Engine Status</p>
-                      <div className="flex items-center gap-1.5">
-                        <div className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shadow-[0_0_8px_rgba(16,185,129,0.5)]" />
-                        <p className="text-xs font-black text-foreground">Operational & Ready</p>
-                      </div>
+                      {error && (error.toLowerCase().includes("prepayment credits") || error.toLowerCase().includes("402") || error.toLowerCase().includes("resource_exhausted")) ? (
+                        <div className="flex items-center gap-1.5">
+                          <div className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shadow-[0_0_8px_rgba(245,158,11,0.5)]" />
+                          <p className="text-xs font-black text-amber-600 dark:text-amber-400">Credits Depleted (Action Required)</p>
+                        </div>
+                      ) : (
+                        <div className="flex items-center gap-1.5">
+                          <div className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse shadow-[0_0_8px_rgba(16,185,129,0.5)]" />
+                          <p className="text-xs font-black text-foreground">Operational & Ready</p>
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -714,10 +723,69 @@ export default function Dashboard({
               </div>
               
               {error && (
-                <div className="mt-6 p-4 bg-destructive/5 border border-destructive/10 rounded-2xl flex items-center gap-3">
-                  <div className="w-2 h-2 rounded-full bg-destructive animate-pulse" />
-                  <p className="text-xs text-destructive font-bold uppercase tracking-tight">{error}</p>
-                </div>
+                (error.toLowerCase().includes("prepayment credits") || error.toLowerCase().includes("402") || error.toLowerCase().includes("resource_exhausted")) ? (
+                  <div className="mt-6 p-5 bg-amber-500/10 border-2 border-amber-500/30 rounded-2xl">
+                    <div className="flex items-start gap-4">
+                      <div className="w-10 h-10 rounded-xl bg-amber-500/20 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+                        <AlertCircle className="w-5 h-5" />
+                      </div>
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <h4 className="text-sm font-black text-amber-900 dark:text-amber-200 uppercase tracking-wider">
+                            AI Studio Prepayment Credits Depleted (Error 402)
+                          </h4>
+                          <button
+                            onClick={() => setError("")}
+                            className="p-1 text-muted-foreground hover:text-foreground transition-colors"
+                            title="Dismiss notice"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+                        <p className="text-xs text-muted-foreground font-medium leading-relaxed mb-4">
+                          Your Google AI Studio project has depleted its prepaid API credits. Gemini API calls cannot complete until additional credits are added to your project or an active key with available quota is selected.
+                        </p>
+                        <div className="flex flex-wrap items-center gap-3">
+                          <a
+                            href="https://ai.studio/projects"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-2 px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white rounded-xl text-xs font-bold transition-all shadow-sm"
+                          >
+                            Manage Credits &amp; Billing
+                            <ExternalLink className="w-3.5 h-3.5" />
+                          </a>
+                          <a
+                            href="https://ai.google.dev/gemini-api/docs/billing#prepay"
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-2 px-3 py-2 bg-card hover:bg-muted text-foreground border border-border rounded-xl text-xs font-bold transition-all"
+                          >
+                            Prepay Documentation
+                            <ExternalLink className="w-3.5 h-3.5" />
+                          </a>
+                        </div>
+                        <div className="mt-3 pt-3 border-t border-amber-500/20 text-[11px] text-muted-foreground leading-relaxed">
+                          <strong>Quick options:</strong> Add funds to your project at <a href="https://ai.studio/projects" target="_blank" rel="noopener noreferrer" className="text-amber-700 dark:text-amber-300 underline font-semibold">ai.studio/projects</a>, switch to an active key in AI Studio <strong>Settings &gt; Secrets</strong>, or configure an alternate provider (OpenAI, Groq, Anthropic) in EduAuto <strong>Settings &gt; AI Engine</strong>.
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="mt-6 p-4 bg-destructive/10 border border-destructive/20 rounded-2xl flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <div className="w-2.5 h-2.5 rounded-full bg-destructive animate-pulse shrink-0" />
+                      <p className="text-xs text-destructive font-semibold">{error}</p>
+                    </div>
+                    <button
+                      onClick={() => setError("")}
+                      className="p-1 text-destructive hover:bg-destructive/10 rounded-lg transition-colors"
+                      title="Dismiss error"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                )
               )}
               
               {isGenerating && (
