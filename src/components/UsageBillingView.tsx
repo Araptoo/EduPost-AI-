@@ -89,7 +89,7 @@ export default function UsageBillingView() {
             <h3 className="font-bold text-foreground">Est. Cost</h3>
           </div>
           <p className="text-3xl font-bold text-foreground">${estimatedCost.toFixed(2)}</p>
-          <p className="text-xs text-primary-foreground/70 mt-1">Based on blended token rates</p>
+          <p className="text-xs text-muted-foreground mt-1">Based on blended token rates</p>
         </div>
 
         <div className="bg-card p-6 rounded-2xl border border-border shadow-sm">
@@ -100,7 +100,7 @@ export default function UsageBillingView() {
             <h3 className="font-bold text-foreground">Total Tokens</h3>
           </div>
           <p className="text-3xl font-bold text-foreground">{(totalTokens / 1000).toFixed(1)}k</p>
-          <p className="text-xs text-primary-foreground/70 mt-1">Input + Output tokens</p>
+          <p className="text-xs text-muted-foreground mt-1">Input + Output tokens</p>
         </div>
 
         <div className="bg-card p-6 rounded-2xl border border-border shadow-sm">
@@ -152,7 +152,7 @@ export default function UsageBillingView() {
         <div className="overflow-x-auto">
           <table className="w-full text-left text-sm">
             <thead>
-              <tr className="text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest border-b border-border">
+              <tr className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest border-b border-border">
                 <th className="px-6 py-3">Timestamp</th>
                 <th className="px-6 py-3">Model</th>
                 <th className="px-6 py-3 text-right">Tokens</th>
@@ -169,7 +169,7 @@ export default function UsageBillingView() {
                 ))
               ) : usage.length === 0 ? (
                 <tr>
-                  <td colSpan={3} className="px-6 py-12 text-center text-primary-foreground/70 italic">
+                  <td colSpan={3} className="px-6 py-12 text-center text-muted-foreground italic">
                     No usage data found for this period.
                   </td>
                 </tr>

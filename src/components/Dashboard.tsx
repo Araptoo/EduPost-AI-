@@ -22,15 +22,19 @@ import {
   Target,
   Trash2,
   AlertCircle,
-  X
+  X,
+  BookOpen,
+  SlidersHorizontal
 } from "lucide-react";
-import { ArticleDraft, TrendingTopic, Competitor, ApiOptimizationSettings, Persona, WPSite } from "../types";
-import { generateEducationArticle, getTrendingTopics, generateArticleFromUrl, getCompetitorAlerts, generateArticleFromImage, generateArticleFromText, generateArticleFromDocument } from "../lib/gemini";
-import { doc, setDoc, getDoc } from "firebase/firestore";
+import { ArticleDraft, TrendingTopic, Competitor, ApiOptimizationSettings, Persona, WPSite, ArticleGenerationOptions, UploadedImageMetadata } from "../types";
+import { generateEducationArticle, getTrendingTopics, generateArticleFromUrl, getCompetitorAlerts, generateArticleFromImage, generateArticleFromText, generateArticleFromDocument, generateAutoImageMetadata } from "../lib/gemini";
+import { DEFAULT_GENERATION_OPTIONS, POST_PURPOSE_PRESETS, WORD_LENGTH_PRESETS, countWordsFromHtml, estimateReadingMinutes, getPurposeLabel } from "../lib/articlePresets";
+import { PUBLICATION_SITES } from "../lib/editorialConfig";
+import { doc, setDoc, getDoc, deleteDoc } from "firebase/firestore";
 import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
 import { auth, db, storage, handleFirestoreError, OperationType, sanitizeForFirestore } from "../lib/firebase";
 import localforage from "localforage";
-import { optimizeImage } from "../lib/imageUtils";
+import { optimizeImage, readFileAsDataURL, slugifySeoFileName } from "../lib/imageUtils";
 import { saveDraftsLocally } from "../lib/storage";
 
 export default function Dashboard({
@@ -61,23 +65,34 @@ export default function Dashboard({
   const [imagePreviews, setImagePreviews] = useState<string[]>([]);
   const [documentFiles, setDocumentFiles] = useState<File[]>([]);
 
+  const [generationOptions, setGenerationOptions] = useState<ArticleGenerationOptions>({
+    ...DEFAULT_GENERATION_OPTIONS,
+    siteName: "Teacher.co.ke",
+    targetKeyword: "",
+    rawFacts: "",
+    strictRawFacts: false,
+  });
+
   const getEstimatedCost = () => {
     const isPro = optimization?.level === "quality";
     const inputRate = isPro ? 3.5 / 1000000 : 0.075 / 1000000;
     const outputRate = isPro ? 10.5 / 1000000 : 0.30 / 1000000;
     
-    let estInputTokens = 1500; // Base article prompt
+    let estInputTokens = 1500 + (generationOptions.evergreenResearch ? 1800 : 0);
     if (genMode === "url") estInputTokens += urls.length * 500;
     if (genMode === "image") estInputTokens += imageFiles.length * 1000;
     if (genMode === "document") estInputTokens += documentFiles.length * 2000;
 
-    const estOutputTokens = 1000;
+    // ~1.4 tokens per word + HTML/JSON structure
+    const estOutputTokens = Math.round(generationOptions.targetWordCount * 1.45) + 400;
     return (estInputTokens * inputRate) + (estOutputTokens * outputRate);
   };
   const [selectedPersonaId, setSelectedPersonaId] = useState<string>("");
   const [genMode, setGenMode] = useState<"topic" | "url" | "text" | "image" | "document">("topic");
   const [isGenerating, setIsGenerating] = useState(false);
+  const [generationStatus, setGenerationStatus] = useState("");
   const [error, setError] = useState("");
+  const [syncNotice, setSyncNotice] = useState("");
   const [trending, setTrending] = useState<TrendingTopic[]>([]);
   const [isLoadingTrending, setIsLoadingTrending] = useState(false);
   const [trendingFilters, setTrendingFilters] = useState({
@@ -91,6 +106,7 @@ export default function Dashboard({
   const [isLoadingAlerts, setIsLoadingAlerts] = useState(false);
   const [alertsError, setAlertsError] = useState("");
   const [isSyncing, setIsSyncing] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   useEffect(() => {
     loadCachedData();
@@ -181,7 +197,7 @@ export default function Dashboard({
         saveDraftsLocally(auth.currentUser.uid, updatedDrafts);
       }
       
-      alert(`Successfully synced ${allNewDrafts.length} new posts from WordPress.`);
+      setSyncNotice(`Synced ${allNewDrafts.length} new post(s) from WordPress.`);
     } catch (err: any) {
       setError("Sync failed: " + err.message);
     } finally {
@@ -276,52 +292,67 @@ export default function Dashboard({
   const handleGenerate = async () => {
     setIsGenerating(true);
     setError("");
+    setGenerationStatus(
+      generationOptions.evergreenResearch
+        ? `Researching verified facts and compiling ${generationOptions.targetWordCount.toLocaleString()}-word ${getPurposeLabel(generationOptions.purpose)}...`
+        : `Synthesizing ${generationOptions.targetWordCount.toLocaleString()}-word ${getPurposeLabel(generationOptions.purpose)}...`
+    );
     try {
       const selectedPersona = personas.find(p => p.id === selectedPersonaId);
       const personaInstructions = selectedPersona ? selectedPersona.instructions : undefined;
 
       let result;
-      let uploadedImages: { id: string; url: string; name: string }[] = [];
+      let uploadedImages: UploadedImageMetadata[] = [];
 
       if (genMode === "topic") {
         if (!topic) throw new Error("Please enter a topic");
-        result = await generateEducationArticle(topic, personaInstructions, optimization);
+        result = await generateEducationArticle(topic, personaInstructions, optimization, generationOptions);
       } else if (genMode === "url") {
         const validUrls = urls.filter(u => u.trim() !== "");
         if (validUrls.length === 0) throw new Error("Please enter at least one valid URL");
-        result = await generateArticleFromUrl(validUrls, personaInstructions, optimization);
+        result = await generateArticleFromUrl(validUrls, personaInstructions, optimization, generationOptions);
       } else if (genMode === "text") {
         if (!textSnippet) throw new Error("Please enter some text");
-        result = await generateArticleFromText(textSnippet, personaInstructions, optimization);
+        result = await generateArticleFromText(textSnippet, personaInstructions, optimization, generationOptions);
       } else if (genMode === "image") {
         if (imageFiles.length === 0) throw new Error("Please select at least one image");
         
-        const imagesData = await Promise.all(imageFiles.map(async (file) => {
-          const reader = new FileReader();
-          const base64Promise = new Promise<string>((resolve, reject) => {
-            reader.onload = () => {
-              const result = reader.result as string;
-              const base64 = result.split(',')[1];
-              resolve(base64);
-            };
-            reader.onerror = reject;
-          });
-          reader.readAsDataURL(file);
-          const base64 = await base64Promise;
-          return { base64, mimeType: file.type };
+        const imagesData = await Promise.all(imageFiles.map(async (file, idx) => {
+          const dataUrl = imagePreviews[idx] || await readFileAsDataURL(file);
+          const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
+          return { base64, mimeType: file.type || "image/jpeg" };
         }));
         
-        result = await generateArticleFromImage(imagesData, personaInstructions, optimization);
+        result = await generateArticleFromImage(imagesData, personaInstructions, optimization, generationOptions);
 
-        // Upload images
+        // Auto-optimize and auto-tag uploaded images before uploading
         if (auth.currentUser) {
-          for (const file of imageFiles) {
+          setGenerationStatus("Auto-optimizing & tagging uploaded reference images...");
+          for (let i = 0; i < imageFiles.length; i++) {
+            const file = imageFiles[i];
             const imageId = crypto.randomUUID();
             const targetSite = sites?.[0];
-            
+            const previewDataUrl = imagePreviews[i];
+
+            const optimized = await optimizeImage(file, settings?.imageOptimization, previewDataUrl);
+            const imgMeta = await generateAutoImageMetadata(
+              {
+                base64: optimized.base64,
+                mimeType: optimized.mimeType,
+                fileName: file.name,
+                articleTitle: result.title,
+                articleTopic: topic,
+                seoKeywords: result.seoKeywords,
+              },
+              optimization
+            );
+
+            const ext = optimized.mimeType.split("/")[1]?.replace("jpeg", "jpg") || "webp";
+            const seoFileName = slugifySeoFileName(imgMeta.seoFileName || result.title || file.name, ext);
+            const finalOptimizedFile = new File([optimized.file], seoFileName, { type: optimized.mimeType });
+
             if (targetSite) {
               try {
-                const { file: optimizedFile, base64: optimizedBase64 } = await optimizeImage(file, settings?.imageOptimization);
                 const res = await fetch("/api/wp-upload", {
                   method: "POST",
                   headers: { "Content-Type": "application/json" },
@@ -329,31 +360,72 @@ export default function Dashboard({
                     wpUrl: targetSite.wpUrl,
                     username: targetSite.username,
                     password: targetSite.appPassword,
-                    fileData: optimizedBase64,
-                    fileName: optimizedFile.name,
-                    mimeType: optimizedFile.type,
-                    alt_text: result.title,
-                    caption: result.title,
-                    description: result.title
+                    fileData: optimized.base64,
+                    fileName: seoFileName,
+                    mimeType: optimized.mimeType,
+                    title: imgMeta.caption || imgMeta.alt,
+                    alt_text: imgMeta.alt,
+                    caption: imgMeta.caption,
+                    description: imgMeta.description,
+                    tags: imgMeta.tags,
                   })
                 });
                 const data = await res.json();
                 if (res.ok) {
-                  uploadedImages.push({ id: imageId, url: data.url, name: optimizedFile.name });
+                  uploadedImages.push({
+                    id: imageId,
+                    url: data.url,
+                    name: seoFileName,
+                    alt: imgMeta.alt,
+                    caption: imgMeta.caption,
+                    description: imgMeta.description,
+                    tags: imgMeta.tags,
+                    seoFileName,
+                    optimized: optimized.wasOptimized,
+                    originalSizeKB: optimized.originalSizeKB,
+                    optimizedSizeKB: optimized.optimizedSizeKB,
+                    mimeType: optimized.mimeType,
+                  });
                 } else {
                   throw new Error(data.error);
                 }
-              } catch (error) {
-                const storageRef = ref(storage, `images/${auth.currentUser.uid}/temp/${imageId}_${file.name}`);
-                await uploadBytes(storageRef, file);
+              } catch {
+                const storageRef = ref(storage, `images/${auth.currentUser.uid}/temp/${imageId}_${seoFileName}`);
+                await uploadBytes(storageRef, finalOptimizedFile);
                 const downloadURL = await getDownloadURL(storageRef);
-                uploadedImages.push({ id: imageId, url: downloadURL, name: file.name });
+                uploadedImages.push({
+                  id: imageId,
+                  url: downloadURL,
+                  name: seoFileName,
+                  alt: imgMeta.alt,
+                  caption: imgMeta.caption,
+                  description: imgMeta.description,
+                  tags: imgMeta.tags,
+                  seoFileName,
+                  optimized: optimized.wasOptimized,
+                  originalSizeKB: optimized.originalSizeKB,
+                  optimizedSizeKB: optimized.optimizedSizeKB,
+                  mimeType: optimized.mimeType,
+                });
               }
             } else {
-              const storageRef = ref(storage, `images/${auth.currentUser.uid}/temp/${imageId}_${file.name}`);
-              await uploadBytes(storageRef, file);
+              const storageRef = ref(storage, `images/${auth.currentUser.uid}/temp/${imageId}_${seoFileName}`);
+              await uploadBytes(storageRef, finalOptimizedFile);
               const downloadURL = await getDownloadURL(storageRef);
-              uploadedImages.push({ id: imageId, url: downloadURL, name: file.name });
+              uploadedImages.push({
+                id: imageId,
+                url: downloadURL,
+                name: seoFileName,
+                alt: imgMeta.alt,
+                caption: imgMeta.caption,
+                description: imgMeta.description,
+                tags: imgMeta.tags,
+                seoFileName,
+                optimized: optimized.wasOptimized,
+                originalSizeKB: optimized.originalSizeKB,
+                optimizedSizeKB: optimized.optimizedSizeKB,
+                mimeType: optimized.mimeType,
+              });
             }
           }
         }
@@ -361,29 +433,17 @@ export default function Dashboard({
         if (documentFiles.length === 0) throw new Error("Please select at least one document");
         
         const docsData = await Promise.all(documentFiles.map(async (file) => {
-          const reader = new FileReader();
-          const base64Promise = new Promise<string>((resolve, reject) => {
-            reader.onload = () => {
-              const result = reader.result as string;
-              const base64 = result.split(',')[1];
-              resolve(base64);
-            };
-            reader.onerror = reject;
-          });
-          reader.readAsDataURL(file);
-          const base64 = await base64Promise;
+          const dataUrl = await readFileAsDataURL(file);
+          const base64 = dataUrl.includes(',') ? dataUrl.split(',')[1] : dataUrl;
           return { base64, mimeType: file.type };
         }));
         
-        result = await generateArticleFromDocument(docsData, personaInstructions, optimization);
+        result = await generateArticleFromDocument(docsData, personaInstructions, optimization, generationOptions);
       }
 
       const versionId = crypto.randomUUID();
       const draftId = crypto.randomUUID();
-
-      // If we uploaded a temp image, move it to the draft's folder (or just use it)
-      // For simplicity, we'll just use the temp URL for now, or we could have uploaded it to the draft folder directly if we had the draftId earlier.
-      // Let's re-upload to the correct folder if we want to be clean, but draftId is generated here.
+      const generatedWordCount = countWordsFromHtml(result.content);
       
       const newDraft: ArticleDraft = {
         id: draftId,
@@ -398,16 +458,26 @@ export default function Dashboard({
             userId: auth.currentUser?.uid || "",
             versionNumber: 1,
             title: result.title,
+            seoTitle: result.seoTitle || null,
+            urlSlug: result.urlSlug || null,
+            siteName: result.siteName || generationOptions.siteName || "Teacher.co.ke",
+            faqs: result.faqs || [],
             content: result.content,
             excerpt: result.excerpt,
             seoKeywords: result.seoKeywords,
             tags: result.tags || [],
             categories: result.categories || [],
             scores: result.scores || { seo: 0, plagiarism: 0, aiSearch: 0 },
+            featuredImageUrl: uploadedImages[0]?.url || null,
             createdAt: Date.now(),
             status: "draft",
             personaId: selectedPersonaId || undefined,
             socialMediaSnippets: result.socialMediaSnippets || [],
+            postPurpose: generationOptions.purpose,
+            lengthPreset: generationOptions.lengthPreset,
+            targetWordCount: generationOptions.targetWordCount,
+            wordCount: generatedWordCount,
+            isEvergreen: generationOptions.evergreenResearch,
           },
         ],
         imageSuggestions: result.imageSuggestions || [],
@@ -442,6 +512,7 @@ export default function Dashboard({
       setError(err.message || "Failed to generate article.");
     } finally {
       setIsGenerating(false);
+      setGenerationStatus("");
     }
   };
 
@@ -481,6 +552,15 @@ export default function Dashboard({
             </div>
           </header>
 
+          {syncNotice && (
+            <div className="mb-6 p-4 bg-emerald-500/10 border border-emerald-500/20 rounded-2xl flex items-center justify-between gap-3 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+              <span>{syncNotice}</span>
+              <button onClick={() => setSyncNotice("")} className="p-1 hover:opacity-70" title="Dismiss notice">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
           <div className="bg-card rounded-3xl shadow-xl shadow-black/5 border border-border overflow-hidden mb-12 group transition-all hover:shadow-2xl hover:shadow-black/10">
             <div className="flex bg-muted/30 p-2 gap-1 overflow-x-auto scrollbar-hide border-b border-border">
               {[
@@ -507,16 +587,35 @@ export default function Dashboard({
 
             <div className="p-8">
               <div className="flex flex-col gap-6">
-                <div className="flex flex-col md:flex-row gap-6">
-                  <div className="w-full md:w-72 shrink-0">
+                <div className="flex flex-col xl:flex-row gap-5">
+                  <div className="w-full xl:w-56 shrink-0">
+                    <label className="block text-[10px] font-black text-foreground uppercase tracking-widest mb-2 ml-1">Site Voice</label>
+                    <div className="relative">
+                      <select
+                        value={generationOptions.siteName || "Teacher.co.ke"}
+                        onChange={(e) => setGenerationOptions((prev) => ({ ...prev, siteName: e.target.value }))}
+                        disabled={isGenerating}
+                        className="w-full px-4 py-4 bg-muted/50 border border-border rounded-2xl focus:ring-4 focus:ring-primary/10 focus:border-primary outline-none transition-all font-bold text-sm appearance-none cursor-pointer hover:bg-muted/70 text-foreground"
+                      >
+                        {PUBLICATION_SITES.map((s) => (
+                          <option key={s.id} value={s.id}>{s.label}</option>
+                        ))}
+                      </select>
+                      <div className="absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none text-primary">
+                        <ArrowRight className="w-4 h-4 rotate-90" />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="w-full xl:w-56 shrink-0">
                     <label className="block text-[10px] font-black text-foreground uppercase tracking-widest mb-2 ml-1">Writing Persona</label>
                     <div className="relative">
                       <select
                         value={selectedPersonaId}
                         onChange={(e) => setSelectedPersonaId(e.target.value)}
-                        className="w-full px-5 py-4 bg-muted/50 border border-border rounded-2xl focus:ring-4 focus:ring-primary/10 focus:border-primary outline-none transition-all font-bold text-sm appearance-none cursor-pointer hover:bg-muted/70 text-foreground"
+                        className="w-full px-4 py-4 bg-muted/50 border border-border rounded-2xl focus:ring-4 focus:ring-primary/10 focus:border-primary outline-none transition-all font-bold text-sm appearance-none cursor-pointer hover:bg-muted/70 text-foreground"
                       >
-                        <option value="">Standard Editorial</option>
+                        <option value="">Fred Too (EduAuto E-E-A-T)</option>
                         {personas.map((p) => (
                           <option key={p.id} value={p.id}>{p.name}</option>
                         ))}
@@ -527,7 +626,7 @@ export default function Dashboard({
                     </div>
                   </div>
                   
-                  <div className="flex-1">
+                  <div className="flex-1 min-w-0">
                     <label className="block text-[10px] font-black text-foreground uppercase tracking-widest mb-2 ml-1">
                       {genMode === "topic" ? "Research Subject" : genMode === "url" ? "Source URLs" : genMode === "text" ? "Context Snippet" : genMode === "image" ? "Reference Images" : "Reference Documents"}
                     </label>
@@ -592,16 +691,27 @@ export default function Dashboard({
                               className="hidden" 
                               accept="image/*"
                               multiple
-                              onChange={(e) => {
+                              onChange={async (e) => {
                                 const files = Array.from(e.target.files || []);
                                 if (files.length > 0) {
-                                  setImageFiles(prev => [...prev, ...files]);
-                                  files.forEach(file => {
-                                    const reader = new FileReader();
-                                    reader.onloadend = () => setImagePreviews(prev => [...prev, reader.result as string]);
-                                    reader.readAsDataURL(file);
-                                  });
+                                  const loaded = await Promise.all(
+                                    files.map(async (file) => {
+                                      try {
+                                        const preview = await readFileAsDataURL(file);
+                                        return { file, preview };
+                                      } catch (err: any) {
+                                        setError(err?.message || `Failed to read ${file.name}`);
+                                        return null;
+                                      }
+                                    })
+                                  );
+                                  const valid = loaded.filter(Boolean) as { file: File; preview: string }[];
+                                  if (valid.length > 0) {
+                                    setImageFiles(prev => [...prev, ...valid.map(v => v.file)]);
+                                    setImagePreviews(prev => [...prev, ...valid.map(v => v.preview)]);
+                                  }
                                 }
+                                e.target.value = "";
                               }}
                               disabled={isGenerating}
                             />
@@ -614,7 +724,7 @@ export default function Dashboard({
                                   setImageFiles(prev => prev.filter((_, i) => i !== idx));
                                   setImagePreviews(prev => prev.filter((_, i) => i !== idx));
                                 }}
-                                className="absolute top-2 right-2 bg-black/60 text-white rounded-full p-1.5 hover:bg-destructive transition-all opacity-0 group-hover/preview:opacity-100 scale-75 group-hover/preview:scale-100"
+                                className="absolute top-2 right-2 bg-black/70 text-white rounded-full p-1.5 hover:bg-destructive transition-all opacity-100 sm:opacity-0 sm:group-hover/preview:opacity-100 sm:scale-75 sm:group-hover/preview:scale-100"
                               >
                                 <Plus className="w-4 h-4 rotate-45" />
                               </button>
@@ -669,6 +779,185 @@ export default function Dashboard({
                         )}
                       </div>
                     )}
+                  </div>
+                </div>
+
+                {/* Target Keyword & Raw Facts Grounding */}
+                <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 pt-4 border-t border-border/70">
+                  <div className="lg:col-span-5 space-y-2">
+                    <label className="block text-[11px] font-bold text-foreground uppercase tracking-wider ml-1">
+                      Target Keyword (SEO H1 &amp; Slug)
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="e.g. TSC intern teacher recruitment 2026"
+                      value={generationOptions.targetKeyword || ""}
+                      onChange={(e) => setGenerationOptions((prev) => ({ ...prev, targetKeyword: e.target.value }))}
+                      disabled={isGenerating}
+                      className="w-full px-4 py-3 bg-muted/50 border border-border rounded-xl focus:ring-2 focus:ring-primary/15 focus:border-primary outline-none transition-all font-semibold text-sm placeholder:text-muted-foreground/60 text-foreground"
+                    />
+                    <p className="text-xs text-muted-foreground ml-1">
+                      {PUBLICATION_SITES.find((s) => s.id === (generationOptions.siteName || "Teacher.co.ke"))?.audience}
+                    </p>
+                  </div>
+
+                  <div className="lg:col-span-7 space-y-2">
+                    <div className="flex items-center justify-between gap-2 ml-1">
+                      <label className="block text-[11px] font-bold text-foreground uppercase tracking-wider">
+                        Verified Raw Facts / Circular Notes (Optional unless Strict)
+                      </label>
+                      <label className="flex items-center gap-1.5 text-xs font-semibold text-muted-foreground cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(generationOptions.strictRawFacts)}
+                          onChange={(e) => setGenerationOptions((prev) => ({ ...prev, strictRawFacts: e.target.checked }))}
+                          disabled={isGenerating}
+                          className="rounded border-border text-primary focus:ring-primary"
+                        />
+                        Strict Raw Facts Only
+                      </label>
+                    </div>
+                    <textarea
+                      rows={2}
+                      placeholder="Paste dates, deadlines, KES figures, T-Scale grades, USSD/Paybills, or official portal URLs. Leave blank to auto-research via Google Search."
+                      value={generationOptions.rawFacts || ""}
+                      onChange={(e) => setGenerationOptions((prev) => ({ ...prev, rawFacts: e.target.value }))}
+                      disabled={isGenerating}
+                      className="w-full px-4 py-2.5 bg-muted/50 border border-border rounded-xl focus:ring-2 focus:ring-primary/15 focus:border-primary outline-none transition-all font-medium text-xs placeholder:text-muted-foreground/60 text-foreground resize-y"
+                    />
+                  </div>
+                </div>
+
+                {/* Purpose, Word Length & Evergreen Research Controls */}
+                <div className="pt-5 border-t border-border grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+                  <div className="lg:col-span-4 space-y-2">
+                    <label className="block text-[11px] font-bold text-foreground uppercase tracking-wider ml-1">
+                      Post Purpose
+                    </label>
+                    <select
+                      value={generationOptions.purpose}
+                      onChange={(e) => {
+                        const purpose = e.target.value as ArticleGenerationOptions["purpose"];
+                        const preset = POST_PURPOSE_PRESETS.find((p) => p.id === purpose);
+                        setGenerationOptions((prev) => ({
+                          ...prev,
+                          purpose,
+                          lengthPreset: preset ? preset.defaultLengthPreset : prev.lengthPreset,
+                          targetWordCount: preset ? preset.defaultWords : prev.targetWordCount,
+                          evergreenResearch: preset ? preset.recommendEvergreen : prev.evergreenResearch,
+                        }));
+                      }}
+                      disabled={isGenerating}
+                      className="w-full px-4 py-3 bg-muted/50 border border-border rounded-xl focus:ring-2 focus:ring-primary/15 focus:border-primary outline-none transition-all font-semibold text-sm text-foreground cursor-pointer"
+                    >
+                      {POST_PURPOSE_PRESETS.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.label}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-xs text-muted-foreground ml-1">
+                      {POST_PURPOSE_PRESETS.find((p) => p.id === generationOptions.purpose)?.shortDesc}
+                    </p>
+                  </div>
+
+                  <div className="lg:col-span-5 space-y-2">
+                    <div className="flex items-center justify-between ml-1">
+                      <label className="block text-[11px] font-bold text-foreground uppercase tracking-wider">
+                        Target Word Length
+                      </label>
+                      <span className="text-xs font-mono tabular-nums text-muted-foreground">
+                        {generationOptions.targetWordCount.toLocaleString()} words · {estimateReadingMinutes(generationOptions.targetWordCount)} min read
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 p-1 bg-muted/60 border border-border rounded-xl">
+                      {WORD_LENGTH_PRESETS.map((len) => {
+                        const active = generationOptions.lengthPreset === len.id;
+                        return (
+                          <button
+                            key={len.id}
+                            type="button"
+                            disabled={isGenerating}
+                            onClick={() =>
+                              setGenerationOptions((prev) => ({
+                                ...prev,
+                                lengthPreset: len.id,
+                                targetWordCount: len.id === "custom" ? prev.targetWordCount : len.words,
+                                evergreenResearch: len.words >= 1500 ? true : prev.evergreenResearch,
+                              }))
+                            }
+                            className={`flex-1 min-w-[78px] px-2.5 py-2 rounded-lg text-xs font-semibold transition-all whitespace-nowrap shrink-0 ${
+                              active
+                                ? "bg-card text-primary shadow-sm border border-border"
+                                : "text-muted-foreground hover:text-foreground"
+                            }`}
+                            title={len.rangeLabel}
+                          >
+                            {len.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {generationOptions.lengthPreset === "custom" ? (
+                      <div className="flex items-center gap-3 pt-1">
+                        <SlidersHorizontal className="w-4 h-4 text-muted-foreground shrink-0" />
+                        <input
+                          type="number"
+                          min={400}
+                          max={4000}
+                          step={100}
+                          value={generationOptions.targetWordCount}
+                          onChange={(e) => {
+                            const val = Math.max(400, Math.min(4000, Number(e.target.value) || 1500));
+                            setGenerationOptions((prev) => ({ ...prev, targetWordCount: val }));
+                          }}
+                          disabled={isGenerating}
+                          className="w-28 px-3 py-1.5 bg-muted/50 border border-border rounded-lg text-xs font-mono tabular-nums font-semibold text-foreground outline-none focus:border-primary"
+                        />
+                        <span className="text-xs text-muted-foreground">words (400–4,000 recommended; 1,500+ for pillar SEO)</span>
+                      </div>
+                    ) : (
+                      <p className="text-xs text-muted-foreground ml-1">
+                        {generationOptions.targetWordCount >= 1500
+                          ? "Long-form depth (1,500+ words) with tables, Key Takeaways & FAQs for SEO/AI ranking."
+                          : "Select SEO Deep-Dive or Evergreen Long for detailed 1,500–2,400+ word articles."}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="lg:col-span-3 space-y-2">
+                    <label className="block text-[11px] font-bold text-foreground uppercase tracking-wider ml-1">
+                      Evergreen Research Mode
+                    </label>
+                    <button
+                      type="button"
+                      disabled={isGenerating}
+                      onClick={() =>
+                        setGenerationOptions((prev) => ({
+                          ...prev,
+                          evergreenResearch: !prev.evergreenResearch,
+                          ...( !prev.evergreenResearch && prev.targetWordCount < 1500
+                            ? { lengthPreset: "detailed", targetWordCount: 1600 }
+                            : {} ),
+                        }))
+                      }
+                      className={`w-full flex items-center justify-between px-4 py-3 rounded-xl border text-left transition-all ${
+                        generationOptions.evergreenResearch
+                          ? "bg-emerald-500/10 border-emerald-500/40 text-foreground"
+                          : "bg-muted/40 border-border text-muted-foreground hover:text-foreground"
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 text-xs font-bold whitespace-nowrap">
+                        <BookOpen className={`w-4 h-4 shrink-0 ${generationOptions.evergreenResearch ? "text-emerald-600 dark:text-emerald-400" : ""}`} />
+                        {generationOptions.evergreenResearch ? "Fact-Research On" : "Standard Draft"}
+                      </span>
+                      <span className={`text-[11px] font-semibold ${generationOptions.evergreenResearch ? "text-emerald-700 dark:text-emerald-400" : "text-muted-foreground"}`}>
+                        {generationOptions.evergreenResearch ? "Active" : "Off"}
+                      </span>
+                    </button>
+                    <p className="text-xs text-muted-foreground ml-1">
+                      Researches facts via web grounding and compiles timeless, citation-ready guides.
+                    </p>
                   </div>
                 </div>
 
@@ -796,11 +1085,13 @@ export default function Dashboard({
                       <RefreshCw className="w-5 h-5 text-primary animate-spin" />
                     </div>
                     <div>
-                      <p className="text-sm font-black text-primary uppercase tracking-widest mb-1">Neural Synthesis in Progress</p>
+                      <p className="text-sm font-black text-primary uppercase tracking-widest mb-1">
+                        {generationOptions.evergreenResearch ? "Evergreen Fact Research & Compilation" : "Editorial Synthesis in Progress"}
+                      </p>
                       <p className="text-xs text-muted-foreground font-medium leading-relaxed">
-                        {genMode === "topic" 
-                          ? "Aggregating global data sources, cross-referencing facts, and architecting your editorial piece..." 
-                          : "Processing source intelligence and mapping to target persona requirements..."}
+                        {generationStatus || (genMode === "topic"
+                          ? "Aggregating verified education sources, structuring H2/H3 depth, FAQs, and SEO metadata..."
+                          : "Processing source intelligence and optimizing content for search engines and AI answers...")}
                       </p>
                     </div>
                   </div>
@@ -922,19 +1213,19 @@ export default function Dashboard({
                       .filter(v => v && v.status === "published" && v.targetSiteId)
                       .map(v => {
                         const site = sites.find(s => s.id === v.targetSiteId);
-                        return site?.name || site?.wpUrl.replace(/^https?:\/\//, '').replace(/\/$/, '') || "Unknown Site";
+                        return site?.name || site?.wpUrl?.replace(/^https?:\/\//, '').replace(/\/$/, '') || "Unknown Site";
                       });
                     const uniquePublishedSites = Array.from(new Set(publishedSites));
 
                     return (
                       <div
                         key={draft.id}
-                        className="bg-card rounded-3xl shadow-sm border border-border p-8 flex flex-col md:flex-row md:items-center justify-between hover:shadow-2xl hover:shadow-black/5 hover:border-primary/40 transition-all cursor-pointer group relative overflow-hidden"
+                        className="bg-card rounded-3xl shadow-sm border border-border p-6 sm:p-8 flex flex-col gap-5 hover:shadow-2xl hover:shadow-black/5 hover:border-primary/40 transition-all cursor-pointer group relative overflow-hidden"
                         onClick={() => onEdit(draft)}
                       >
                         <div className="absolute top-0 left-0 w-1.5 h-full bg-primary opacity-0 group-hover:opacity-100 transition-opacity" />
-                        <div className="flex-1 min-w-0 pr-8">
-                          <div className="flex flex-wrap items-center gap-3 mb-4">
+                        <div className="flex-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2.5 mb-3">
                             {((activeVersion as any)?.status || (draft as any)?.status || "draft") === "published" ? (
                               <div className="flex items-center gap-1.5 text-[10px] font-black text-emerald-600 bg-emerald-50 px-3 py-1 rounded-lg uppercase tracking-widest border border-emerald-200">
                                 <CheckCircle className="w-3 h-3" /> Live
@@ -951,62 +1242,107 @@ export default function Dashboard({
                             
                             {uniquePublishedSites.length > 0 && uniquePublishedSites.map((siteName, idx) => (
                               <div key={idx} className="flex items-center gap-1.5 text-[10px] font-black text-foreground bg-muted px-3 py-1 rounded-lg uppercase tracking-widest border border-border">
-                                <Globe className="w-3 h-3 text-primary" /> {siteName}
+                                <Globe className="w-3 h-3 text-primary shrink-0" />
+                                <span className="truncate max-w-[160px]">{siteName}</span>
                               </div>
                             ))}
 
-                            <div className="text-[10px] font-black text-muted-foreground uppercase tracking-widest ml-auto md:ml-0">
+                            <div className="text-[10px] font-black text-muted-foreground uppercase tracking-widest ml-auto">
                               {new Date(activeVersion.createdAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}
                             </div>
                           </div>
                           
-                          <h4 className="text-xl font-black text-foreground mb-3 group-hover:text-primary transition-colors leading-tight truncate">
+                          <h4 className="text-lg sm:text-xl font-black text-foreground mb-2 group-hover:text-primary transition-colors leading-snug line-clamp-2 break-words">
                             {activeVersion.title}
                           </h4>
-                          <p className="text-sm text-muted-foreground font-semibold line-clamp-2 leading-relaxed opacity-80">
+                          <p className="text-sm text-muted-foreground font-medium line-clamp-2 leading-relaxed">
                             {activeVersion.excerpt}
                           </p>
                         </div>
 
-                        <div className="mt-6 md:mt-0 flex items-center gap-6 shrink-0">
-                          {((activeVersion as any)?.status || (draft as any)?.status) === "published" && activeVersion.publishedUrl && (
-                            <a
-                              href={activeVersion.publishedUrl}
-                              target="_blank"
-                              rel="noreferrer"
-                              onClick={(e) => e.stopPropagation()}
-                              className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 rounded-lg text-xs font-bold transition-all"
-                            >
-                              <ExternalLink className="w-3.5 h-3.5" /> View
-                            </a>
-                          )}
-                          <div className="text-right hidden md:block">
-                            <p className="text-[10px] font-black text-muted-foreground uppercase tracking-widest mb-1">Versions</p>
-                            <p className="text-xl font-black text-foreground leading-none">{(draft.versions || []).length}</p>
+                        <div className="pt-4 border-t border-border/60 flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground tabular-nums">
+                            <span>{(draft.versions || []).length} {(draft.versions || []).length === 1 ? "version" : "versions"}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{(activeVersion.wordCount || countWordsFromHtml(activeVersion.content)).toLocaleString()} words</span>
+                            {activeVersion.postPurpose && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>{getPurposeLabel(activeVersion.postPurpose)}</span>
+                              </>
+                            )}
+                            {activeVersion.isEvergreen && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-emerald-600 dark:text-emerald-400 font-semibold">Evergreen</span>
+                              </>
+                            )}
                           </div>
-                          <div className="w-14 h-14 rounded-2xl bg-muted group-hover:bg-primary transition-all flex items-center justify-center text-muted-foreground group-hover:text-white shadow-xl border border-transparent group-hover:border-primary/20">
-                            <ArrowRight className="w-6 h-6 transition-transform group-hover:translate-x-1" />
+
+                          <div className="flex items-center gap-2.5 ml-auto">
+                            {((activeVersion as any)?.status || (draft as any)?.status) === "published" && activeVersion.publishedUrl && (
+                              <a
+                                href={activeVersion.publishedUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                onClick={(e) => e.stopPropagation()}
+                                className="flex items-center gap-1.5 px-3 py-2 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 rounded-xl text-xs font-bold transition-all border border-emerald-200/70"
+                              >
+                                <ExternalLink className="w-3.5 h-3.5" /> View
+                              </a>
+                            )}
+                            <div className="h-10 px-3.5 rounded-xl bg-muted group-hover:bg-primary transition-all flex items-center justify-center gap-1.5 text-foreground group-hover:text-white text-xs font-bold shadow-sm border border-border group-hover:border-primary/20">
+                              <span>Open</span>
+                              <ArrowRight className="w-4 h-4 transition-transform group-hover:translate-x-0.5" />
+                            </div>
+                            {confirmDeleteId === draft.id ? (
+                              <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                                <button
+                                  type="button"
+                                  onClick={async (e) => {
+                                    e.stopPropagation();
+                                    try {
+                                      const newDrafts = drafts.filter(d => d.id !== draft.id);
+                                      setDrafts(newDrafts);
+                                      if (auth.currentUser) {
+                                        saveDraftsLocally(auth.currentUser.uid, newDrafts);
+                                      }
+                                      await deleteDoc(doc(db, "drafts", draft.id));
+                                    } catch (err) {
+                                      console.error("Failed to delete draft", err);
+                                    } finally {
+                                      setConfirmDeleteId(null);
+                                    }
+                                  }}
+                                  className="px-3 h-10 rounded-xl bg-destructive text-white hover:bg-destructive/90 text-xs font-bold transition-all shadow-sm"
+                                >
+                                  Delete
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setConfirmDeleteId(null);
+                                  }}
+                                  className="px-3 h-10 rounded-xl bg-muted text-muted-foreground hover:text-foreground text-xs font-bold transition-all border border-border"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setConfirmDeleteId(draft.id);
+                                }}
+                                className="w-10 h-10 rounded-xl bg-destructive/10 text-destructive hover:bg-destructive hover:text-white transition-all flex items-center justify-center border border-destructive/20"
+                                title="Delete Draft"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            )}
                           </div>
-                          <button
-                            onClick={async (e) => {
-                              e.stopPropagation();
-                              if (window.confirm("Are you sure you want to delete this draft?")) {
-                                try {
-                                  const newDrafts = drafts.filter(d => d.id !== draft.id);
-                                  setDrafts(newDrafts);
-                                  if (auth.currentUser) {
-                                    saveDraftsLocally(auth.currentUser.uid, newDrafts);
-                                  }
-                                } catch (error) {
-                                  console.error("Failed to delete draft", error);
-                                }
-                              }
-                            }}
-                            className="w-14 h-14 rounded-2xl bg-destructive/10 text-destructive hover:bg-destructive hover:text-white transition-all flex items-center justify-center shadow-sm border border-destructive/20"
-                            title="Delete Draft"
-                          >
-                            <Trash2 className="w-5 h-5" />
-                          </button>
                         </div>
                       </div>
                     );
@@ -1018,7 +1354,7 @@ export default function Dashboard({
         </div>
 
         {/* Sidebar - Trending Intelligence */}
-        <aside className="w-full lg:w-96 shrink-0">
+        <aside className="w-full lg:w-80 xl:w-96 shrink-0">
           <div className="bg-card rounded-[2.5rem] shadow-2xl shadow-black/5 border border-border overflow-hidden sticky top-8">
             <header className="bg-primary p-8 relative overflow-hidden">
               <div className="absolute top-0 right-0 w-48 h-48 bg-white/10 rounded-full -mr-24 -mt-24 blur-3xl animate-pulse" />

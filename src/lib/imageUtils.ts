@@ -1,43 +1,79 @@
 import { ImageOptimizationSettings } from "../types";
 
+export const slugifySeoFileName = (
+  hint: string,
+  extension = "webp",
+  fallbackPrefix = "eduauto-image"
+): string => {
+  const cleanExt = extension.replace(/[^a-z0-9]/gi, "").toLowerCase() || "webp";
+  const base = (hint || "")
+    .toLowerCase()
+    .replace(/\.[^/.]+$/, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64);
+  const slug = base || `${fallbackPrefix}-${Date.now().toString(36)}`;
+  return `${slug}.${cleanExt}`;
+};
+
+export interface OptimizedImageResult {
+  file: File;
+  base64: string;
+  mimeType: string;
+  originalSizeKB: number;
+  optimizedSizeKB: number;
+  wasOptimized: boolean;
+}
+
 export const optimizeBase64Image = async (
   base64Data: string,
-  settings?: ImageOptimizationSettings
-): Promise<{ base64: string; mimeType: string }> => {
-  // Approximate size in bytes: 3/4 of string length
-  const sizeKB = Math.round((base64Data.length * 3) / 4) / 1024;
-  const isTooLarge = sizeKB > 800; // Safe threshold of 800KB
+  settings?: ImageOptimizationSettings,
+  forceOptimize = true
+): Promise<{
+  base64: string;
+  mimeType: string;
+  originalSizeKB: number;
+  optimizedSizeKB: number;
+  wasOptimized: boolean;
+}> => {
+  const rawBody = base64Data.includes(",") ? base64Data.split(",")[1] : base64Data;
+  const originalSizeKB = Math.max(1, Math.round(((rawBody.length * 3) / 4) / 1024));
+  const mimeMatch = base64Data.match(/^data:(image\/[\w+.-]+);base64,/i);
+  const originalMime = mimeMatch ? mimeMatch[1].toLowerCase() : "image/png";
 
-  if (!isTooLarge && (!settings || !settings.enabled)) {
-    const mimeMatch = base64Data.match(/^data:(image\/\w+);base64,/);
-    const mimeType = mimeMatch ? mimeMatch[1] : "image/png";
-    return { base64: base64Data, mimeType };
+  const activeSettings: ImageOptimizationSettings = {
+    enabled: true,
+    maxWidth: settings?.maxWidth && settings.maxWidth > 0 ? settings.maxWidth : 1400,
+    maxSizeKB: settings?.maxSizeKB && settings.maxSizeKB > 0 ? settings.maxSizeKB : 450,
+    format: settings?.format || "webp",
+  };
+
+  // Skip re-encoding only when optimization is explicitly disabled AND file is already small
+  if (!forceOptimize && settings && !settings.enabled && originalSizeKB <= 800) {
+    return {
+      base64: base64Data,
+      mimeType: originalMime,
+      originalSizeKB,
+      optimizedSizeKB: originalSizeKB,
+      wasOptimized: false,
+    };
   }
-
-  const activeSettings: ImageOptimizationSettings = (settings && settings.enabled)
-    ? settings
-    : {
-        enabled: true,
-        maxWidth: 1400,
-        maxSizeKB: 500,
-        format: settings?.format || "webp",
-      };
 
   return new Promise((resolve, reject) => {
     const img = new Image();
 
     img.onload = () => {
       const canvas = document.createElement("canvas");
-      let width = img.width;
-      let height = img.height;
+      let width = img.naturalWidth || img.width;
+      let height = img.naturalHeight || img.height;
 
       if (width > activeSettings.maxWidth) {
         height = Math.round((height * activeSettings.maxWidth) / width);
         width = activeSettings.maxWidth;
       }
 
-      canvas.width = width;
-      canvas.height = height;
+      canvas.width = Math.max(1, width);
+      canvas.height = Math.max(1, height);
 
       const ctx = canvas.getContext("2d");
       if (!ctx) {
@@ -45,25 +81,36 @@ export const optimizeBase64Image = async (
         return;
       }
 
-      ctx.drawImage(img, 0, 0, width, height);
+      // Preserve white background when converting transparent PNGs to JPEG
+      if (activeSettings.format === "jpeg") {
+        ctx.fillStyle = "#FFFFFF";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+      }
+      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
-      const mimeType = `image/${activeSettings.format}`;
-      
-      let minQ = 0.1;
-      let maxQ = 1.0;
-      let quality = 0.8;
-      let bestBase64 = canvas.toDataURL(mimeType, quality);
-      let bestSize = Math.round((bestBase64.length * 3) / 4);
+      const targetMimeType = `image/${activeSettings.format}`;
+      let quality = 0.84;
+      let bestBase64 = canvas.toDataURL(targetMimeType, quality);
+
+      // Fallback if browser doesn't support requested format (e.g. falls back to image/png)
+      const actualMimeMatch = bestBase64.match(/^data:(image\/[\w+.-]+);base64,/i);
+      const effectiveMimeType = actualMimeMatch ? actualMimeMatch[1].toLowerCase() : targetMimeType;
+
+      let bestSize = Math.round(((bestBase64.split(",")[1]?.length || bestBase64.length) * 3) / 4);
       const targetSize = activeSettings.maxSizeKB * 1024;
 
       if (bestSize > targetSize) {
-        for (let i = 0; i < 5; i++) {
+        let minQ = 0.2;
+        let maxQ = 0.9;
+        for (let i = 0; i < 6; i++) {
           quality = (minQ + maxQ) / 2;
-          const currentBase64 = canvas.toDataURL(mimeType, quality);
-          const currentSize = Math.round((currentBase64.length * 3) / 4);
+          const currentBase64 = canvas.toDataURL(effectiveMimeType, quality);
+          const currentSize = Math.round(((currentBase64.split(",")[1]?.length || currentBase64.length) * 3) / 4);
 
           if (currentSize > targetSize) {
             maxQ = quality;
+            bestBase64 = currentBase64;
+            bestSize = currentSize;
           } else {
             minQ = quality;
             bestBase64 = currentBase64;
@@ -72,7 +119,27 @@ export const optimizeBase64Image = async (
         }
       }
 
-      resolve({ base64: bestBase64, mimeType });
+      const optimizedSizeKB = Math.max(1, Math.round(bestSize / 1024));
+      // If re-encoding didn't shrink AND dimensions didn't need resizing AND format already matches, keep original
+      const wasResized = (img.naturalWidth || img.width) > activeSettings.maxWidth;
+      if (!wasResized && optimizedSizeKB >= originalSizeKB && effectiveMimeType === originalMime) {
+        resolve({
+          base64: base64Data,
+          mimeType: originalMime,
+          originalSizeKB,
+          optimizedSizeKB: originalSizeKB,
+          wasOptimized: false,
+        });
+        return;
+      }
+
+      resolve({
+        base64: bestBase64,
+        mimeType: effectiveMimeType,
+        originalSizeKB,
+        optimizedSizeKB,
+        wasOptimized: true,
+      });
     };
 
     img.onerror = () => reject(new Error("Failed to load image. The file may be corrupt or an unsupported format."));
@@ -80,116 +147,119 @@ export const optimizeBase64Image = async (
   });
 };
 
-export const optimizeImage = async (
-  file: File,
-  settings?: ImageOptimizationSettings
-): Promise<{ file: File; base64: string }> => {
-  // Determine if we need to optimize because the file is large, even if settings.enabled is false
-  const sizeKB = file.size / 1024;
-  const isTooLarge = sizeKB > 800; // Let's set a safe limit of 800KB for any image upload
-
-  if (!isTooLarge && (!settings || !settings.enabled)) {
-    const base64 = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.readAsDataURL(file);
-      reader.onload = () => resolve(reader.result as string);
-      reader.onerror = () => reject(new Error("Failed to read file."));
-    });
-    return { file, base64 };
+export const readFileAsDataURL = async (file: File): Promise<string> => {
+  // Strategy 1: Read via file.arrayBuffer() immediately (more reliable on Android Chrome content:// URIs)
+  try {
+    const buffer = await file.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    let binary = "";
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    }
+    const base64 = btoa(binary);
+    const mimeType = file.type || "image/jpeg";
+    return `data:${mimeType};base64,${base64}`;
+  } catch (abErr) {
+    console.warn(`arrayBuffer read failed for ${file.name}, trying FileReader fallback:`, abErr);
   }
 
-  // If optimization is disabled but the image is too large, use fallback settings (max 1400 width, max 500KB size)
-  const activeSettings: ImageOptimizationSettings = (settings && settings.enabled)
-    ? settings
-    : {
-        enabled: true,
-        maxWidth: 1400,
-        maxSizeKB: 500,
-        format: settings?.format || "webp",
-      };
+  // Strategy 2: Classic FileReader fallback
+  try {
+    return await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as string);
+      reader.onerror = () => reject(reader.error || new Error("FileReader failed"));
+      reader.readAsDataURL(file);
+    });
+  } catch (frErr) {
+    console.warn(`FileReader failed for ${file.name}, trying ObjectURL canvas fallback:`, frErr);
+  }
 
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    const reader = new FileReader();
-
-    reader.onload = (e) => {
-       if (e.target?.result) {
-         img.src = e.target.result as string;
-       }
-    };
-
-    reader.onerror = () => reject(new Error("Failed to read image file."));
-
-    img.onload = () => {
-      const canvas = document.createElement("canvas");
-      let width = img.width;
-      let height = img.height;
-
-      if (width > activeSettings.maxWidth) {
-        height = Math.round((height * activeSettings.maxWidth) / width);
-        width = activeSettings.maxWidth;
-      }
-
-      canvas.width = width;
-      canvas.height = height;
-
-      const ctx = canvas.getContext("2d");
-      if (!ctx) {
-        reject(new Error("Failed to get canvas context"));
-        return;
-      }
-
-      ctx.drawImage(img, 0, 0, width, height);
-
-      const mimeType = `image/${activeSettings.format}`;
-      
-      // Binary search for quality to meet size constraint
-      let minQ = 0.1;
-      let maxQ = 1.0;
-      let quality = 0.8;
-      let bestBase64 = canvas.toDataURL(mimeType, quality);
-      let bestSize = Math.round((bestBase64.length * 3) / 4); // Approximate size in bytes
-      const targetSize = activeSettings.maxSizeKB * 1024;
-
-      if (bestSize > targetSize) {
-        for (let i = 0; i < 5; i++) { // 5 iterations is usually enough
-          quality = (minQ + maxQ) / 2;
-          const currentBase64 = canvas.toDataURL(mimeType, quality);
-          const currentSize = Math.round((currentBase64.length * 3) / 4);
-
-          if (currentSize > targetSize) {
-            maxQ = quality;
-          } else {
-            minQ = quality;
-            bestBase64 = currentBase64;
-            bestSize = currentSize;
+  // Strategy 3: ObjectURL + Image + Canvas fallback (handles some Android Photo Picker URIs)
+  if (file.type.startsWith("image/") || !file.type) {
+    try {
+      return await new Promise<string>((resolve, reject) => {
+        const objectUrl = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => {
+          try {
+            const canvas = document.createElement("canvas");
+            canvas.width = img.naturalWidth || img.width;
+            canvas.height = img.naturalHeight || img.height;
+            const ctx = canvas.getContext("2d");
+            if (!ctx) {
+              URL.revokeObjectURL(objectUrl);
+              reject(new Error("Canvas context unavailable"));
+              return;
+            }
+            ctx.drawImage(img, 0, 0);
+            const mimeType = file.type && file.type.startsWith("image/") ? file.type : "image/jpeg";
+            const dataUrl = canvas.toDataURL(mimeType, 0.92);
+            URL.revokeObjectURL(objectUrl);
+            resolve(dataUrl);
+          } catch (canvasErr) {
+            URL.revokeObjectURL(objectUrl);
+            reject(canvasErr);
           }
-        }
-      }
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(objectUrl);
+          reject(new Error("Image object URL load failed"));
+        };
+        img.src = objectUrl;
+      });
+    } catch (canvasErr) {
+      console.warn(`ObjectURL fallback failed for ${file.name}:`, canvasErr);
+    }
+  }
 
-      try {
-        // Convert base64 to File
-        const arr = bestBase64.split(",");
-        const bstr = atob(arr[1]);
-        let n = bstr.length;
-        const u8arr = new Uint8Array(n);
-        while (n--) {
-          u8arr[n] = bstr.charCodeAt(n);
-        }
-        
-        // Get original filename without extension
-        const originalName = file.name.replace(/\.[^/.]+$/, "");
-        const newFileName = `${originalName}.${activeSettings.format}`;
-        
-        const optimizedFile = new File([u8arr], newFileName, { type: mimeType });
-        resolve({ file: optimizedFile, base64: bestBase64 });
-      } catch (err) {
-        reject(new Error("Failed to process optimized image data."));
-      }
+  throw new Error(
+    `Could not read "${file.name}". If you selected a cloud photo or temporary file on mobile, please save it locally to your device and try again.`
+  );
+};
+
+export const optimizeImage = async (
+  file: File,
+  settings?: ImageOptimizationSettings,
+  preloadedBase64?: string,
+  seoFileNameHint?: string
+): Promise<OptimizedImageResult> => {
+  // Read once upfront if not already preloaded
+  const rawBase64 = preloadedBase64 || (await readFileAsDataURL(file));
+
+  // Always auto-optimize uploaded images cleanly (resize if > maxWidth, compress & convert format)
+  const activeSettings: ImageOptimizationSettings = {
+    enabled: true,
+    maxWidth: settings?.maxWidth && settings.maxWidth > 0 ? settings.maxWidth : 1400,
+    maxSizeKB: settings?.maxSizeKB && settings.maxSizeKB > 0 ? settings.maxSizeKB : 450,
+    format: settings?.format || "webp",
+  };
+
+  const { base64: bestBase64, mimeType, originalSizeKB, optimizedSizeKB, wasOptimized } =
+    await optimizeBase64Image(rawBase64, activeSettings, true);
+
+  try {
+    const arr = bestBase64.split(",");
+    const bstr = atob(arr[1]);
+    let n = bstr.length;
+    const u8arr = new Uint8Array(n);
+    while (n--) {
+      u8arr[n] = bstr.charCodeAt(n);
+    }
+
+    const extFromMime = mimeType.split("/")[1]?.replace("jpeg", "jpg") || activeSettings.format;
+    const newFileName = slugifySeoFileName(seoFileNameHint || file.name, extFromMime);
+    const optimizedFile = new File([u8arr], newFileName, { type: mimeType });
+    return {
+      file: optimizedFile,
+      base64: bestBase64,
+      mimeType,
+      originalSizeKB: Math.max(originalSizeKB, Math.round(file.size / 1024)),
+      optimizedSizeKB,
+      wasOptimized,
     };
-
-    img.onerror = () => reject(new Error("Failed to load image for optimization."));
-
-    reader.readAsDataURL(file);
-  });
+  } catch {
+    throw new Error("Failed to process optimized image data.");
+  }
 };

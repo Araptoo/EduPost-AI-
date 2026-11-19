@@ -1,4 +1,4 @@
-import React, { useState, useEffect, Component } from "react";
+import React, { useState, useEffect } from "react";
 import {
   Settings as SettingsIcon,
   LayoutDashboard,
@@ -20,7 +20,8 @@ import {
   Download,
   Upload,
   HelpCircle,
-  Sparkles
+  Sparkles,
+  AlertCircle
 } from "lucide-react";
 import { 
   onAuthStateChanged, 
@@ -45,6 +46,7 @@ import {
 } from "firebase/firestore";
 import { auth, db, googleProvider, handleFirestoreError, OperationType, storage } from "./lib/firebase";
 import { ref, uploadString, getDownloadURL } from "firebase/storage";
+import ErrorBoundary from "./components/CrashGuard";
 import Dashboard from "./components/Dashboard";
 import CalendarView from "./components/CalendarView";
 import Settings from "./components/Settings";
@@ -63,7 +65,8 @@ import Help from "./components/Help";
 import { ArticleDraft, WPSettings, TeamMember, AppUser, ArticleVersion, WPSite, Persona } from "./types";
 import { logActivity } from "./lib/activity";
 import localforage from "localforage";
-import { optimizeBase64Image } from "./lib/imageUtils";
+import { optimizeBase64Image, slugifySeoFileName } from "./lib/imageUtils";
+import { generateAutoImageMetadata } from "./lib/gemini";
 import { saveDraftsLocally, loadDraftsLocally } from "./lib/storage";
 
 // Helper to remove undefined values before saving to Firestore
@@ -81,56 +84,6 @@ const sanitizeForFirestore = (obj: any): any => {
   }
   return sanitized;
 };
-
-class ErrorBoundary extends Component<
-  { children: React.ReactNode },
-  { hasError: boolean; error: Error | null }
-> {
-  constructor(props: { children: React.ReactNode }) {
-    super(props);
-    this.state = { hasError: false, error: null };
-  }
-
-  static getDerivedStateFromError(error: Error) {
-    return { hasError: true, error };
-  }
-
-  render() {
-    if (this.state.hasError) {
-      let errorMessage = "Something went wrong.";
-      try {
-        const parsed = JSON.parse(this.state.error?.message || "{}");
-        if (parsed.error) {
-          errorMessage = `Firestore Error: ${parsed.error} (${parsed.operationType} on ${parsed.path})`;
-        }
-      } catch (e) {
-        errorMessage = this.state.error?.message || errorMessage;
-      }
-
-      return (
-        <div className="h-screen w-screen flex flex-col items-center justify-center bg-background p-6 text-center">
-          <div className="max-w-md w-full bg-card rounded-3xl shadow-2xl border border-border p-10">
-            <div className="w-16 h-16 bg-destructive/10 rounded-2xl flex items-center justify-center mx-auto mb-6">
-              <X className="w-8 h-8 text-destructive" />
-            </div>
-            <h2 className="text-2xl font-bold text-foreground mb-2">Application Error</h2>
-            <p className="text-muted-foreground mb-6 text-sm leading-relaxed">
-              {errorMessage}
-            </p>
-            <button
-              onClick={() => window.location.reload()}
-              className="w-full bg-primary hover:bg-primary-hover text-white py-3 rounded-xl font-bold transition-all"
-            >
-              Reload Application
-            </button>
-          </div>
-        </div>
-      );
-    }
-
-    return this.props.children;
-  }
-}
 
 // Error handling logic moved to lib/firebase.ts
 
@@ -152,6 +105,8 @@ export default function App() {
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
   const [showExitConfirmation, setShowExitConfirmation] = useState(false);
+  const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [loginError, setLoginError] = useState("");
 
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
@@ -320,7 +275,7 @@ export default function App() {
     const draftsQuery = query(collection(db, "drafts"), where("userId", "==", user.uid));
     const unsubscribeDrafts = onSnapshot(draftsQuery, (snap) => {
       const cloudDrafts = snap.docs.map(doc => doc.data() as ArticleDraft);
-      if (cloudDrafts.length > 0) {
+      if (cloudDrafts.length > 0 || (!snap.metadata.fromCache && !snap.metadata.hasPendingWrites)) {
         setDrafts(cloudDrafts);
         // Also update local storage for offline access
         saveDraftsLocally(user.uid, cloudDrafts);
@@ -459,7 +414,7 @@ export default function App() {
                         ...v,
                         status: "published" as const,
                         publishedUrl: data.postUrl,
-                        wpPostId: data.wpPostId,
+                        wpPostId: data.wpPostId != null ? String(data.wpPostId) : v.wpPostId,
                         scheduledAt: null
                       };
                     }
@@ -504,11 +459,35 @@ export default function App() {
   }, [user, drafts, settings]);
 
   const handleLogin = async () => {
+    if (isLoggingIn) return;
+    setIsLoggingIn(true);
+    setLoginError("");
     try {
       await signInWithPopup(auth, googleProvider);
-      await logActivity("login", "User logged in via Google");
-    } catch (error) {
-      console.error("Login failed", error);
+      logActivity("login", "User logged in via Google").catch(() => {});
+    } catch (error: any) {
+      const code = error?.code || "";
+      console.warn("Google sign-in did not complete:", code || error?.message || error);
+
+      if (code === "auth/network-request-failed") {
+        setLoginError(
+          "Network error while contacting Google Authentication. Check your internet connection, disable ad-blockers or Brave Shields for this site, and try again."
+        );
+      } else if (code === "auth/popup-blocked") {
+        setLoginError(
+          "Sign-in popup was blocked by your browser. Please allow popups for this site and try again."
+        );
+      } else if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") {
+        setLoginError("Sign-in popup was closed before finishing. Click below to try again.");
+      } else if (code === "auth/unauthorized-domain") {
+        setLoginError(
+          "This domain is not authorized in Firebase Authentication. Add it under Authorized Domains in the Firebase Console."
+        );
+      } else {
+        setLoginError(error?.message || "Failed to sign in with Google. Please try again.");
+      }
+    } finally {
+      setIsLoggingIn(false);
     }
   };
 
@@ -552,17 +531,29 @@ export default function App() {
             <PenTool className="w-10 h-10 text-white -rotate-3" />
           </div>
           <h1 className="text-3xl font-bold text-foreground mb-2">EduAuto Post</h1>
-          <p className="text-muted-foreground mb-8">
+          <p className="text-muted-foreground mb-6">
             AI-powered content pipeline for teacher.co.ke. Sign in to manage your drafts and publish articles.
           </p>
+          {loginError && (
+            <div className="mb-5 p-3.5 rounded-xl bg-destructive/10 border border-destructive/20 text-left flex items-start gap-2.5 text-xs text-destructive font-medium">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{loginError}</span>
+            </div>
+          )}
           <button
+            type="button"
             onClick={handleLogin}
-            className="w-full flex items-center justify-center gap-3 bg-primary hover:bg-primary-hover text-white py-4 rounded-2xl font-bold transition-all shadow-xl shadow-slate-900/10 group"
+            disabled={isLoggingIn}
+            className="w-full flex items-center justify-center gap-3 bg-primary hover:bg-primary-hover text-white py-4 rounded-2xl font-bold transition-all shadow-xl shadow-slate-900/10 group disabled:opacity-60"
           >
-            <LogIn className="w-5 h-5 group-hover:translate-x-1 transition-transform" />
-            Sign in with Google
+            {isLoggingIn ? (
+              <Loader2 className="w-5 h-5 animate-spin" />
+            ) : (
+              <LogIn className="w-5 h-5 group-hover:translate-x-1 transition-transform" />
+            )}
+            {isLoggingIn ? "Signing in..." : "Sign in with Google"}
           </button>
-          <p className="text-[10px] text-primary-foreground/70 mt-8 uppercase tracking-widest font-bold">
+          <p className="text-[10px] text-muted-foreground mt-8 uppercase tracking-widest font-bold">
             Secure Authentication via Google
           </p>
         </div>
@@ -632,7 +623,7 @@ export default function App() {
           </button>
         </div>
 
-        <nav className="flex-1 px-4 py-8 space-y-1.5 overflow-y-auto scrollbar-hide">
+        <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto scrollbar-hide">
           {[
             { id: "dashboard", icon: LayoutDashboard, label: "Dashboard" },
             { id: "editor", icon: PenTool, label: "Article Editor" },
@@ -653,7 +644,7 @@ export default function App() {
               key={item.id}
               onClick={() => { setActiveTab(item.id as any); setIsMobileMenuOpen(false); }}
               title={item.label}
-              className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-all group relative ${
+              className={`w-full flex items-center gap-3 px-4 py-2.5 rounded-xl transition-all group relative ${
                 activeTab === item.id 
                   ? "bg-white/10 text-white shadow-lg border border-white/10" 
                   : "hover:bg-white/5 text-white/50 hover:text-white"
@@ -720,6 +711,7 @@ export default function App() {
           <CompetitorGapAnalysis 
             siteUrl={settings.sites[0]?.wpUrl || ""} 
             optimization={settings.apiOptimizationSettings}
+            savedCompetitors={settings.competitors}
           />
         )}
         {activeTab === "team" && (
@@ -731,8 +723,9 @@ export default function App() {
               role: m.role as any,
               allowedSiteIds: m.allowedSiteIds || []
             }))} 
+            currentUserId={user.uid}
             onAddMember={async (m) => {
-              if (!isSuperAdmin) return;
+              if (!isSuperAdmin) return { ok: false, message: "Only superadmins can manage team members." };
               try {
                 // Find existing user by email
                 const userQuery = query(collection(db, "users"), where("email", "==", m.email));
@@ -740,51 +733,61 @@ export default function App() {
                 
                 if (!uSnap.empty) {
                   const userDoc = uSnap.docs[0];
+                  const existingData = userDoc.data() as AppUser;
                   try {
                     await setDoc(doc(db, "users", userDoc.id), {
+                      id: userDoc.id,
+                      email: existingData.email || m.email,
+                      name: m.name || existingData.name || "User",
                       role: m.role,
-                      allowedSiteIds: m.allowedSiteIds
+                      allowedSiteIds: m.allowedSiteIds || []
                     }, { merge: true });
                     await logActivity("team_update", `Updated member: ${m.email} with role ${m.role}`);
-                  } catch (error) {
+                    return { ok: true };
+                  } catch (error: any) {
                     handleFirestoreError(error, OperationType.WRITE, `users/${userDoc.id}`);
+                    return { ok: false, message: error?.message || "Permission denied updating member." };
                   }
                 } else {
-                  alert("User must have logged in at least once to be managed.");
+                  return { ok: false, message: "User must sign in with Google at least once before being assigned permissions." };
                 }
-              } catch (error) {
+              } catch (error: any) {
                 handleFirestoreError(error, OperationType.GET, "users");
                 console.error("Failed to update team member", error);
+                return { ok: false, message: error?.message || "Failed to look up team member." };
               }
             }} 
             onUpdateMember={async (m) => {
-              if (!isSuperAdmin) return;
+              if (!isSuperAdmin) return { ok: false, message: "Only superadmins can edit team members." };
               try {
                 await setDoc(doc(db, "users", m.id), {
+                  id: m.id,
+                  email: m.email,
                   role: m.role,
-                  allowedSiteIds: m.allowedSiteIds,
+                  allowedSiteIds: m.allowedSiteIds || [],
                   name: m.name
                 }, { merge: true });
                 await logActivity("team_update", `Updated member: ${m.email} with role ${m.role}`);
-              } catch (error) {
+                return { ok: true };
+              } catch (error: any) {
                 handleFirestoreError(error, OperationType.WRITE, `users/${m.id}`);
                 console.error("Failed to update team member", error);
+                return { ok: false, message: error?.message || "Failed to update team member." };
               }
             }}
             onDeleteMember={async (memberId) => {
-              if (!isSuperAdmin) return;
+              if (!isSuperAdmin) return { ok: false, message: "Only superadmins can remove team members." };
               if (memberId === user.uid) {
-                alert("You cannot delete yourself.");
-                return;
+                return { ok: false, message: "You cannot delete your own account." };
               }
-              if (window.confirm("Are you sure you want to remove this team member?")) {
-                try {
-                  await deleteDoc(doc(db, "users", memberId));
-                  await logActivity("team_delete", `Removed team member: ${memberId}`);
-                } catch (error) {
-                  handleFirestoreError(error, OperationType.DELETE, `users/${memberId}`);
-                  console.error("Failed to delete team member", error);
-                }
+              try {
+                await deleteDoc(doc(db, "users", memberId));
+                await logActivity("team_delete", `Removed team member: ${memberId}`);
+                return { ok: true };
+              } catch (error: any) {
+                handleFirestoreError(error, OperationType.DELETE, `users/${memberId}`);
+                console.error("Failed to delete team member", error);
+                return { ok: false, message: error?.message || "Failed to delete team member." };
               }
             }}
             isSuperAdmin={isSuperAdmin}
@@ -794,6 +797,9 @@ export default function App() {
         {activeTab === "analytics" && (
           <PerformanceAnalytics 
             siteId={settings.sites[0]?.id || ""} 
+            siteName={settings.sites[0]?.name}
+            siteUrl={settings.sites[0]?.wpUrl}
+            publishedCount={drafts.filter(d => d.status === "published").length}
             optimization={settings.apiOptimizationSettings}
           />
         )}
@@ -853,9 +859,20 @@ export default function App() {
                   const img = processedImages[i];
                   if (img.url.startsWith('data:image')) {
                     try {
+                      const opt = await optimizeBase64Image(img.url, settings.imageOptimization, true);
+                      const imgMeta = await generateAutoImageMetadata(
+                        {
+                          base64: opt.base64,
+                          mimeType: opt.mimeType,
+                          fileName: img.name,
+                          articleTitle: activeV?.title || "Kenyan Education Update",
+                          articleTopic: activeV?.title || img.name,
+                          seoKeywords: activeV?.seoKeywords,
+                        },
+                        settings.apiOptimizationSettings
+                      );
+                      const seoFileName = slugifySeoFileName(imgMeta.seoFileName || img.name || activeV?.title || "editorial-image", opt.mimeType);
                       if (targetSite) {
-                        const { base64: optimizedBase64, mimeType } = await optimizeBase64Image(img.url, settings.imageOptimization);
-                        
                         const res = await fetch("/api/wp-upload", {
                           method: "POST",
                           headers: { "Content-Type": "application/json" },
@@ -863,36 +880,62 @@ export default function App() {
                             wpUrl: targetSite.wpUrl,
                             username: targetSite.username,
                             password: targetSite.appPassword,
-                            fileData: optimizedBase64,
-                            fileName: img.name || `image_${Date.now()}.${mimeType.split('/')[1] || 'png'}`,
-                            mimeType: mimeType,
-                            alt_text: activeV?.title || "Untitled Image",
-                            caption: activeV?.title || "Untitled Image",
-                            description: activeV?.title || "Untitled Image"
+                            fileData: opt.base64,
+                            fileName: seoFileName,
+                            mimeType: opt.mimeType,
+                            title: img.alt || imgMeta.alt,
+                            alt_text: img.alt || imgMeta.alt,
+                            caption: img.caption || imgMeta.caption,
+                            description: img.description || imgMeta.description,
+                            tags: img.tags?.length ? img.tags : imgMeta.tags,
                           })
                         });
                         const data = await res.json();
                         if (!res.ok) throw new Error(data.error || "Failed to upload to WordPress");
-                        processedImages[i] = { ...img, url: data.url };
+                        processedImages[i] = {
+                          ...img,
+                          url: data.url,
+                          name: seoFileName,
+                          alt: img.alt || imgMeta.alt,
+                          caption: img.caption || imgMeta.caption,
+                          description: img.description || imgMeta.description,
+                          tags: img.tags?.length ? img.tags : imgMeta.tags,
+                          seoFileName,
+                          optimized: opt.wasOptimized,
+                          originalSizeKB: opt.originalSizeKB,
+                          optimizedSizeKB: opt.optimizedSizeKB,
+                          mimeType: opt.mimeType,
+                        };
                       } else {
                         // Fallback to Firebase if no WP site configured
-                        const storageRef = ref(storage, `images/${user.uid}/${updated.id}/${img.id}_${img.name}`);
-                        const uploadPromise = uploadString(storageRef, img.url, 'data_url');
+                        const storageRef = ref(storage, `images/${user.uid}/${updated.id}/${img.id}_${seoFileName}`);
+                        const uploadPromise = uploadString(storageRef, opt.base64, 'data_url');
                         let timeoutId: NodeJS.Timeout;
                         const timeoutPromise = new Promise<never>((_, reject) => {
                           timeoutId = setTimeout(() => reject(new Error("Upload timed out")), 120000);
                         });
                         await Promise.race([uploadPromise, timeoutPromise]).finally(() => clearTimeout(timeoutId));
                         const downloadURL = await getDownloadURL(storageRef);
-                        processedImages[i] = { ...img, url: downloadURL };
+                        processedImages[i] = {
+                          ...img,
+                          url: downloadURL,
+                          name: seoFileName,
+                          alt: img.alt || imgMeta.alt,
+                          caption: img.caption || imgMeta.caption,
+                          description: img.description || imgMeta.description,
+                          tags: img.tags?.length ? img.tags : imgMeta.tags,
+                          seoFileName,
+                          optimized: opt.wasOptimized,
+                          originalSizeKB: opt.originalSizeKB,
+                          optimizedSizeKB: opt.optimizedSizeKB,
+                          mimeType: opt.mimeType,
+                        };
                       }
                     } catch (err) {
                       console.error("Failed to upload legacy base64 image:", err);
                     }
                   }
                 }
-                updated.uploadedImages = processedImages;
-
                 // Check for base64 image suggestions and upload them
                 const processedSuggestions = [...(updated.imageSuggestions || [])];
                 for (let i = 0; i < processedSuggestions.length; i++) {
@@ -900,9 +943,19 @@ export default function App() {
                   if (suggestion.url && suggestion.url.startsWith('data:image')) {
                     try {
                       const imageId = crypto.randomUUID();
+                      const opt = await optimizeBase64Image(suggestion.url, settings.imageOptimization, true);
+                      const imgMeta = await generateAutoImageMetadata(
+                        {
+                          base64: opt.base64,
+                          mimeType: opt.mimeType,
+                          articleTitle: activeV?.title || "Kenyan Education Update",
+                          articleTopic: suggestion.description || activeV?.title || "Kenyan Education Update",
+                          seoKeywords: activeV?.seoKeywords,
+                        },
+                        settings.apiOptimizationSettings
+                      );
+                      const seoFileName = slugifySeoFileName(imgMeta.seoFileName || `ai-${imageId.slice(0, 6)}`, opt.mimeType);
                       if (targetSite) {
-                        const { base64: optimizedBase64, mimeType } = await optimizeBase64Image(suggestion.url, settings.imageOptimization);
-                        
                         const res = await fetch("/api/wp-upload", {
                           method: "POST",
                           headers: { "Content-Type": "application/json" },
@@ -910,12 +963,14 @@ export default function App() {
                             wpUrl: targetSite.wpUrl,
                             username: targetSite.username,
                             password: targetSite.appPassword,
-                            fileData: optimizedBase64,
-                            fileName: `ai_${imageId}.${mimeType.split('/')[1] || 'png'}`,
-                            mimeType: mimeType,
-                            alt_text: activeV?.title || "Untitled Image",
-                            caption: activeV?.title || "Untitled Image",
-                            description: activeV?.title || "Untitled Image"
+                            fileData: opt.base64,
+                            fileName: seoFileName,
+                            mimeType: opt.mimeType,
+                            title: imgMeta.alt,
+                            alt_text: imgMeta.alt,
+                            caption: imgMeta.caption,
+                            description: imgMeta.description,
+                            tags: imgMeta.tags,
                           })
                         });
                         const data = await res.json();
@@ -923,8 +978,8 @@ export default function App() {
                         processedSuggestions[i] = { ...suggestion, url: data.url };
                       } else {
                         // Fallback to Firebase
-                        const storageRef = ref(storage, `images/${user.uid}/${updated.id}/ai_${imageId}.png`);
-                        const uploadPromise = uploadString(storageRef, suggestion.url, 'data_url');
+                        const storageRef = ref(storage, `images/${user.uid}/${updated.id}/${seoFileName}`);
+                        const uploadPromise = uploadString(storageRef, opt.base64, 'data_url');
                         let timeoutId: NodeJS.Timeout;
                         const timeoutPromise = new Promise<never>((_, reject) => {
                           timeoutId = setTimeout(() => reject(new Error("Upload timed out")), 120000);
@@ -938,34 +993,39 @@ export default function App() {
                     }
                   }
                 }
-                updated.imageSuggestions = processedSuggestions;
 
-                // Update Draft
-                
+                const draftToSave: ArticleDraft = {
+                  ...updated,
+                  wpPostId: updated.wpPostId != null ? String(updated.wpPostId) : updated.wpPostId,
+                  uploadedImages: processedImages,
+                  imageSuggestions: processedSuggestions,
+                };
+
                 // Optimistically update local state so UI reflects changes (like publish URLs)
-                setEditingDraft(updated);
+                setEditingDraft(draftToSave);
                 
-                const newDrafts = drafts.map(d => d.id === updated.id ? updated : d);
-                if (!drafts.find(d => d.id === updated.id)) {
-                  newDrafts.push(updated);
-                }
-                setDrafts(newDrafts);
-
-                saveDraftsLocally(user.uid, newDrafts);
+                setDrafts(prev => {
+                  const exists = prev.some(d => d.id === draftToSave.id);
+                  const nextDrafts = exists
+                    ? prev.map(d => d.id === draftToSave.id ? draftToSave : d)
+                    : [...prev, draftToSave];
+                  saveDraftsLocally(user.uid, nextDrafts);
+                  return nextDrafts;
+                });
 
                 // Sync to Firestore
                 try {
-                  const draftRef = doc(db, "drafts", updated.id);
+                  const draftRef = doc(db, "drafts", draftToSave.id);
                   await setDoc(draftRef, sanitizeForFirestore({
-                    ...updated,
+                    ...draftToSave,
                     userId: user.uid
                   }));
                 } catch (error) {
                   console.error("Failed to sync draft to Firestore", error);
-                  handleFirestoreError(error, OperationType.WRITE, `drafts/${updated.id}`);
+                  handleFirestoreError(error, OperationType.WRITE, `drafts/${draftToSave.id}`);
                 }
                 
-                await logActivity("draft_save", `Saved draft: ${updated.id}`);
+                await logActivity("draft_save", `Saved draft: ${draftToSave.id}`);
               } catch (error) {
                 console.error("Failed to process draft save", error);
               }

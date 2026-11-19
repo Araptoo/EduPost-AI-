@@ -13,9 +13,11 @@ async function startServer() {
   app.use(express.json({ limit: "200mb" }));
   app.use(express.urlencoded({ limit: "200mb", extended: true }));
 
-  // Request logger
+  // Request logger (API routes only to avoid noisy asset/module logs)
   app.use((req, res, next) => {
-    console.log(`${new Date().toISOString()} - ${req.method} ${req.url}`);
+    if (req.url.startsWith("/api/")) {
+      console.log(`${new Date().toISOString()} - ${req.method} ${req.url}`);
+    }
     next();
   });
 
@@ -69,25 +71,145 @@ async function startServer() {
     }
   });
 
+  app.post("/api/wp-test", async (req, res) => {
+    const { wpUrl, username, password } = req.body;
+    if (!wpUrl || !username || !password) {
+      return res.status(400).json({ error: "Missing WordPress URL, username, or Application Password." });
+    }
+
+    try {
+      const cleanUrl = String(wpUrl).trim().replace(/\/$/, "");
+      const cleanUser = String(username).trim();
+      const cleanPass = String(password).trim();
+      const auth = Buffer.from(`${cleanUser}:${cleanPass}`).toString("base64");
+
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
+      const wpRes = await fetch(`${cleanUrl}/wp-json/wp/v2/users/me?context=edit`, {
+        headers: {
+          Authorization: `Basic ${auth}`,
+          "Content-Type": "application/json",
+        },
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+
+      const data = await wpRes.json().catch(() => ({}));
+      if (!wpRes.ok) {
+        let msg = data?.message || `HTTP ${wpRes.status} ${wpRes.statusText}`;
+        if (wpRes.status === 401) {
+          msg = `Authentication failed (${data?.code || 401}): ${msg}. Ensure you are using a WordPress Application Password and that your server/plugins do not strip the Authorization header.`;
+        }
+        return res.status(wpRes.status).json({ success: false, error: msg });
+      }
+
+      const roles: string[] = Array.isArray(data.roles) ? data.roles : [];
+      const caps = data.capabilities || {};
+      return res.json({
+        success: true,
+        user: {
+          id: data.id,
+          name: data.name,
+          slug: data.slug,
+          roles,
+          capabilities: {
+            editPosts: Boolean(caps.edit_posts),
+            publishPosts: Boolean(caps.publish_posts),
+            uploadFiles: Boolean(caps.upload_files),
+            manageCategories: Boolean(caps.manage_categories),
+          },
+        },
+      });
+    } catch (error: any) {
+      let msg = error?.message || "Connection test failed";
+      if (msg.toLowerCase().includes("fetch failed") || error?.name === "TypeError") {
+        msg = "WordPress server is unreachable. Verify the URL and ensure the site is online.";
+      }
+      return res.status(500).json({ success: false, error: msg });
+    }
+  });
+
   app.post("/api/publish", async (req, res) => {
     console.log("POST /api/publish - Request received");
-    const { wpUrl, username, password, title, content, status, tags, categories, excerpt, wpPostId, featuredImageUrl } = req.body;
+    const { wpUrl, username, password, title, content, status, tags, categories, excerpt, wpPostId, featuredImageUrl, slug, seoTitle, faqs } = req.body;
     
     if (!wpUrl || !username || !password) {
-      console.error("POST /api/publish - Missing credentials");
+      console.warn("POST /api/publish - Missing credentials");
       return res.status(400).json({ error: "Missing WordPress credentials" });
     }
 
     try {
-      const cleanUrl = wpUrl.replace(/\/$/, "");
-      const auth = Buffer.from(`${username}:${password}`).toString("base64");
+      const cleanUrl = String(wpUrl).trim().replace(/\/$/, "");
+      const cleanUser = String(username).trim();
+      const cleanPass = String(password).trim();
+      const auth = Buffer.from(`${cleanUser}:${cleanPass}`).toString("base64");
       const headers = {
         "Content-Type": "application/json",
         Authorization: `Basic ${auth}`,
       };
 
+      // Preflight: verify WP auth and inspect user capabilities to give accurate diagnostics and avoid permission error spam
+      let canManageCategories = true;
+      let canCreateTags = true;
+      let canUploadFiles = true;
+      let detectedRoles: string[] = [];
+
+      try {
+        const meController = new AbortController();
+        const meTimeout = setTimeout(() => meController.abort(), 15000);
+        const meRes = await fetch(`${cleanUrl}/wp-json/wp/v2/users/me?context=edit`, {
+          headers,
+          signal: meController.signal,
+        });
+        clearTimeout(meTimeout);
+
+        if (meRes.status === 401) {
+          const meErr = await meRes.json().catch(() => ({}));
+          const err: any = new Error(
+            `WordPress authentication failed for "${cleanUser}" (${meErr?.message || "Not logged in"}). Make sure you are using a valid WordPress Application Password and that your server/security plugin does not strip the Authorization header.`
+          );
+          err.statusCode = 401;
+          throw err;
+        }
+
+        if (meRes.ok) {
+          const meData: any = await meRes.json().catch(() => ({}));
+          detectedRoles = Array.isArray(meData.roles) ? meData.roles : [];
+          const caps = meData.capabilities || {};
+          if (Object.keys(caps).length > 0) {
+            if (!caps.edit_posts) {
+              const err: any = new Error(
+                `WordPress user "${cleanUser}" (role: ${detectedRoles.join(", ") || "unknown"}) does not have permission to create or edit posts. Upgrade the user role to Author, Editor, or Administrator in WordPress.`
+              );
+              err.statusCode = 403;
+              throw err;
+            }
+            if ((status === "publish" || req.body.scheduledAt) && !caps.publish_posts) {
+              const err: any = new Error(
+                `WordPress user "${cleanUser}" (role: ${detectedRoles.join(", ") || "contributor"}) cannot publish posts directly. Save as Draft or upgrade the user role to Author, Editor, or Administrator.`
+              );
+              err.statusCode = 403;
+              throw err;
+            }
+            canManageCategories = Boolean(caps.manage_categories);
+            canCreateTags = Boolean(caps.manage_categories || caps.manage_post_tags || caps.edit_posts);
+            canUploadFiles = Boolean(caps.upload_files);
+          }
+        }
+      } catch (preflightErr: any) {
+        if (preflightErr?.statusCode) {
+          throw preflightErr;
+        }
+        // If /users/me timed out or was blocked specifically, proceed with publish attempt
+        console.log("WP preflight check skipped:", preflightErr?.message || preflightErr);
+      }
+
       // Helper to upload media
       const uploadMedia = async (imageUrl: string, postTitle?: string) => {
+        if (!canUploadFiles) {
+          console.log(`Skipping featured media upload: WP user "${cleanUser}" (role: ${detectedRoles.join(", ") || "restricted"}) lacks upload_files capability.`);
+          return null;
+        }
         try {
           // If the image is already on this WordPress site, try to find its ID to avoid duplicates
           if (imageUrl.startsWith(cleanUrl)) {
@@ -186,12 +308,30 @@ async function startServer() {
             
             return mediaData.id;
           }
-          console.error("WP Media Upload Failed:", mediaData);
+          console.warn(`WP Media Upload skipped (${uploadRes.status}): ${mediaData?.message || uploadRes.statusText}`);
           return null;
-        } catch (e) {
-          console.error("Error uploading media to WP:", e);
+        } catch (e: any) {
+          console.warn("Error uploading media to WP:", e?.message || e);
           return null;
         }
+      };
+
+      const decodeHtmlEntities = (str: string) =>
+        String(str || "")
+          .replace(/&#0*38;|&amp;/gi, "&")
+          .replace(/&#0*39;|&apos;/gi, "'")
+          .replace(/&quot;/gi, '"')
+          .replace(/&lt;/gi, "<")
+          .replace(/&gt;/gi, ">")
+          .trim();
+
+      const termsMatchName = (wpName: string, targetName: string) =>
+        decodeHtmlEntities(wpName).toLowerCase() === decodeHtmlEntities(targetName).toLowerCase();
+
+      const noCacheHeaders = {
+        ...headers,
+        "Cache-Control": "no-cache, no-store",
+        Pragma: "no-cache",
       };
 
       // Helper to get or create a term (category or tag)
@@ -199,27 +339,33 @@ async function startServer() {
         if (!name || typeof name !== "string" || name.trim() === "") return null;
         const termName = name.trim();
         const slug = termName.toLowerCase()
+          .replace(/&/g, " ")
+          .replace(/[^a-z0-9\s-]/g, '')
+          .trim()
+          .replace(/\s+/g, '-');
+        const compactSlug = termName.toLowerCase()
           .replace(/[^a-z0-9\s-]/g, '')
           .trim()
           .replace(/\s+/g, '-');
         
         const verifyTermId = async (tax: "categories" | "tags", id: number) => {
           try {
-            const checkRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${tax}/${id}`, { headers });
+            const checkRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${tax}/${id}`, { headers: noCacheHeaders });
             return checkRes.ok;
-          } catch (e) {
+          } catch {
             return false;
           }
         };
         
         try {
-          // 1. Prioritize and try exact match slug search first
-          if (slug) {
+          // 1. Prioritize exact slug match first
+          const candidateSlugs = Array.from(new Set([slug, compactSlug].filter(Boolean)));
+          for (const candidateSlug of candidateSlugs) {
             try {
               const controllerSlug = new AbortController();
               const timeoutSlug = setTimeout(() => controllerSlug.abort(), 15000);
-              const slugRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}?slug=${encodeURIComponent(slug)}`, {
-                headers,
+              const slugRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}?slug=${encodeURIComponent(candidateSlug)}`, {
+                headers: noCacheHeaders,
                 signal: controllerSlug.signal
               });
               clearTimeout(timeoutSlug);
@@ -227,24 +373,24 @@ async function startServer() {
               if (slugRes.ok) {
                 const slugTerms = await slugRes.json();
                 if (Array.isArray(slugTerms) && slugTerms.length > 0) {
-                  const exactMatch = slugTerms.find((t: any) => t.slug === slug || t.name.toLowerCase() === termName.toLowerCase());
+                  const exactMatch = slugTerms.find((t: any) => t.slug === candidateSlug || termsMatchName(t.name, termName));
                   if (exactMatch) {
-                    console.log(`Found existing term using slug "${slug}" with ID: ${exactMatch.id}`);
+                    console.log(`Resolved existing ${taxonomy} term via slug "${candidateSlug}" (ID: ${exactMatch.id}).`);
                     return exactMatch.id;
                   }
                 }
               }
-            } catch (slugErr) {
-              console.warn(`Slug search failed for "${termName}" in ${taxonomy}:`, slugErr);
+            } catch (slugErr: any) {
+              console.warn(`Slug lookup notice for "${termName}" in ${taxonomy}:`, slugErr?.message || slugErr);
             }
           }
 
-          // 2. Fallback to fuzzy text search
+          // 2. Fallback to text search with per_page=100 and HTML-entity normalization
           try {
             const controller1 = new AbortController();
             const timeout1 = setTimeout(() => controller1.abort(), 30000);
-            const searchRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}?search=${encodeURIComponent(termName)}`, { 
-              headers,
+            const searchRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}?search=${encodeURIComponent(termName)}&per_page=100`, { 
+              headers: noCacheHeaders,
               signal: controller1.signal
             });
             clearTimeout(timeout1);
@@ -252,16 +398,27 @@ async function startServer() {
             if (searchRes.ok) {
               const existingTerms: any = await searchRes.json();
               if (Array.isArray(existingTerms)) {
-                const exactMatch = existingTerms.find(t => t.name.toLowerCase() === termName.toLowerCase());
-                if (exactMatch) return exactMatch.id;
+                const exactMatch = existingTerms.find((t: any) => termsMatchName(t.name, termName));
+                if (exactMatch) {
+                  console.log(`Resolved existing ${taxonomy} term "${termName}" via search (ID: ${exactMatch.id}).`);
+                  return exactMatch.id;
+                }
               }
             }
-          } catch (searchErr) {
-            console.warn(`Search failed for "${termName}" in ${taxonomy}:`, searchErr);
+          } catch (searchErr: any) {
+            console.warn(`Search lookup notice for "${termName}" in ${taxonomy}:`, searchErr?.message || searchErr);
           }
 
-          // 3. Attempt creation if both search strategies yielded nothing
-          console.log(`Term "${termName}" not found in ${taxonomy}, attempting to create...`);
+          // 3. Attempt creation only if user has capability for this taxonomy
+          if (taxonomy === "categories" && !canManageCategories) {
+            console.log(`Skipping creation of category "${termName}": WP user lacks manage_categories capability.`);
+            return null;
+          }
+          if (taxonomy === "tags" && !canCreateTags) {
+            return null;
+          }
+
+          console.log(`Creating ${taxonomy} term "${termName}"...`);
           const controller2 = new AbortController();
           const timeout2 = setTimeout(() => controller2.abort(), 30000);
           const createRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}`, {
@@ -277,55 +434,57 @@ async function startServer() {
             return newTerm.id;
           } else {
             const errData = await createRes.json().catch(() => ({}));
+
+            // Stop retrying term creation for this taxonomy on permission restriction
+            if (createRes.status === 401 || createRes.status === 403 || errData?.code === "rest_cannot_create") {
+              if (taxonomy === "categories") canManageCategories = false;
+              if (taxonomy === "tags") canCreateTags = false;
+              console.log(`Skipping ${taxonomy} creation ("${termName}"): ${errData?.message || createRes.statusText}`);
+              return null;
+            }
             
-            // Check if term already exists error
+            // Handle existing term response (e.g., stale REST GET cache or cross-taxonomy conflict)
             if (errData && (errData.code === 'term_exists' || errData.message?.includes("already exists"))) {
-              // Exact term_id sometimes directly returned in data properties
-              const termIdFromError = errData.term_id || errData.data?.term_id;
-              if (termIdFromError) {
-                const isCorrectTax = await verifyTermId(taxonomy, Number(termIdFromError));
+              const existingTermId = errData.term_id || errData.data?.term_id;
+              if (existingTermId) {
+                const isCorrectTax = await verifyTermId(taxonomy, Number(existingTermId));
                 if (isCorrectTax) {
-                  console.log(`Found existing term "${termName}" ID ${termIdFromError} directly from error data (verified for ${taxonomy}).`);
-                  return termIdFromError;
+                  console.log(`Resolved existing ${taxonomy} term "${termName}" (ID: ${existingTermId}).`);
+                  return existingTermId;
                 } else {
-                  console.warn(`Term ID ${termIdFromError} from conflict error does NOT belong to ${taxonomy}. It probably belongs to another taxonomy.`);
+                  console.log(`Existing term ID ${existingTermId} belongs to a different taxonomy; checking ${taxonomy} separately.`);
                 }
               }
 
-              console.log(`Term "${termName}" creation failed because it already exists, checking via deeper slug & search...`);
-              
               // Try slug recheck
               try {
-                const slugRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}?slug=${encodeURIComponent(slug)}`, { headers });
+                const slugRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}?slug=${encodeURIComponent(slug)}`, { headers: noCacheHeaders });
                 if (slugRes.ok) {
                   const slugTerms: any = await slugRes.json();
                   if (Array.isArray(slugTerms) && slugTerms.length > 0) {
-                    console.log(`Found existing term "${termName}" via slug after conflict check with ID: ${slugTerms[0].id}`);
+                    console.log(`Resolved existing ${taxonomy} term "${termName}" via slug lookup (ID: ${slugTerms[0].id}).`);
                     return slugTerms[0].id;
                   }
                 }
-              } catch (e) {}
+              } catch {}
 
-              // Try searching all as last-ditch effort to find any partial/exact match
+              // Try searching all matching terms
               try {
-                const searchRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}?search=${encodeURIComponent(termName)}&per_page=100`, { headers });
+                const searchRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}?search=${encodeURIComponent(termName)}&per_page=100`, { headers: noCacheHeaders });
                 if (searchRes.ok) {
                   const existingTerms: any = await searchRes.json();
                   if (Array.isArray(existingTerms)) {
-                    const exactMatch = existingTerms.find((t: any) => t.name.toLowerCase() === termName.toLowerCase());
+                    const exactMatch = existingTerms.find((t: any) => termsMatchName(t.name, termName));
                     if (exactMatch) {
-                      console.log(`Found existing term "${termName}" with ID: ${exactMatch.id} after final conflict search`);
+                      console.log(`Resolved existing ${taxonomy} term "${termName}" via search lookup (ID: ${exactMatch.id}).`);
                       return exactMatch.id;
                     }
                   }
                 }
-              } catch (e) {}
+              } catch {}
 
-              // If we reached here, the term exists in WP database but DOES NOT exist under this requested taxonomy.
-              // This is a cross-taxonomy slug/name conflict!
-              // Let's create it with a unique slug suffix to bypass WordPress's unique slug/name constraint.
+              // Term exists in WP database under a different taxonomy; create with unique taxonomy slug suffix
               const uniqueSlug = `${slug}-${taxonomy === "categories" ? "cat" : "tag"}`;
-              console.log(`Bypassing cross-taxonomy conflict for "${termName}". Creating with unique slug "${uniqueSlug}" under ${taxonomy}...`);
               try {
                 const retryCreateRes = await fetch(`${cleanUrl}/wp-json/wp/v2/${taxonomy}`, {
                   method: "POST",
@@ -334,22 +493,22 @@ async function startServer() {
                 });
                 if (retryCreateRes.ok) {
                   const retryNewTerm = await retryCreateRes.json();
-                  console.log(`Successfully created term "${termName}" with unique slug under ${taxonomy}. ID: ${retryNewTerm.id}`);
+                  console.log(`Created ${taxonomy} term "${termName}" with unique slug "${uniqueSlug}" (ID: ${retryNewTerm.id}).`);
                   return retryNewTerm.id;
                 } else {
                   const retryErr = await retryCreateRes.json().catch(() => ({}));
-                  console.warn(`Failed unique-slug retry to create ${taxonomy} "${termName}":`, retryErr.message || retryCreateRes.statusText);
+                  console.log(`Skipped ${taxonomy} term "${termName}" (${uniqueSlug}):`, retryErr.message || retryCreateRes.statusText);
                 }
-              } catch (retryErr) {
-                console.error(`Error during unique-slug retry for "${termName}":`, retryErr);
+              } catch (retryErr: any) {
+                console.log(`Could not resolve unique-slug retry for "${termName}":`, retryErr?.message || retryErr);
               }
             }
-            console.warn(`Failed to create ${taxonomy} "${termName}":`, errData.message || createRes.statusText);
+            console.log(`Could not create ${taxonomy} "${termName}":`, errData.message || createRes.statusText);
           }
           
           return null;
-        } catch (e) {
-          console.error(`Error handling term "${termName}" in ${taxonomy}:`, e);
+        } catch (e: any) {
+          console.warn(`Taxonomy term lookup warning for "${termName}" in ${taxonomy}:`, e?.message || e);
           return null;
         }
       };
@@ -386,6 +545,26 @@ async function startServer() {
         cleanContent = cleanContent.replace(/<\/body>/gi, "");
       }
 
+      // Append FAQPage JSON-LD script if valid FAQs were provided and not already present
+      if (cleanContent && Array.isArray(faqs) && faqs.length > 0 && !cleanContent.includes('"@type":"FAQPage"') && !cleanContent.includes('"@type": "FAQPage"')) {
+        const validFaqs = faqs.filter((f: any) => f?.question && f?.answer);
+        if (validFaqs.length > 0) {
+          const faqJsonLd = {
+            "@context": "https://schema.org",
+            "@type": "FAQPage",
+            mainEntity: validFaqs.map((f: any) => ({
+              "@type": "Question",
+              name: String(f.question).trim(),
+              acceptedAnswer: {
+                "@type": "Answer",
+                text: String(f.answer).trim(),
+              },
+            })),
+          };
+          cleanContent = `${cleanContent}\n\n<script type="application/ld+json">\n${JSON.stringify(faqJsonLd, null, 2)}\n</script>`;
+        }
+      }
+
       const postData: any = {
         title,
         content: cleanContent,
@@ -394,6 +573,27 @@ async function startServer() {
         categories: categoryIds,
         tags: tagIds,
       };
+
+      if (slug && typeof slug === "string" && slug.trim()) {
+        postData.slug = slug
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, "-")
+          .replace(/^-+|-+$/g, "");
+      }
+
+      if (seoTitle || excerpt) {
+        const seoMeta: Record<string, string> = {};
+        if (seoTitle) {
+          seoMeta._yoast_wpseo_title = String(seoTitle);
+          seoMeta.rank_math_title = String(seoTitle);
+        }
+        if (excerpt) {
+          seoMeta._yoast_wpseo_metadesc = String(excerpt);
+          seoMeta.rank_math_description = String(excerpt);
+        }
+        postData.meta = seoMeta;
+      }
 
       if (featuredMediaId) {
         postData.featured_media = featuredMediaId;
@@ -418,6 +618,22 @@ async function startServer() {
       clearTimeout(timeoutId);
 
       let data = await wpRes.json();
+
+      // If WP rejects unregistered custom SEO meta keys, strip meta and retry cleanly
+      if (!wpRes.ok && postData.meta && (wpRes.status === 400 || wpRes.status === 403 || String(data?.message || "").toLowerCase().includes("meta"))) {
+        console.warn(`[WP] SEO meta rejected (${data?.message}), retrying without meta payload...`);
+        delete postData.meta;
+        const retryMetaController = new AbortController();
+        const retryMetaTimeout = setTimeout(() => retryMetaController.abort(), 120000);
+        wpRes = await fetch(url, {
+          method,
+          headers,
+          signal: retryMetaController.signal,
+          body: JSON.stringify(postData),
+        });
+        clearTimeout(retryMetaTimeout);
+        data = await wpRes.json();
+      }
       
       // Handle the specific "not allowed to assign terms" error
       if (!wpRes.ok && data.message && (
@@ -444,8 +660,15 @@ async function startServer() {
       }
 
       if (!wpRes.ok) {
-        console.error("WP API Error Response:", data);
-        throw new Error(data.message || `Failed to ${method === "PUT" ? "update" : "publish"} to WordPress`);
+        console.warn(`WP API Error (${wpRes.status}): ${data?.code || "unknown"} - ${data?.message || wpRes.statusText}`);
+        let message = data?.message || `Failed to ${method === "PUT" ? "update" : "publish"} to WordPress`;
+        if (wpRes.status === 401 || wpRes.status === 403) {
+          const roleNote = detectedRoles.length > 0 ? ` Detected role: ${detectedRoles.join(", ")}.` : "";
+          message = `${message}.${roleNote} Ensure the WordPress account uses a valid Application Password and has Author, Editor, or Administrator permissions.`;
+        }
+        const err: any = new Error(message);
+        err.statusCode = wpRes.status;
+        throw err;
       }
 
       // Social Media Sharing
@@ -486,26 +709,29 @@ async function startServer() {
         }
       }
 
-      res.json({ success: true, postUrl: data.link, wpPostId: data.id });
+      res.json({ success: true, postUrl: data.link, wpPostId: data.id != null ? String(data.id) : null });
     } catch (error: any) {
-      console.error("WP Publish Error:", error);
+      console.warn("WP Publish Error:", error?.message || error);
       let errorMessage = error.message || "Internal server error";
       if (errorMessage.toLowerCase().includes("fetch failed") || error.name === "TypeError") {
         errorMessage = "WordPress server is unreachable. Please verify your WordPress URL and ensure your site is online.";
       }
-      res.status(500).json({ error: errorMessage });
+      const statusCode = error?.statusCode && error.statusCode >= 400 && error.statusCode < 600 ? error.statusCode : 500;
+      res.status(statusCode).json({ error: errorMessage });
     }
   });
 
   app.post("/api/wp-upload", async (req, res) => {
-    const { wpUrl, username, password, fileData, fileName, mimeType, alt_text, caption, description } = req.body;
+    const { wpUrl, username, password, fileData, fileName, mimeType, alt_text, caption, description, tags, title } = req.body;
     if (!wpUrl || !username || !password || !fileData) {
       return res.status(400).json({ error: "Missing required fields" });
     }
 
     try {
-      const cleanUrl = wpUrl.replace(/\/$/, "");
-      const auth = Buffer.from(`${username}:${password}`).toString("base64");
+      const cleanUrl = String(wpUrl).trim().replace(/\/$/, "");
+      const cleanUser = String(username).trim();
+      const cleanPass = String(password).trim();
+      const auth = Buffer.from(`${cleanUser}:${cleanPass}`).toString("base64");
       
       let base64Data = fileData;
       let finalMimeType = mimeType || "application/octet-stream";
@@ -554,15 +780,29 @@ async function startServer() {
       }
       
       if (!uploadRes.ok) {
-        throw new Error(data.message || "Failed to upload to WordPress");
+        let errMsg = data?.message || "Failed to upload to WordPress";
+        if (uploadRes.status === 401 || uploadRes.status === 403) {
+          errMsg = `${errMsg} (HTTP ${uploadRes.status}). Check that "${cleanUser}" uses a valid WordPress Application Password, has the Author/Editor/Administrator role (upload_files capability), and that REST API Basic Auth is not blocked.`;
+        }
+        const err: any = new Error(errMsg);
+        err.statusCode = uploadRes.status;
+        throw err;
       }
 
-      // Update media details if provided
-      if (alt_text || caption || description) {
+      // Update media details (title, alt_text, caption, description + tags) if provided
+      const tagList = Array.isArray(tags) ? tags.map((t: any) => String(t).trim()).filter(Boolean) : [];
+      const tagSuffix = tagList.length > 0 ? `Tags: ${tagList.join(", ")}` : "";
+      const fullDescription = description
+        ? (tagSuffix && !String(description).toLowerCase().includes("tags:") ? `${description}\n\n${tagSuffix}` : description)
+        : tagSuffix;
+
+      if (title || alt_text || caption || fullDescription) {
         const updateData: any = {};
+        if (title) updateData.title = title;
+        else if (alt_text) updateData.title = alt_text;
         if (alt_text) updateData.alt_text = alt_text;
         if (caption) updateData.caption = caption;
-        if (description) updateData.description = description;
+        if (fullDescription) updateData.description = fullDescription;
 
         const updateController = new AbortController();
         const updateTimeoutId = setTimeout(() => updateController.abort(), 60000);
@@ -575,19 +815,20 @@ async function startServer() {
             "Content-Type": "application/json",
           },
           body: JSON.stringify(updateData),
-        }).catch(err => console.error("Failed to update media details:", err));
+        }).catch(err => console.warn("Failed to update media details:", err?.message || err));
         
         clearTimeout(updateTimeoutId);
       }
 
       res.json({ url: data.source_url, id: data.id });
     } catch (error: any) {
-      console.error("WP Upload Error:", error);
+      console.warn("WP Upload Error:", error?.message || error);
       let errorMessage = error.message || "Failed to upload image to WordPress";
       if (errorMessage.toLowerCase().includes("fetch failed") || error.name === "TypeError") {
         errorMessage = "WordPress server is unreachable. Please verify your WordPress URL and ensure your site is online.";
       }
-      res.status(500).json({ error: errorMessage });
+      const statusCode = error?.statusCode && error.statusCode >= 400 && error.statusCode < 600 ? error.statusCode : 500;
+      res.status(statusCode).json({ error: errorMessage });
     }
   });
 
@@ -691,15 +932,21 @@ async function startServer() {
 
   app.post("/api/media", async (req, res) => {
     const { wpUrl, username, password } = req.body;
+    if (!wpUrl || !username || !password) {
+      return res.status(400).json({ error: "Missing WordPress credentials" });
+    }
     try {
-      const cleanUrl = wpUrl.replace(/\/$/, "");
-      const auth = Buffer.from(`${username}:${password}`).toString("base64");
+      const cleanUrl = String(wpUrl).trim().replace(/\/$/, "");
+      const auth = Buffer.from(`${String(username).trim()}:${String(password).trim()}`).toString("base64");
       const response = await fetch(`${cleanUrl}/wp-json/wp/v2/media?per_page=50`, {
         headers: {
           "Authorization": `Basic ${auth}`,
         },
       });
-      const data = await response.json();
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        return res.status(response.status).json({ error: data?.message || `WordPress media fetch failed (HTTP ${response.status})` });
+      }
       res.json(data);
     } catch (err: any) {
       let errorMessage = err.message || "Failed to fetch media from WordPress";
@@ -742,13 +989,26 @@ async function startServer() {
       return res.status(400).json({ error: "No AI provider specified." });
     }
 
-    let modelName = requestedModel || (provider.models?.[0] || "gemini-3.8-flash");
+    let modelName = requestedModel || (provider.models?.[0] || "gemini-4-hydrogen");
     if (provider.type === "gemini") {
-      // Normalize deprecated or preview model aliases to standard Gemini 3 models
-      if (modelName === "gemini-3-flash-preview" || modelName === "default" || modelName === "gemini-flash") {
-        modelName = "gemini-3.8-flash";
-      } else if (modelName === "gemini-3.1-pro-preview") {
-        modelName = "gemini-3.8-flash";
+      // Normalize legacy, preview, or deprecated model aliases to valid Gemini models
+      const deprecatedOrAliasModels = new Set([
+        "default",
+        "gemini-flash",
+        "gemini-pro",
+        "gemini-1.5-flash",
+        "gemini-1.5-pro",
+        "gemini-2.0-flash",
+        "gemini-2.0-pro",
+        "gemini-2.0-flash-thinking",
+        "gemini-3-flash-preview",
+        "gemini-3.1-pro-preview",
+        "gemini-3.8-flash",
+      ]);
+      if (deprecatedOrAliasModels.has(modelName)) {
+        modelName = "gemini-4-hydrogen";
+      } else if (modelName === "gemini-2.5-flash-image" || modelName === "gemini-flash-image") {
+        modelName = "gemini-3.1-flash-lite-image";
       }
     }
     console.log(`AI API: Using model ${modelName}`);
@@ -784,14 +1044,52 @@ async function startServer() {
           formattedContents = [{ role: "user", parts: [{ text: JSON.stringify(contents) }] }];
         }
 
+        let sanitizedConfig = config ? { ...config } : undefined;
+        if (sanitizedConfig) {
+          if (modelName.startsWith("gemini-4-")) {
+            delete sanitizedConfig.temperature;
+            delete sanitizedConfig.topP;
+            delete sanitizedConfig.topK;
+            delete sanitizedConfig.candidateCount;
+          }
+          // Gemini 3/4 models count thinking tokens toward maxOutputTokens; remove tiny caps that starve output
+          if (typeof sanitizedConfig.maxOutputTokens === "number" && sanitizedConfig.maxOutputTokens < 2048) {
+            delete sanitizedConfig.maxOutputTokens;
+          }
+        }
+
         const response = await genAI.models.generateContent({
           model: modelName,
           contents: formattedContents,
-          config: config
+          config: sanitizedConfig
         });
 
+        const parts = response.candidates?.[0]?.content?.parts;
+        const hasInlineData = Array.isArray(parts) && parts.some((p: any) => Boolean(p?.inlineData?.data));
+
+        let responseText = "";
+        if (!hasInlineData) {
+          responseText = response.text || "";
+        }
+        if (!responseText && Array.isArray(parts)) {
+          responseText = parts
+            .filter((p: any) => typeof p?.text === "string" && !p?.thought)
+            .map((p: any) => p.text)
+            .join("")
+            .trim();
+        }
+
+        if (!responseText && !hasInlineData) {
+          const finishReason = response.candidates?.[0]?.finishReason;
+          console.warn(`AI API: Empty response from ${modelName}. Finish reason: ${finishReason || "unknown"}`);
+          return res.status(502).json({
+            error: `AI returned an empty response${finishReason ? ` (reason: ${finishReason})` : ""}. Please try again.`,
+          });
+        }
+
         return res.json({
-          text: response.text || "",
+          text: responseText,
+          candidates: hasInlineData ? (response.candidates || []) : [],
           usage: {
             promptTokens: response.usageMetadata?.promptTokenCount || 0,
             candidatesTokens: response.usageMetadata?.candidatesTokenCount || 0,
@@ -812,7 +1110,8 @@ async function startServer() {
           },
           body: JSON.stringify({
             model: modelName,
-            max_tokens: config?.maxOutputTokens || 2048,
+            max_tokens: config?.maxOutputTokens || 4096,
+            ...(config?.systemInstruction ? { system: config.systemInstruction } : {}),
             messages: [{ role: "user", content: typeof contents === "string" ? contents : JSON.stringify(contents) }],
             temperature: config?.temperature || 0.7,
           })
@@ -841,6 +1140,11 @@ async function startServer() {
         
         if (!provider.apiKey) throw new Error(`${provider.name} API key is missing.`);
 
+        const messagesPayload = [
+          ...(config?.systemInstruction ? [{ role: "system", content: config.systemInstruction }] : []),
+          { role: "user", content: typeof contents === "string" ? contents : JSON.stringify(contents) }
+        ];
+
         const response = await fetch(`${baseUrl}/chat/completions`, {
           method: "POST",
           headers: {
@@ -850,9 +1154,9 @@ async function startServer() {
           },
           body: JSON.stringify({
             model: modelName,
-            messages: [{ role: "user", content: typeof contents === "string" ? contents : JSON.stringify(contents) }],
+            messages: messagesPayload,
             ...(config?.responseMimeType === "application/json" ? { response_format: { type: "json_object" } } : {}),
-            max_tokens: config?.maxOutputTokens || 2000,
+            max_tokens: config?.maxOutputTokens || 4096,
             temperature: config?.temperature || 0.7,
           })
         });
@@ -944,8 +1248,31 @@ async function startServer() {
     }
   } else {
     const distPath = path.join(process.cwd(), "dist");
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith("index.html") || filePath.endsWith("sw.js")) {
+            res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+            res.setHeader("Pragma", "no-cache");
+            res.setHeader("Expires", "0");
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+          }
+        },
+      })
+    );
     app.get("*", (req, res) => {
+      // Never serve HTML for missing JS/CSS/media assets or API routes
+      if (
+        req.path.startsWith("/assets/") ||
+        req.path.startsWith("/api/") ||
+        /\.(js|mjs|css|map|png|jpg|jpeg|gif|svg|ico|webp|json|woff2?|ttf)$/i.test(req.path)
+      ) {
+        return res.status(404).send("Not found");
+      }
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+      res.setHeader("Pragma", "no-cache");
+      res.setHeader("Expires", "0");
       res.sendFile(path.join(distPath, "index.html"));
     });
   }

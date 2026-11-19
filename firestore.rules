@@ -164,7 +164,7 @@ service cloud.firestore {
 
     match /drafts/{draftId} {
       allow read: if isDocOwner();
-      allow write: if isAuthenticated() && isValidDraft(request.resource.data) && (request.resource.data.userId == request.auth.uid || isSuperAdmin());
+      allow create, update: if isAuthenticated() && isValidDraft(request.resource.data) && (request.resource.data.userId == request.auth.uid || isSuperAdmin());
       allow delete: if isDocOwner();
 
       match /versions/{versionId} {
@@ -197,12 +197,14 @@ service cloud.firestore {
 
     match /personas/{personaId} {
       allow read: if isAuthenticated();
-      allow write: if isSuperAdmin() && isValidPersona(request.resource.data);
+      allow create, update: if isSuperAdmin() && isValidPersona(request.resource.data);
+      allow delete: if isSuperAdmin();
     }
 
     match /bulk_jobs/{jobId} {
       allow read: if isAuthenticated() && (resource.data.userId == request.auth.uid || isSuperAdmin());
-      allow write: if isAuthenticated() && (request.resource.data.userId == request.auth.uid || isSuperAdmin()) && isValidBulkJob(request.resource.data);
+      allow create, update: if isAuthenticated() && (request.resource.data.userId == request.auth.uid || isSuperAdmin()) && isValidBulkJob(request.resource.data);
+      allow delete: if isAuthenticated() && (resource.data.userId == request.auth.uid || isSuperAdmin());
     }
 
     match /branded_images/{imageId} {

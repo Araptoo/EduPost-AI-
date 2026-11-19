@@ -33,6 +33,35 @@ export interface ApiUsage {
   timestamp: number;
 }
 
+export type ArticleLengthPreset = "brief" | "standard" | "detailed" | "pillar" | "custom";
+
+export type PostPurpose =
+  | "news_brief"
+  | "seo_article"
+  | "evergreen_pillar"
+  | "how_to_guide"
+  | "policy_analysis";
+
+export type PublicationSiteName = "Teacher.co.ke" | "Teacher.ac" | "Education.co.ke";
+
+export interface FaqItem {
+  question: string;
+  answer: string;
+}
+
+export interface ArticleGenerationOptions {
+  purpose: PostPurpose;
+  lengthPreset: ArticleLengthPreset;
+  targetWordCount: number;
+  evergreenResearch: boolean;
+  includeFaq?: boolean;
+  includeKeyTakeaways?: boolean;
+  siteName?: PublicationSiteName | string;
+  targetKeyword?: string;
+  rawFacts?: string;
+  strictRawFacts?: boolean;
+}
+
 export interface ArticleVersion {
   id: string;
   draftId: string;
@@ -60,6 +89,15 @@ export interface ArticleVersion {
   personaId?: string | null;
   resourceData?: ResourceData; // New field for structured resource data
   repurposedContent?: { [platform: string]: any }; // Change to object
+  postPurpose?: PostPurpose | null;
+  lengthPreset?: ArticleLengthPreset | null;
+  targetWordCount?: number | null;
+  wordCount?: number | null;
+  isEvergreen?: boolean;
+  siteName?: string | null;
+  seoTitle?: string | null;
+  urlSlug?: string | null;
+  faqs?: FaqItem[];
 }
 
 export interface ResourceData {
@@ -80,6 +118,21 @@ export interface ResourceFile {
   size?: string;
 }
 
+export interface UploadedImageMetadata {
+  id: string;
+  url: string;
+  name: string;
+  alt?: string;
+  caption?: string;
+  description?: string;
+  tags?: string[];
+  seoFileName?: string;
+  optimized?: boolean;
+  originalSizeKB?: number;
+  optimizedSizeKB?: number;
+  mimeType?: string;
+}
+
 export interface ArticleDraft {
   id: string;
   userId: string;
@@ -91,14 +144,7 @@ export interface ArticleDraft {
   publishedUrl?: string | null;
   versions: ArticleVersion[];
   imageSuggestions: ImageSuggestion[];
-  uploadedImages: {
-    id: string;
-    url: string;
-    name: string;
-    alt?: string;
-    caption?: string;
-    description?: string;
-  }[];
+  uploadedImages: UploadedImageMetadata[];
   createdAt: number;
 }
 
@@ -164,6 +210,7 @@ export interface BulkJob {
   progress: number;
   results: { topic: string; draftId?: string; error?: string }[];
   personaId?: string;
+  generationOptions?: ArticleGenerationOptions;
   estimatedCost?: number;
   createdAt: number;
 }

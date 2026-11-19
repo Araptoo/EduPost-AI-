@@ -101,7 +101,7 @@ export async function callAiApi(params: {
   model?: string;
   config?: any;
   provider?: AiProvider;
-}): Promise<{ text: string; usage: any }> {
+}): Promise<{ text: string; usage: any; candidates?: any[] }> {
   const { provider, contents, model: requestedModel, config } = params;
 
   if (!provider) throw new Error("No AI provider specified.");
@@ -127,7 +127,7 @@ export async function callAiApi(params: {
     } catch (fetchErr: any) {
       attempt++;
       if (attempt >= maxRetries) {
-        console.error("AI API Fetch Error (Network) after retries:", fetchErr);
+        console.warn("AI API Fetch Error (Network) after retries:", fetchErr);
         throw new Error(`Failed to connect to AI server. Please check if the server is running. (Error: ${fetchErr.message})`);
       }
       console.warn(`AI API Fetch failed (attempt ${attempt}/${maxRetries}), retrying in 1.5s... Error: ${fetchErr.message}`);
@@ -161,11 +161,12 @@ export async function callAiApi(params: {
 }
 
 export async function unifiedAiCall(params: {
-  contents: string;
+  contents: any;
+  model?: string;
   config?: any;
   optimization: ApiOptimizationSettings;
-}): Promise<{ text: string; usage: any }> {
-  const { contents, config, optimization } = params;
+}): Promise<{ text: string; usage: any; candidates?: any[] }> {
+  const { contents, model: requestedModel, config, optimization } = params;
 
   if (!(await checkBudget(optimization.dailyTokenBudget))) {
     throw new Error("Daily AI budget exceeded. Please increase your limit in Settings.");
@@ -183,7 +184,7 @@ export async function unifiedAiCall(params: {
       type: "gemini",
       isEnabled: true,
       priority: 10,
-      models: ["gemini-3.8-flash", "gemini-3.1-flash-lite"],
+      models: ["gemini-4-hydrogen", "gemini-3.1-flash-lite"],
       isFree: true
     });
   }
@@ -208,7 +209,10 @@ export async function unifiedAiCall(params: {
         modelIndex = 1;
       }
       
-      const modelName = provider.models[modelIndex] || provider.models[0];
+      const modelName =
+        requestedModel && provider.type === "gemini"
+          ? requestedModel
+          : provider.models[modelIndex] || provider.models[0];
 
       const result = await withRetry(() => callAiApi({
         contents,

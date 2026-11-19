@@ -58,6 +58,12 @@ export default function ImageBranding({
   const [selectedBrandId, setSelectedBrandId] = useState<string>("initial");
   const [presetName, setPresetName] = useState("");
 
+  useEffect(() => {
+    if (selectedBrandId === "initial") {
+      setCurrentBrandAssets(initialBrandAssets);
+    }
+  }, [initialBrandAssets, selectedBrandId]);
+
   const [showDate, setShowDate] = useState(false);
   const [datePosition, setDatePosition] = useState<"bottom-right" | "bottom-left" | "top-right" | "top-left">("bottom-right");
   const [dateColor, setDateColor] = useState("#ffffff");
@@ -132,8 +138,10 @@ export default function ImageBranding({
   };
 
   const wrapText = (ctx: CanvasRenderingContext2D, text: string, maxWidth: number) => {
-    const words = text.split(" ");
-    const lines = [];
+    const trimmed = text.trim();
+    if (!trimmed) return [];
+    const words = trimmed.split(/\s+/);
+    const lines: string[] = [];
     let currentLine = words[0];
 
     for (let i = 1; i < words.length; i++) {
@@ -330,8 +338,8 @@ export default function ImageBranding({
   };
 
   return (
-    <div className="space-y-6 max-h-[70vh] overflow-y-auto pr-2 scrollbar-thin scrollbar-thumb-emerald-200">
-      <div className="bg-primary rounded-2xl overflow-hidden relative aspect-video flex items-center justify-center shadow-inner">
+    <div className="space-y-6">
+      <div className="bg-primary rounded-2xl overflow-hidden relative aspect-video max-h-[420px] flex items-center justify-center shadow-inner">
         <canvas ref={canvasRef} className="max-w-full max-h-full object-contain" />
         {isProcessing && (
           <div className="absolute inset-0 bg-primary/50 flex items-center justify-center backdrop-blur-sm">
@@ -351,12 +359,12 @@ export default function ImageBranding({
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
         <div className="space-y-4">
-          <div className="space-y-2">
-            <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Select Brand Assets</label>
+          <div className="space-y-1.5">
+            <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Select Brand Assets</label>
             <select
               value={selectedBrandId}
               onChange={(e) => handleBrandChange(e.target.value)}
-              className="w-full bg-card border border-border rounded-lg px-3 py-2 text-xs focus:ring-2 focus:ring-emerald-500/20 outline-none"
+              className="w-full bg-card text-foreground border border-border rounded-lg px-3 py-2 text-xs focus:ring-2 focus:ring-emerald-500/20 outline-none"
             >
               <option value="initial">Current Draft Site Brand</option>
               <option value="global">Global Default Brand</option>
@@ -366,25 +374,26 @@ export default function ImageBranding({
             </select>
           </div>
 
-          <div className="space-y-2">
-            <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Text Overlay</label>
+          <div className="space-y-1.5">
+            <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Text Overlay</label>
             <input
               type="text"
               value={textOverlay}
               onChange={(e) => setTextOverlay(e.target.value)}
               placeholder="Add a brand message..."
-              className="w-full bg-card border border-border rounded-lg px-3 py-2 text-xs focus:ring-2 focus:ring-emerald-500/20 outline-none"
+              className="w-full bg-card text-foreground border border-border rounded-lg px-3 py-2 text-xs focus:ring-2 focus:ring-emerald-500/20 outline-none"
             />
           </div>
 
-          <div className="space-y-2">
-            <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Text Position</label>
+          <div className="space-y-1.5">
+            <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Text Position</label>
             <div className="flex gap-2">
               {(["top", "center", "bottom"] as const).map((p) => (
                 <button
                   key={p}
+                  type="button"
                   onClick={() => setPosition(p)}
-                  className={`flex-1 py-1 rounded-lg text-[10px] font-bold uppercase transition-all ${position === p ? "bg-emerald-500 text-white" : "bg-card text-muted-foreground border border-border hover:bg-background"}`}
+                  className={`flex-1 py-1.5 rounded-lg text-[10px] font-bold uppercase transition-all ${position === p ? "bg-emerald-500 text-white" : "bg-card text-muted-foreground border border-border hover:bg-background hover:text-foreground"}`}
                 >
                   {p}
                 </button>
@@ -394,10 +403,11 @@ export default function ImageBranding({
 
           <div className="space-y-2">
             <div className="flex items-center justify-between">
-              <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Specific Text</label>
+              <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Specific Text</label>
               <button 
+                type="button"
                 onClick={() => setShowSpecificText(!showSpecificText)}
-                className={`text-[10px] font-bold uppercase px-2 py-1 rounded ${showSpecificText ? "bg-emerald-100 text-emerald-700" : "bg-muted text-muted-foreground"}`}
+                className={`text-[10px] font-bold uppercase px-2.5 py-1 rounded ${showSpecificText ? "bg-emerald-100 text-emerald-700" : "bg-muted text-muted-foreground"}`}
               >
                 {showSpecificText ? "On" : "Off"}
               </button>
@@ -409,12 +419,13 @@ export default function ImageBranding({
                   value={specificText}
                   onChange={(e) => setSpecificText(e.target.value)}
                   placeholder="Additional text..."
-                  className="w-full bg-card border border-border rounded-lg px-3 py-2 text-xs focus:ring-2 focus:ring-emerald-500/20 outline-none"
+                  className="w-full bg-card text-foreground border border-border rounded-lg px-3 py-2 text-xs focus:ring-2 focus:ring-emerald-500/20 outline-none"
                 />
                 <div className="grid grid-cols-3 gap-2">
                   {(["top-left", "top-center", "top-right", "bottom-left", "bottom-center", "bottom-right"] as const).map((p) => (
                     <button
                       key={p}
+                      type="button"
                       onClick={() => setSpecificTextPosition(p)}
                       className={`py-1 rounded-lg text-[8px] font-bold uppercase transition-all ${specificTextPosition === p ? "bg-emerald-500 text-white" : "bg-card text-muted-foreground border border-border hover:bg-background"}`}
                     >
@@ -436,8 +447,8 @@ export default function ImageBranding({
             )}
           </div>
 
-          <div className="space-y-4 pt-4 border-t border-border">
-            <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Load Preset</label>
+          <div className="space-y-2 pt-4 border-t border-border">
+            <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Load Preset</label>
             <select
               onChange={(e) => {
                 const preset = presets.find(p => p.id === e.target.value);
@@ -445,24 +456,25 @@ export default function ImageBranding({
                   handleLoadPreset(preset);
                 }
               }}
-              className="w-full bg-card border border-border rounded-lg px-3 py-2 text-xs focus:ring-2 focus:ring-emerald-500/20 outline-none"
+              className="w-full bg-card text-foreground border border-border rounded-lg px-3 py-2 text-xs focus:ring-2 focus:ring-emerald-500/20 outline-none"
             >
               <option value="">Select a preset...</option>
               {presets.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
             </select>
           </div>
 
-          <div className="space-y-4 pt-4 border-t border-border">
-            <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Save as Preset</label>
+          <div className="space-y-2 pt-4 border-t border-border">
+            <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Save as Preset</label>
             <div className="flex gap-2">
               <input
                 type="text"
                 value={presetName}
                 onChange={(e) => setPresetName(e.target.value)}
                 placeholder="Preset name..."
-                className="flex-1 bg-card border border-border rounded-lg px-3 py-2 text-xs focus:ring-2 focus:ring-emerald-500/20 outline-none"
+                className="flex-1 bg-card text-foreground border border-border rounded-lg px-3 py-2 text-xs focus:ring-2 focus:ring-emerald-500/20 outline-none"
               />
               <button
+                type="button"
                 onClick={() => {
                   if (!presetName) return;
                   const newPreset = {
@@ -483,11 +495,9 @@ export default function ImageBranding({
                     specificTextColor,
                     specificTextBoxColor,
                   };
-                  // Logic to save preset to WPSettings would go here.
                   if (onSavePreset) {
                     onSavePreset(newPreset);
                   }
-                  console.log("Saving preset:", newPreset);
                   setPresetName("");
                 }}
                 className="bg-emerald-600 text-white px-4 py-2 rounded-lg text-xs font-bold hover:bg-emerald-700"
@@ -500,10 +510,11 @@ export default function ImageBranding({
 
         <div className="space-y-4">
           <div className="flex items-center justify-between">
-            <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Date Overlay</label>
+            <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Date Overlay</label>
             <button 
+              type="button"
               onClick={() => setShowDate(!showDate)}
-              className={`text-[10px] font-bold uppercase px-2 py-1 rounded ${showDate ? "bg-emerald-100 text-emerald-700" : "bg-muted text-muted-foreground"}`}
+              className={`text-[10px] font-bold uppercase px-2.5 py-1 rounded ${showDate ? "bg-emerald-100 text-emerald-700" : "bg-muted text-muted-foreground"}`}
             >
               {showDate ? "Date On" : "Date Off"}
             </button>
@@ -513,6 +524,7 @@ export default function ImageBranding({
               {(["top-left", "top-right", "bottom-left", "bottom-right"] as const).map((p) => (
                 <button
                   key={p}
+                  type="button"
                   onClick={() => setDatePosition(p)}
                   className={`py-1 rounded-lg text-[10px] font-bold uppercase transition-all ${datePosition === p ? "bg-emerald-500 text-white" : "bg-card text-muted-foreground border border-border hover:bg-background"}`}
                 >
@@ -526,6 +538,7 @@ export default function ImageBranding({
               <div className="col-span-2 flex items-center justify-between">
                 <label className="text-[10px] font-bold text-muted-foreground">Show Box:</label>
                 <button 
+                  type="button"
                   onClick={() => setShowDateBox(!showDateBox)}
                   className={`text-[10px] font-bold uppercase px-2 py-1 rounded ${showDateBox ? "bg-emerald-100 text-emerald-700" : "bg-muted text-muted-foreground"}`}
                 >
@@ -542,10 +555,11 @@ export default function ImageBranding({
           )}
 
           <div className="flex items-center justify-between">
-            <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Textbox Size</label>
+            <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Textbox Size</label>
             <button 
+              type="button"
               onClick={() => setShowBox(!showBox)}
-              className={`text-[10px] font-bold uppercase px-2 py-1 rounded ${showBox ? "bg-emerald-100 text-emerald-700" : "bg-muted text-muted-foreground"}`}
+              className={`text-[10px] font-bold uppercase px-2.5 py-1 rounded ${showBox ? "bg-emerald-100 text-emerald-700" : "bg-muted text-muted-foreground"}`}
             >
               {showBox ? "Box On" : "Box Off"}
             </button>
@@ -579,10 +593,10 @@ export default function ImageBranding({
         </div>
       </div>
 
-      {mode === "editor" && (
+      {mode === "editor" ? (
         <div className="flex flex-col sm:flex-row items-center justify-between p-4 bg-emerald-50 rounded-2xl border border-emerald-100 gap-4">
           <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-full bg-emerald-100 flex items-center justify-center">
+            <div className="w-8 h-8 rounded-full bg-emerald-100 flex items-center justify-center shrink-0">
               <Check className="w-4 h-4 text-emerald-600" />
             </div>
             <p className="text-xs text-emerald-700 font-medium">
@@ -591,6 +605,7 @@ export default function ImageBranding({
           </div>
           <div className="flex items-center gap-2 w-full sm:w-auto">
             <button
+              type="button"
               onClick={() => {
                 if (brandedResult) {
                   onBranded(brandedResult, false);
@@ -603,6 +618,7 @@ export default function ImageBranding({
               Apply & Replace
             </button>
             <button
+              type="button"
               onClick={() => {
                 if (brandedResult) {
                   onBranded(brandedResult, true); 
@@ -613,6 +629,36 @@ export default function ImageBranding({
             >
               <Copy className="w-4 h-4" />
               Apply as New
+            </button>
+          </div>
+        </div>
+      ) : (
+        <div className="flex flex-col sm:flex-row items-center justify-between p-4 bg-muted/40 rounded-2xl border border-border gap-3">
+          <p className="text-xs text-muted-foreground font-medium">
+            Export locally or upload directly to your selected WordPress site.
+          </p>
+          <div className="flex items-center gap-2 w-full sm:w-auto">
+            <button
+              type="button"
+              onClick={handleDownload}
+              disabled={!brandedResult || isProcessing}
+              className="flex-1 sm:flex-none bg-card text-foreground border border-border px-4 py-2 rounded-xl text-xs font-bold hover:bg-muted disabled:opacity-50 transition-all flex items-center justify-center gap-2"
+            >
+              <Download className="w-4 h-4" />
+              Download JPG
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (brandedResult) {
+                  onBranded(brandedResult, false);
+                }
+              }}
+              disabled={!brandedResult || isProcessing}
+              className="flex-1 sm:flex-none bg-emerald-600 text-white px-4 py-2 rounded-xl text-xs font-bold hover:bg-emerald-700 disabled:opacity-50 transition-all shadow-sm flex items-center justify-center gap-2"
+            >
+              <Save className="w-4 h-4" />
+              Upload to WordPress
             </button>
           </div>
         </div>

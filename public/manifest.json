@@ -1,16 +1,16 @@
 {
-  "name": "Fred ArapToo - Teacher.co.ke AI Assistant",
-  "short_name": "Teacher AI",
-  "description": "AI-powered WordPress content management and automation assistant.",
+  "name": "EduAuto Post - Teacher.co.ke AI Assistant",
+  "short_name": "EduAuto Post",
+  "description": "AI-driven Content Automation Pipeline for teacher.co.ke",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#ffffff",
-  "theme_color": "#10b981",
+  "theme_color": "#4f46e5",
   "icons": [
     {
-      "src": "/icon.png",
-      "sizes": "512x512",
-      "type": "image/png",
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
       "purpose": "any maskable"
     }
   ]

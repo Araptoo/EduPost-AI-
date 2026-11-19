@@ -24,10 +24,17 @@ export default function CalendarView({
   const nextMonth = () => setCurrentDate(addMonths(currentDate, 1));
   const prevMonth = () => setCurrentDate(subMonths(currentDate, 1));
 
+  const getSafeDate = (ts?: number | null): Date | null => {
+    if (!ts) return null;
+    const d = new Date(ts);
+    return Number.isNaN(d.getTime()) ? null : d;
+  };
+
   const getDayDrafts = (day: Date) => {
     return drafts.filter((d) => {
       const activeVersion = (d.versions || []).find(v => v.id === d.activeVersionId) || (d.versions || [])[0];
-      return isSameDay(new Date(activeVersion?.scheduledAt || activeVersion?.createdAt), day);
+      const date = getSafeDate(activeVersion?.scheduledAt || activeVersion?.createdAt || d.createdAt);
+      return date ? isSameDay(date, day) : false;
     });
   };
 
@@ -82,7 +89,7 @@ export default function CalendarView({
         <div className="bg-card rounded-3xl shadow-xl shadow-slate-200/50 border border-border overflow-hidden">
           <div className="grid grid-cols-7 border-b border-border">
             {["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((day) => (
-              <div key={day} className="py-4 text-center text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">
+              <div key={day} className="py-4 text-center text-[10px] font-bold text-muted-foreground uppercase tracking-widest">
                 {day}
               </div>
             ))}
@@ -101,7 +108,7 @@ export default function CalendarView({
                   className={`bg-card min-h-[80px] sm:min-h-[140px] p-2 transition-all cursor-pointer hover:bg-background/50 relative group ${!isCurrentMonth ? "bg-background/50 opacity-40" : ""}`}
                 >
                   <div className="flex items-center justify-between mb-2">
-                    <span className={`text-xs font-bold w-7 h-7 flex items-center justify-center rounded-full transition-colors ${isToday ? "bg-emerald-500 text-white" : "text-primary-foreground/70 group-hover:text-foreground"}`}>
+                    <span className={`text-xs font-bold w-7 h-7 flex items-center justify-center rounded-full transition-colors ${isToday ? "bg-emerald-500 text-white" : "text-muted-foreground group-hover:text-foreground"}`}>
                       {format(day, "d")}
                     </span>
                     {dayDrafts.length > 0 && (
@@ -126,7 +133,7 @@ export default function CalendarView({
                       );
                     })}
                     {dayDrafts.length > 3 && (
-                      <div className="text-[9px] font-bold text-primary-foreground/70 pl-2">
+                      <div className="text-[9px] font-bold text-muted-foreground pl-2">
                         + {dayDrafts.length - 3} more
                       </div>
                     )}
@@ -147,7 +154,7 @@ export default function CalendarView({
             return (activeB?.scheduledAt || activeB?.createdAt) - (activeA?.scheduledAt || activeA?.createdAt);
           }).map(draft => {
             const activeVersion = (draft.versions || []).find(v => v.id === draft.activeVersionId) || (draft.versions || [])[0];
-            const date = new Date(activeVersion?.scheduledAt || activeVersion?.createdAt);
+            const date = getSafeDate(activeVersion?.scheduledAt || activeVersion?.createdAt || draft.createdAt) || new Date();
             return (
               <div 
                 key={draft.id}
@@ -155,7 +162,7 @@ export default function CalendarView({
                 className="bg-card p-6 rounded-3xl shadow-sm border border-border flex items-center gap-6 cursor-pointer hover:border-emerald-300 transition-all group"
               >
                 <div className="w-16 h-16 bg-background rounded-2xl flex flex-col items-center justify-center shrink-0 border border-border">
-                  <span className="text-[10px] font-bold text-primary-foreground/70 uppercase">{format(date, "MMM")}</span>
+                  <span className="text-[10px] font-bold text-muted-foreground uppercase">{format(date, "MMM")}</span>
                   <span className="text-xl font-bold text-foreground">{format(date, "d")}</span>
                 </div>
                 <div className="flex-1">
@@ -165,17 +172,17 @@ export default function CalendarView({
                     ) : (
                       <span className="text-[9px] font-bold text-info bg-info/10 px-1.5 py-0.5 rounded uppercase">Scheduled</span>
                     )}
-                    <span className="text-[9px] font-bold text-primary-foreground/70 uppercase">{format(date, "h:mm a")}</span>
+                    <span className="text-[9px] font-bold text-muted-foreground uppercase">{format(date, "h:mm a")}</span>
                   </div>
                   <h4 className="font-bold text-foreground group-hover:text-emerald-600 transition-colors">{activeVersion?.title}</h4>
                 </div>
-                <ArrowRight className="w-5 h-5 text-primary-foreground group-hover:text-emerald-500 transition-all" />
+                <ArrowRight className="w-5 h-5 text-muted-foreground group-hover:text-emerald-500 transition-all" />
               </div>
             );
           })}
           {drafts.length === 0 && (
             <div className="text-center py-20 bg-card rounded-3xl border border-border border-dashed">
-              <CalendarIcon className="w-12 h-12 text-primary-foreground/80 mx-auto mb-4" />
+              <CalendarIcon className="w-12 h-12 text-muted-foreground mx-auto mb-4" />
               <p className="text-muted-foreground font-medium">No scheduled or published posts found.</p>
             </div>
           )}
@@ -197,7 +204,7 @@ export default function CalendarView({
               </div>
               <button 
                 onClick={() => setSelectedDate(null)}
-                className="p-2 hover:bg-card rounded-xl transition-all text-primary-foreground/70 hover:text-foreground shadow-sm border border-transparent hover:border-border"
+                className="p-2 hover:bg-card rounded-xl transition-all text-muted-foreground hover:text-foreground shadow-sm border border-transparent hover:border-border"
               >
                 <X className="w-5 h-5" />
               </button>
@@ -207,9 +214,9 @@ export default function CalendarView({
               {selectedDateDrafts.length === 0 ? (
                 <div className="text-center py-12">
                   <div className="w-16 h-16 bg-background rounded-2xl flex items-center justify-center mx-auto mb-4">
-                    <CalendarIcon className="w-8 h-8 text-primary-foreground/80" />
+                    <CalendarIcon className="w-8 h-8 text-muted-foreground" />
                   </div>
-                  <p className="text-primary-foreground/70 font-medium">No posts scheduled for this day.</p>
+                  <p className="text-muted-foreground font-medium">No posts scheduled for this day.</p>
                 </div>
               ) : (
                 selectedDateDrafts.map((draft) => {
@@ -234,15 +241,15 @@ export default function CalendarView({
                               <Clock className="w-2.5 h-2.5" /> Scheduled
                             </span>
                           )}
-                          <span className="text-[9px] font-bold text-primary-foreground/70 uppercase tracking-wider">
-                            {format(new Date(activeVersion?.scheduledAt || activeVersion?.createdAt), "h:mm a")}
+                          <span className="text-[9px] font-bold text-muted-foreground uppercase tracking-wider">
+                            {format(getSafeDate(activeVersion?.scheduledAt || activeVersion?.createdAt || draft.createdAt) || new Date(), "h:mm a")}
                           </span>
                         </div>
                         <h4 className="text-sm font-bold text-foreground group-hover:text-emerald-600 transition-colors line-clamp-2">
                           {activeVersion?.title || "Untitled"}
                         </h4>
                       </div>
-                      <div className="w-8 h-8 rounded-full bg-background flex items-center justify-center text-primary-foreground/70 group-hover:bg-emerald-50 group-hover:text-emerald-600 transition-all">
+                      <div className="w-8 h-8 rounded-full bg-background flex items-center justify-center text-muted-foreground group-hover:bg-emerald-50 group-hover:text-emerald-600 transition-all">
                         <ArrowRight className="w-4 h-4" />
                       </div>
                     </div>

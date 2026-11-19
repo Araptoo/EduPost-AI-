@@ -25,9 +25,11 @@ import {
   limit
 } from "firebase/firestore";
 import { db, auth, handleFirestoreError, OperationType } from "../lib/firebase";
-import { BulkJob, Persona, ArticleDraft, ArticleVersion, ApiOptimizationSettings } from "../types";
+import { BulkJob, Persona, ArticleDraft, ArticleVersion, ApiOptimizationSettings, ArticleGenerationOptions } from "../types";
 import { logActivity } from "../lib/activity";
 import { generateEducationArticle } from "../lib/gemini";
+import { DEFAULT_GENERATION_OPTIONS, POST_PURPOSE_PRESETS, WORD_LENGTH_PRESETS, countWordsFromHtml, getPurposeLabel } from "../lib/articlePresets";
+import { PUBLICATION_SITES } from "../lib/editorialConfig";
 import localforage from "localforage";
 import { saveDraftsLocally } from "../lib/storage";
 
@@ -63,6 +65,12 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization, dr
   
   const [topicsText, setTopicsText] = useState("");
   const [selectedPersonaId, setSelectedPersonaId] = useState<string>("");
+  const [formError, setFormError] = useState("");
+  const [confirmDeleteJobId, setConfirmDeleteJobId] = useState<string | null>(null);
+  const [generationOptions, setGenerationOptions] = useState<ArticleGenerationOptions>({
+    ...DEFAULT_GENERATION_OPTIONS,
+    siteName: "Teacher.co.ke",
+  });
 
   useEffect(() => {
     if (!auth.currentUser) return;
@@ -83,13 +91,17 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization, dr
   }, [isSuperAdmin]);
 
   const handleCreateJob = async () => {
+    setFormError("");
     if (!topicsText.trim()) {
-      alert("Please enter at least one topic.");
+      setFormError("Please enter at least one topic.");
       return;
     }
 
     const topics = topicsText.split("\n").map(t => t.trim()).filter(t => t.length > 0);
-    if (topics.length === 0) return;
+    if (topics.length === 0) {
+      setFormError("Please enter at least one valid topic.");
+      return;
+    }
 
     try {
       const jobId = `bulk_${Date.now()}`;
@@ -101,12 +113,13 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization, dr
         progress: 0,
         results: [],
         personaId: selectedPersonaId || undefined,
+        generationOptions,
         estimatedCost: 0,
         createdAt: Date.now()
       };
 
       await setDoc(doc(db, "bulk_jobs", jobId), sanitizeForFirestore(newJob));
-      await logActivity("bulk_job_create", `Created bulk job with ${topics.length} topics`);
+      await logActivity("bulk_job_create", `Created bulk job with ${topics.length} topics (${getPurposeLabel(generationOptions.purpose)}, ~${generationOptions.targetWordCount} words)`);
       
       setIsAdding(false);
       setTopicsText("");
@@ -135,6 +148,7 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization, dr
 
       const results: { topic: string; draftId?: string; error?: string }[] = [];
       let totalJobCost = 0;
+      let runningDrafts = [...drafts];
       
       for (let i = 0; i < job.topics.length; i++) {
         const topic = job.topics[i];
@@ -149,16 +163,18 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization, dr
             // Don't throw here, just continue
           }
 
-          // Generate Article
-          const article = await generateEducationArticle(topic, personaInstructions, optimization);
+          // Generate Article with selected length/purpose/evergreen options
+          const jobOpts = job.generationOptions || generationOptions;
+          const article = await generateEducationArticle(topic, personaInstructions, optimization, jobOpts);
           
           if (article) {
-            // Estimate cost for this single article (rough estimate)
+            // Estimate cost for this single article
             const isPro = optimization?.level === "quality";
             const inputRate = isPro ? 3.5 / 1000000 : 0.075 / 1000000;
             const outputRate = isPro ? 10.5 / 1000000 : 0.30 / 1000000;
-            // Assuming avg tokens per article (1500 prompt, 1000 output)
-            const estArticleCost = (1500 * inputRate) + (1000 * outputRate);
+            const estInput = 1500 + (jobOpts.evergreenResearch ? 1800 : 0);
+            const estOutput = Math.round(jobOpts.targetWordCount * 1.45) + 400;
+            const estArticleCost = (estInput * inputRate) + (estOutput * outputRate);
             totalJobCost += estArticleCost;
             const draftId = `draft_${Date.now()}_${i}`;
             const versionId = `v_${Date.now()}_${i}`;
@@ -169,6 +185,10 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization, dr
               userId: auth.currentUser?.uid || "",
               versionNumber: 1,
               title: article.title,
+              seoTitle: article.seoTitle || null,
+              urlSlug: article.urlSlug || null,
+              siteName: article.siteName || jobOpts.siteName || "Teacher.co.ke",
+              faqs: article.faqs || [],
               content: article.content,
               excerpt: article.excerpt,
               seoKeywords: article.seoKeywords,
@@ -183,7 +203,12 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization, dr
               wpPostId: "",
               scheduledAt: null,
               socialMediaSnippets: article.socialMediaSnippets || [],
-              personaId: ""
+              personaId: job.personaId || "",
+              postPurpose: jobOpts.purpose,
+              lengthPreset: jobOpts.lengthPreset,
+              targetWordCount: jobOpts.targetWordCount,
+              wordCount: countWordsFromHtml(article.content),
+              isEvergreen: jobOpts.evergreenResearch,
             };
 
             const newDraft: ArticleDraft = {
@@ -205,9 +230,11 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization, dr
                 versions: [newVersion as ArticleVersion]
               };
               
-              const newDrafts = [...drafts, draftToSave];
-              setDrafts(newDrafts);
-              saveDraftsLocally(auth.currentUser.uid, newDrafts);
+              runningDrafts = [...runningDrafts, draftToSave];
+              setDrafts(runningDrafts);
+              if (auth.currentUser) {
+                saveDraftsLocally(auth.currentUser.uid, runningDrafts);
+              }
 
               // Sync to Firestore
               const draftRef = doc(db, "drafts", draftToSave.id);
@@ -253,9 +280,9 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization, dr
   };
 
   const handleDeleteJob = async (id: string) => {
-    if (!window.confirm("Delete this job record?")) return;
     try {
       await deleteDoc(doc(db, "bulk_jobs", id));
+      setConfirmDeleteJobId(null);
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, `bulk_jobs/${id}`);
     }
@@ -293,7 +320,7 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization, dr
             <h3 className="text-lg font-bold text-foreground">Configure Bulk Job</h3>
             <button 
               onClick={() => setIsAdding(false)}
-              className="text-primary-foreground/70 hover:text-muted-foreground"
+              className="text-muted-foreground hover:text-muted-foreground"
             >
               <X className="w-5 h-5" />
             </button>
@@ -305,27 +332,121 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization, dr
                 <label className="block text-xs font-bold text-muted-foreground uppercase tracking-widest mb-2">Topics List (One per line)</label>
                 <textarea
                   value={topicsText}
-                  onChange={(e) => setTopicsText(e.target.value)}
+                  onChange={(e) => { setTopicsText(e.target.value); if (formError) setFormError(""); }}
                   placeholder="e.g. Grade 9 CBC Math Syllabus&#10;TSC Promotion List 2026&#10;New KNEC Exam Guidelines"
                   rows={10}
                   className="w-full bg-background border border-border rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all font-sans text-sm leading-relaxed"
                 />
+                {formError && (
+                  <p className="text-xs text-destructive font-medium mt-2 flex items-center gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    {formError}
+                  </p>
+                )}
               </div>
             </div>
 
             <div className="space-y-6">
-              <div>
-                <label className="block text-xs font-bold text-muted-foreground uppercase tracking-widest mb-2">Select Writing Persona</label>
-                <select
-                  value={selectedPersonaId}
-                  onChange={(e) => setSelectedPersonaId(e.target.value)}
-                  className="w-full bg-background border border-border rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all"
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-bold text-muted-foreground uppercase tracking-widest mb-2">Site Voice</label>
+                  <select
+                    value={generationOptions.siteName || "Teacher.co.ke"}
+                    onChange={(e) => setGenerationOptions((prev) => ({ ...prev, siteName: e.target.value }))}
+                    className="w-full bg-background border border-border rounded-xl px-4 py-3 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all"
+                  >
+                    {PUBLICATION_SITES.map((s) => (
+                      <option key={s.id} value={s.id}>{s.label}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-muted-foreground uppercase tracking-widest mb-2">Writing Persona</label>
+                  <select
+                    value={selectedPersonaId}
+                    onChange={(e) => setSelectedPersonaId(e.target.value)}
+                    className="w-full bg-background border border-border rounded-xl px-4 py-3 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all"
+                  >
+                    <option value="">Fred Too (EduAuto E-E-A-T)</option>
+                    {personas.map(p => (
+                      <option key={p.id} value={p.id}>{p.name}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-bold text-muted-foreground uppercase tracking-widest mb-2">Post Purpose</label>
+                  <select
+                    value={generationOptions.purpose}
+                    onChange={(e) => {
+                      const purpose = e.target.value as ArticleGenerationOptions["purpose"];
+                      const preset = POST_PURPOSE_PRESETS.find((p) => p.id === purpose);
+                      setGenerationOptions((prev) => ({
+                        ...prev,
+                        purpose,
+                        lengthPreset: preset ? preset.defaultLengthPreset : prev.lengthPreset,
+                        targetWordCount: preset ? preset.defaultWords : prev.targetWordCount,
+                        evergreenResearch: preset ? preset.recommendEvergreen : prev.evergreenResearch,
+                      }));
+                    }}
+                    className="w-full bg-background border border-border rounded-xl px-4 py-3 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all"
+                  >
+                    {POST_PURPOSE_PRESETS.map((p) => (
+                      <option key={p.id} value={p.id}>{p.label}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-bold text-muted-foreground uppercase tracking-widest mb-2">Word Length</label>
+                  <select
+                    value={generationOptions.lengthPreset}
+                    onChange={(e) => {
+                      const lengthPreset = e.target.value as ArticleGenerationOptions["lengthPreset"];
+                      const preset = WORD_LENGTH_PRESETS.find((l) => l.id === lengthPreset);
+                      setGenerationOptions((prev) => ({
+                        ...prev,
+                        lengthPreset,
+                        targetWordCount: preset && lengthPreset !== "custom" ? preset.words : prev.targetWordCount,
+                        evergreenResearch: preset && preset.words >= 1500 ? true : prev.evergreenResearch,
+                      }));
+                    }}
+                    className="w-full bg-background border border-border rounded-xl px-4 py-3 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all"
+                  >
+                    {WORD_LENGTH_PRESETS.map((l) => (
+                      <option key={l.id} value={l.id}>{l.label} ({l.rangeLabel})</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-4 p-3.5 bg-background border border-border rounded-xl">
+                <div>
+                  <p className="text-xs font-bold text-foreground">Evergreen Factual Research &amp; SEO Compile</p>
+                  <p className="text-[11px] text-muted-foreground">Compiles verified facts, comparison tables, and FAQs ({generationOptions.targetWordCount.toLocaleString()} words target)</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setGenerationOptions((prev) => ({
+                      ...prev,
+                      evergreenResearch: !prev.evergreenResearch,
+                      ...(!prev.evergreenResearch && prev.targetWordCount < 1500
+                        ? { lengthPreset: "detailed", targetWordCount: 1600 }
+                        : {}),
+                    }))
+                  }
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 transition-all ${
+                    generationOptions.evergreenResearch
+                      ? "bg-emerald-600 text-white"
+                      : "bg-muted text-muted-foreground"
+                  }`}
                 >
-                  <option value="">Default (Professional Journalist)</option>
-                  {personas.map(p => (
-                    <option key={p.id} value={p.id}>{p.name}</option>
-                  ))}
-                </select>
+                  {generationOptions.evergreenResearch ? "Enabled" : "Disabled"}
+                </button>
               </div>
 
               <div className="bg-warning/10 border border-warning/20 rounded-2xl p-4 flex gap-3">
@@ -381,12 +502,30 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization, dr
                   </p>
                 </div>
               </div>
-              <button
-                onClick={() => handleDeleteJob(job.id)}
-                className="p-2 text-primary-foreground/70 hover:text-destructive transition-colors"
-              >
-                <Trash2 className="w-4 h-4" />
-              </button>
+              {confirmDeleteJobId === job.id ? (
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => handleDeleteJob(job.id)}
+                    className="px-2.5 py-1 bg-destructive text-white text-xs font-bold rounded-lg hover:bg-destructive/90 transition-colors"
+                  >
+                    Confirm
+                  </button>
+                  <button
+                    onClick={() => setConfirmDeleteJobId(null)}
+                    className="px-2.5 py-1 bg-muted text-muted-foreground text-xs font-bold rounded-lg hover:text-foreground transition-colors"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  onClick={() => setConfirmDeleteJobId(job.id)}
+                  className="p-2 text-muted-foreground hover:text-destructive transition-colors"
+                  title="Delete Job Record"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              )}
             </div>
 
             <div className="w-full bg-muted h-2 rounded-full overflow-hidden mb-4">
@@ -418,7 +557,7 @@ export default function BulkGenerator({ isSuperAdmin, personas, optimization, dr
         {jobs.length === 0 && !isAdding && (
           <div className="py-20 text-center bg-card rounded-3xl border border-dashed border-border-dark">
             <div className="w-16 h-16 bg-background rounded-2xl flex items-center justify-center mx-auto mb-4">
-              <FileText className="w-8 h-8 text-primary-foreground" />
+              <FileText className="w-8 h-8 text-muted-foreground" />
             </div>
             <h3 className="text-lg font-bold text-foreground mb-1">No Bulk Jobs</h3>
             <p className="text-muted-foreground text-sm mb-6">Create a bulk job to generate multiple articles at once.</p>

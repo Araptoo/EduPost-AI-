@@ -1,11 +1,11 @@
 import React, { useState, useEffect } from "react";
-import { Upload, Image as ImageIcon, Sparkles, Download, Trash2, Loader2 } from "lucide-react";
+import { Upload, Image as ImageIcon, Sparkles, Download, Trash2, Loader2, AlertCircle, CheckCircle2, X } from "lucide-react";
 import ImageBranding from "./ImageBranding";
 import { BrandingPreset, WPSettings } from "../types";
-import { optimizeBase64Image } from "../lib/imageUtils";
-import { collection, addDoc, query, where, orderBy, onSnapshot } from "firebase/firestore";
-import { db, auth, storage } from "../lib/firebase";
-import { ref, uploadBytesResumable, getDownloadURL } from "firebase/storage";
+import { optimizeBase64Image, readFileAsDataURL, slugifySeoFileName } from "../lib/imageUtils";
+import { generateAutoImageMetadata } from "../lib/gemini";
+import { collection, addDoc, query, where, onSnapshot } from "firebase/firestore";
+import { db, auth } from "../lib/firebase";
 
 interface StandaloneBrandingProps {
   settings: WPSettings;
@@ -20,13 +20,20 @@ export default function StandaloneBranding({ settings, onSaveSettings }: Standal
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [selectedSiteId, setSelectedSiteId] = useState<string>(settings.sites[0]?.id || '');
   const [isUploadingToWP, setIsUploadingToWP] = useState(false);
+  const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   useEffect(() => {
     if (!auth.currentUser || activeTab !== "history") return;
 
-    const q = query(collection(db, "branded_images"), where("userId", "==", auth.currentUser.uid), orderBy("createdAt", "desc"));
+    const q = query(collection(db, "branded_images"), where("userId", "==", auth.currentUser.uid));
     const unsubscribe = onSnapshot(q, (snap) => {
-      setBrandedImages(snap.docs.map(doc => ({ id: doc.id, ...doc.data() })));
+      const items = snap.docs
+        .map(d => ({ id: d.id, ...d.data() }))
+        .sort((a: any, b: any) => (b.createdAt || 0) - (a.createdAt || 0));
+      setBrandedImages(items);
+    }, (error) => {
+      console.warn("Failed to load branding history:", error);
+      setFeedback({ type: "error", text: "Unable to load branding history. Please try again later." });
     });
     return () => unsubscribe();
   }, [activeTab]);
@@ -37,67 +44,35 @@ export default function StandaloneBranding({ settings, onSaveSettings }: Standal
       presets: [...(settings.presets || []), preset],
     };
     onSaveSettings(updatedSettings);
+    setFeedback({ type: "success", text: `Saved preset "${preset.name}".` });
   };
 
-  const saveProgress = async () => {
-    if (!auth.currentUser) return;
-    const preset: BrandingPreset = {
-      id: Date.now().toString(),
-      name: "Draft Progress",
-      brandAssets: settings.brandAssets || {},
-      textOverlay: "", // Need to get these from ImageBranding component
-      position: "bottom",
-      boxWidth: 50,
-      boxHeight: 25,
-      showBox: true,
-      showDate: false,
-      datePosition: "bottom-right",
-      dateColor: "#ffffff",
-      specificText: "",
-      showSpecificText: false,
-      specificTextPosition: "top-center",
-      specificTextColor: "#ffffff",
-      specificTextBoxColor: "#000000",
-    };
-    try {
-      await addDoc(collection(db, "branding_progress"), {
-        userId: auth.currentUser.uid,
-        preset,
-        createdAt: Date.now()
-      });
-      alert("Progress saved!");
-    } catch (error) {
-      console.error("Failed to save progress", error);
-    }
-  };
-
-  const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      if (event.target?.result) {
-        setSelectedImage(event.target.result as string);
-        setIsBranding(true);
-        setUploadProgress(null);
-      }
-    };
-    reader.onerror = (error) => {
-      console.error("Error reading file:", error);
-      alert("Failed to read image file.");
-    };
-    reader.readAsDataURL(file);
+    try {
+      const dataUrl = await readFileAsDataURL(file);
+      setFeedback(null);
+      setSelectedImage(dataUrl);
+      setIsBranding(true);
+      setUploadProgress(null);
+    } catch (error: any) {
+      console.warn("Error reading file:", error);
+      setFeedback({ type: "error", text: error?.message || "Failed to read image file." });
+    } finally {
+      e.target.value = "";
+    }
   };
 
   return (
-    <div className="p-8 max-w-6xl mx-auto space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-500">
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+    <div className="p-6 md:p-8 max-w-6xl mx-auto space-y-6 animate-in fade-in slide-in-from-bottom-4 duration-500">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div>
           <h1 className="text-3xl font-black text-foreground tracking-tight">Image Branding Studio</h1>
           <p className="text-muted-foreground mt-1">Apply your brand assets to any image instantly.</p>
         </div>
-        <div className="flex gap-2 items-center">
+        <div className="flex flex-wrap gap-2 items-center">
           <select
             className="bg-card border border-border rounded-xl px-4 py-3 focus:ring-2 focus:ring-emerald-500 outline-none transition-all text-sm font-medium"
             value={selectedSiteId}
@@ -138,6 +113,22 @@ export default function StandaloneBranding({ settings, onSaveSettings }: Standal
           </label>
         )}
       </div>
+
+      {feedback && (
+        <div className={`p-4 rounded-2xl border text-xs font-medium flex items-center justify-between gap-3 ${
+          feedback.type === "error"
+            ? "bg-destructive/10 border-destructive/20 text-destructive"
+            : "bg-emerald-500/10 border-emerald-500/20 text-emerald-700 dark:text-emerald-300"
+        }`}>
+          <div className="flex items-center gap-2">
+            {feedback.type === "error" ? <AlertCircle className="w-4 h-4 shrink-0" /> : <CheckCircle2 className="w-4 h-4 shrink-0" />}
+            <span>{feedback.text}</span>
+          </div>
+          <button type="button" onClick={() => setFeedback(null)} className="p-1 rounded hover:bg-black/5">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {activeTab === "studio" ? (
         !isBranding ? (
@@ -222,26 +213,46 @@ export default function StandaloneBranding({ settings, onSaveSettings }: Standal
                   onBranded={async (url) => {
                     if (!auth.currentUser) return;
                     if (!selectedSiteId) {
-                      alert("Please select a target WordPress site first.");
+                      setFeedback({ type: "error", text: "Please select a target WordPress site first." });
                       return;
                     }
                     const site = settings.sites.find(s => s.id === selectedSiteId);
                     if (!site) {
-                      alert("Selected WordPress site not found.");
+                      setFeedback({ type: "error", text: "Selected WordPress site not found." });
                       return;
                     }
 
                     setIsUploadingToWP(true);
                     try {
                       let optimizedBase64 = url;
-                      let fileMimeType = 'image/png';
+                      let fileMimeType = 'image/webp';
+                      let originalSizeKB: number | undefined;
+                      let optimizedSizeKB: number | undefined;
+                      let wasOptimized = false;
                       try {
-                        const opt = await optimizeBase64Image(url, settings.imageOptimization);
+                        const opt = await optimizeBase64Image(url, settings.imageOptimization, true);
                         optimizedBase64 = opt.base64;
                         fileMimeType = opt.mimeType;
+                        originalSizeKB = opt.originalSizeKB;
+                        optimizedSizeKB = opt.optimizedSizeKB;
+                        wasOptimized = opt.wasOptimized;
                       } catch (optErr) {
                         console.warn("Branded image pre-upload optimization failed, proceeding with original:", optErr);
+                        fileMimeType = url.match(/^data:([^;]+);/)?.[1] || 'image/png';
                       }
+
+                      const imgMeta = await generateAutoImageMetadata(
+                        {
+                          base64: optimizedBase64,
+                          mimeType: fileMimeType,
+                          fileName: `branded-${site.name}`,
+                          articleTitle: `${site.name} Branded Editorial Image`,
+                          articleTopic: site.name,
+                          seoKeywords: [site.name, "Kenya Education", "Editorial Visual"],
+                        },
+                        settings.apiOptimizationSettings
+                      );
+                      const seoFileName = slugifySeoFileName(imgMeta.seoFileName || site.name, fileMimeType);
 
                       let response;
                       try {
@@ -253,8 +264,13 @@ export default function StandaloneBranding({ settings, onSaveSettings }: Standal
                             username: site.username,
                             password: site.appPassword,
                             fileData: optimizedBase64,
-                            fileName: `branded-image-${Date.now()}.${fileMimeType.split('/')[1] || 'png'}`,
-                            mimeType: fileMimeType
+                            fileName: seoFileName,
+                            mimeType: fileMimeType,
+                            title: imgMeta.alt,
+                            alt_text: imgMeta.alt,
+                            caption: imgMeta.caption,
+                            description: imgMeta.description,
+                            tags: imgMeta.tags,
                           })
                         });
                       } catch (fetchErr: any) {
@@ -269,20 +285,31 @@ export default function StandaloneBranding({ settings, onSaveSettings }: Standal
 
                       const wpData = await response.json();
                       
-                      // Save the WP URL to history instead of the base64 string
+                      // Save the WP URL + auto-generated metadata to history
                       await addDoc(collection(db, "branded_images"), {
                         id: crypto.randomUUID(),
                         userId: auth.currentUser.uid,
                         url: wpData.url,
+                        name: seoFileName,
+                        alt: imgMeta.alt,
+                        caption: imgMeta.caption,
+                        description: imgMeta.description,
+                        tags: imgMeta.tags,
+                        optimized: wasOptimized,
+                        originalSizeKB: originalSizeKB || null,
+                        optimizedSizeKB: optimizedSizeKB || null,
                         createdAt: Date.now()
                       });
                       
-                      alert("Image branded and uploaded to WordPress successfully!");
+                      setFeedback({
+                        type: "success",
+                        text: `Image auto-optimized${optimizedSizeKB ? ` (${optimizedSizeKB}KB)` : ""}, tagged (${imgMeta.tags.length} tags), and uploaded to WordPress!`,
+                      });
                       setIsBranding(false);
                       setSelectedImage(null);
                     } catch (err: any) {
                       console.error("Failed to upload branded image", err);
-                      alert(err.message || "Failed to upload branded image to WordPress.");
+                      setFeedback({ type: "error", text: err.message || "Failed to upload branded image to WordPress." });
                     } finally {
                       setIsUploadingToWP(false);
                     }

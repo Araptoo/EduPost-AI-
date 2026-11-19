@@ -90,8 +90,7 @@ export const handleExportDatabase = async (
     setTimeout(() => setExportDbStatus(""), 4000);
   } catch (err: any) {
     console.error("Database Export Error:", err);
-    alert("Failed to export entire database: " + err.message);
-    setExportDbStatus("");
+    setExportDbStatus(`Export failed: ${err?.message || "Unknown error"}`);
   } finally {
     setIsExportingDb(false);
   }

@@ -3,10 +3,11 @@ import { FilePlus, Trash2, Sparkles, Globe, Save, FileText, CheckCircle, AlertCi
 import { ResourceData, ResourceFile, ArticleDraft, ArticleVersion, WPSettings } from '../types';
 import { generateResourceContent } from '../lib/gemini';
 import { db, auth, storage, handleFirestoreError, OperationType } from '../lib/firebase';
-import { collection, setDoc, doc } from 'firebase/firestore';
+import { collection, setDoc, doc, deleteDoc } from 'firebase/firestore';
 import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import localforage from "localforage";
 import { saveDraftsLocally } from "../lib/storage";
+import { readFileAsDataURL } from "../lib/imageUtils";
 
 const sanitizeForFirestore = (obj: any): any => {
   if (obj === undefined) return null;
@@ -76,6 +77,7 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
   const [loading, setLoading] = useState(false);
   const [isUploadingFiles, setIsUploadingFiles] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [data, setData] = useState<ResourceData>({
     grade: 'Grade 10',
     term: 'Term 1',
@@ -145,12 +147,7 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
           const id = Math.random().toString(36).substr(2, 9);
           
           // Convert file to base64
-          const base64Data = await new Promise<string>((resolve, reject) => {
-            const reader = new FileReader();
-            reader.readAsDataURL(file);
-            reader.onload = () => resolve(reader.result as string);
-            reader.onerror = error => reject(error);
-          });
+          const base64Data = await readFileAsDataURL(file);
 
           // Upload to WordPress
           let response;
@@ -465,14 +462,14 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
                 <div key={file.id} className="p-6 bg-background rounded-2xl border border-border relative group animate-in fade-in slide-in-from-top-2">
                   <button
                     onClick={() => removeFile(file.id)}
-                    className="absolute top-4 right-4 p-2 text-primary-foreground/70 hover:text-destructive transition-colors"
+                    className="absolute top-4 right-4 p-2 text-muted-foreground hover:text-destructive transition-colors"
                   >
                     <Trash2 className="w-4 h-4" />
                   </button>
 
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
                     <div className="space-y-2">
-                      <label className="text-[10px] font-bold text-primary-foreground/70 uppercase tracking-wider">Subject</label>
+                      <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">Subject</label>
                       <input
                         type="text"
                         placeholder="e.g. Mathematics"
@@ -482,7 +479,7 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
                       />
                     </div>
                     <div className="space-y-2">
-                      <label className="text-[10px] font-bold text-primary-foreground/70 uppercase tracking-wider">File Name</label>
+                      <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">File Name</label>
                       <input
                         type="text"
                         placeholder="e.g. Grade 10 Math Paper 1"
@@ -492,7 +489,7 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
                       />
                     </div>
                     <div className="space-y-2">
-                      <label className="text-[10px] font-bold text-primary-foreground/70 uppercase tracking-wider">Format</label>
+                      <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">Format</label>
                       <select
                         className="w-full bg-card border border-border rounded-lg px-3 py-2 focus:ring-2 focus:ring-indigo-500 outline-none"
                         value={file.format}
@@ -507,7 +504,7 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
                     </div>
                   </div>
                   <div className="mt-4 space-y-2">
-                    <label className="text-[10px] font-bold text-primary-foreground/70 uppercase tracking-wider">Download URL (Optional - can be added later)</label>
+                    <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">Download URL (Optional - can be added later)</label>
                     <input
                       type="url"
                       placeholder="https://teacher.co.ke/wp-content/uploads/..."
@@ -521,7 +518,7 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
 
               {data.files.length === 0 && (
                 <div className="text-center py-12 border-2 border-dashed border-border rounded-2xl">
-                  <p className="text-primary-foreground/70">No files added yet. Click "Add File" to begin.</p>
+                  <p className="text-muted-foreground">No files added yet. Click "Add File" to begin.</p>
                 </div>
               )}
             </div>
@@ -559,13 +556,13 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
       {/* Recent Resources Section */}
       <div className="mt-12">
         <h3 className="text-xl font-bold text-foreground mb-4 flex items-center gap-2">
-          <History className="w-5 h-5 text-primary-foreground/70" /> Recent Resources
+          <History className="w-5 h-5 text-muted-foreground" /> Recent Resources
         </h3>
 
         {drafts.filter(d => d.type === "resource").length === 0 ? (
           <div className="text-center py-16 bg-card rounded-2xl border border-border border-dashed">
-            <FileText className="w-12 h-12 text-primary-foreground/80 mx-auto mb-3" />
-            <p className="text-primary-foreground/70 font-medium">
+            <FileText className="w-12 h-12 text-muted-foreground mx-auto mb-3" />
+            <p className="text-muted-foreground font-medium">
               You haven't generated any resources yet.
             </p>
           </div>
@@ -617,7 +614,7 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
                         </span>
                       )}
 
-                      <span className="text-[10px] font-bold text-primary-foreground/70 uppercase tracking-wider">
+                      <span className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">
                         {new Date(activeVersion.createdAt).toLocaleDateString()}
                       </span>
                       {activeVersion.scheduledAt && (
@@ -625,7 +622,7 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
                           📅 {new Date(activeVersion.scheduledAt).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}
                         </span>
                       )}
-                      <span className="text-[10px] font-bold text-primary-foreground uppercase">
+                      <span className="text-[10px] font-bold text-muted-foreground uppercase">
                         {(draft.versions || []).length} {(draft.versions || []).length === 1 ? 'Version' : 'Versions'}
                       </span>
                     </div>
@@ -637,27 +634,54 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
                     </p>
                   </div>
 
-                  <div className="flex-shrink-0 opacity-0 group-hover:opacity-100 transition-opacity flex items-center gap-2">
-                    <button
-                      onClick={async (e) => {
-                        e.stopPropagation();
-                        if (window.confirm("Are you sure you want to delete this resource draft?")) {
-                          try {
-                            const newDrafts = drafts.filter(d => d.id !== draft.id);
-                            setDrafts(newDrafts);
-                            if (auth.currentUser) {
-                              saveDraftsLocally(auth.currentUser.uid, newDrafts);
+                  <div className="flex-shrink-0 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity flex items-center gap-2">
+                    {confirmDeleteId === draft.id ? (
+                      <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          onClick={async (e) => {
+                            e.stopPropagation();
+                            try {
+                              const newDrafts = drafts.filter(d => d.id !== draft.id);
+                              setDrafts(newDrafts);
+                              if (auth.currentUser) {
+                                saveDraftsLocally(auth.currentUser.uid, newDrafts);
+                              }
+                              await deleteDoc(doc(db, "drafts", draft.id));
+                            } catch (err) {
+                              console.error("Failed to delete resource draft", err);
+                            } finally {
+                              setConfirmDeleteId(null);
                             }
-                          } catch (error) {
-                            console.error("Failed to delete resource draft", error);
-                          }
-                        }
-                      }}
-                      className="w-10 h-10 rounded-full bg-destructive/10 flex items-center justify-center text-destructive hover:bg-destructive hover:text-white transition-colors"
-                      title="Delete Draft"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
+                          }}
+                          className="px-3 py-2 rounded-xl bg-destructive text-white hover:bg-destructive/90 text-xs font-bold transition-colors"
+                        >
+                          Delete
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setConfirmDeleteId(null);
+                          }}
+                          className="px-3 py-2 rounded-xl bg-muted text-muted-foreground hover:text-foreground text-xs font-bold transition-colors"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setConfirmDeleteId(draft.id);
+                        }}
+                        className="w-10 h-10 rounded-full bg-destructive/10 flex items-center justify-center text-destructive hover:bg-destructive hover:text-white transition-colors"
+                        title="Delete Draft"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    )}
                     <div className="w-10 h-10 rounded-full bg-info/10 flex items-center justify-center text-info">
                       <ArrowRight className="w-5 h-5" />
                     </div>

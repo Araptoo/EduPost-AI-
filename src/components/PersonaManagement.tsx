@@ -9,6 +9,7 @@ import {
   MessageSquare, 
   Check,
   AlertCircle,
+  CheckCircle2,
   Loader2
 } from "lucide-react";
 import { 
@@ -33,6 +34,8 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
   const [isAdding, setIsAdding] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   
   const [formData, setFormData] = useState<Partial<Persona>>({
     name: "",
@@ -56,8 +59,9 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
   }, []);
 
   const handleSave = async () => {
+    setFeedback(null);
     if (!formData.name || !formData.instructions) {
-      alert("Name and Instructions are required.");
+      setFeedback({ type: "error", text: "Name and Instructions are required." });
       return;
     }
 
@@ -69,13 +73,10 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
         updatedAt: Date.now()
       };
 
-      // If setting as default, we might need to unset others, 
-      // but for simplicity we'll just save this one. 
-      // The app logic should handle picking the default.
-
       await setDoc(doc(db, "personas", id), personaData, { merge: true });
       await logActivity(editingId ? "persona_update" : "persona_create", `${editingId ? "Updated" : "Created"} persona: ${formData.name}`);
       
+      setFeedback({ type: "success", text: `Persona "${formData.name}" ${editingId ? "updated" : "created"}.` });
       setIsAdding(false);
       setEditingId(null);
       setFormData({
@@ -85,24 +86,27 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
         tone: "Professional",
         isDefault: false
       });
-    } catch (error) {
+    } catch (error: any) {
       handleFirestoreError(error, OperationType.WRITE, `personas/${editingId || 'new'}`);
-      alert("Failed to save persona. Check permissions.");
+      setFeedback({ type: "error", text: error?.message || "Failed to save persona. Check permissions." });
     }
   };
 
   const handleDelete = async (id: string, name: string) => {
-    if (!window.confirm(`Are you sure you want to delete the persona "${name}"?`)) return;
-    
+    setFeedback(null);
     try {
       await deleteDoc(doc(db, "personas", id));
       await logActivity("persona_delete", `Deleted persona: ${name}`);
-    } catch (error) {
+      setFeedback({ type: "success", text: `Deleted persona "${name}".` });
+      setConfirmDeleteId(null);
+    } catch (error: any) {
       handleFirestoreError(error, OperationType.DELETE, `personas/${id}`);
+      setFeedback({ type: "error", text: error?.message || "Failed to delete persona. Check permissions." });
     }
   };
 
   const startEdit = (persona: Persona) => {
+    setFeedback(null);
     setEditingId(persona.id);
     setFormData(persona);
     setIsAdding(true);
@@ -125,7 +129,7 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
         </div>
         {isSuperAdmin && !isAdding && (
           <button
-            onClick={() => setIsAdding(true)}
+            onClick={() => { setFeedback(null); setIsAdding(true); }}
             className="flex items-center justify-center gap-2 bg-emerald-500 hover:bg-emerald-600 text-white px-4 py-2 rounded-xl font-bold transition-all shadow-lg shadow-emerald-500/20 shrink-0"
           >
             <Plus className="w-4 h-4" />
@@ -133,6 +137,22 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
           </button>
         )}
       </div>
+
+      {feedback && (
+        <div className={`mb-6 p-4 rounded-2xl border text-xs font-medium flex items-center justify-between gap-3 ${
+          feedback.type === "error"
+            ? "bg-destructive/10 border-destructive/20 text-destructive"
+            : "bg-emerald-500/10 border-emerald-500/20 text-emerald-700 dark:text-emerald-300"
+        }`}>
+          <div className="flex items-center gap-2">
+            {feedback.type === "error" ? <AlertCircle className="w-4 h-4 shrink-0" /> : <CheckCircle2 className="w-4 h-4 shrink-0" />}
+            <span>{feedback.text}</span>
+          </div>
+          <button type="button" onClick={() => setFeedback(null)} className="p-1 rounded hover:bg-black/5">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {isAdding && (
         <div className="bg-card rounded-3xl shadow-xl border border-border p-8 mb-8 animate-in fade-in slide-in-from-top-4 duration-300">
@@ -146,7 +166,7 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
                 setEditingId(null);
                 setFormData({ name: "", description: "", instructions: "", tone: "Professional", isDefault: false });
               }}
-              className="text-primary-foreground/70 hover:text-muted-foreground"
+              className="text-muted-foreground hover:text-muted-foreground"
             >
               <X className="w-5 h-5" />
             </button>
@@ -211,7 +231,7 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
                   rows={8}
                   className="w-full bg-background border border-border rounded-xl px-4 py-3 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all font-mono text-sm leading-relaxed"
                 />
-                <p className="text-[10px] text-primary-foreground/70 mt-2 italic">
+                <p className="text-[10px] text-muted-foreground mt-2 italic">
                   Tip: Be specific about vocabulary, sentence length, and formatting preferences.
                 </p>
               </div>
@@ -252,7 +272,7 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
             )}
             
             <div className="flex items-start gap-4 mb-4">
-              <div className="w-12 h-12 bg-muted rounded-2xl flex items-center justify-center text-primary-foreground/70 group-hover:bg-emerald-50 group-hover:text-emerald-500 transition-colors">
+              <div className="w-12 h-12 bg-muted rounded-2xl flex items-center justify-center text-muted-foreground group-hover:bg-emerald-50 group-hover:text-emerald-500 transition-colors">
                 <UserCircle className="w-6 h-6" />
               </div>
               <div className="flex-1 min-w-0">
@@ -268,27 +288,48 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
             </p>
 
             <div className="flex items-center justify-between pt-4 border-t border-border">
-              <div className="flex items-center gap-2 text-primary-foreground/70">
+              <div className="flex items-center gap-2 text-muted-foreground">
                 <MessageSquare className="w-4 h-4" />
                 <span className="text-xs font-medium">Custom Instructions</span>
               </div>
               
               {isSuperAdmin && (
                 <div className="flex items-center gap-1">
-                  <button
-                    onClick={() => startEdit(persona)}
-                    className="p-2 text-primary-foreground/70 hover:text-emerald-500 hover:bg-emerald-50 rounded-lg transition-all"
-                    title="Edit"
-                  >
-                    <Edit3 className="w-4 h-4" />
-                  </button>
-                  <button
-                    onClick={() => handleDelete(persona.id, persona.name)}
-                    className="p-2 text-primary-foreground/70 hover:text-destructive hover:bg-destructive/10 rounded-lg transition-all"
-                    title="Delete"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
+                  {confirmDeleteId === persona.id ? (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleDelete(persona.id, persona.name)}
+                        className="px-2.5 py-1 bg-destructive text-white text-xs font-bold rounded-lg hover:bg-destructive/90 transition-colors"
+                      >
+                        Delete
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(null)}
+                        className="px-2.5 py-1 bg-muted text-muted-foreground text-xs font-bold rounded-lg hover:text-foreground transition-colors"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <>
+                      <button
+                        onClick={() => startEdit(persona)}
+                        className="p-2 text-muted-foreground hover:text-emerald-500 hover:bg-emerald-50 rounded-lg transition-all"
+                        title="Edit"
+                      >
+                        <Edit3 className="w-4 h-4" />
+                      </button>
+                      <button
+                        onClick={() => setConfirmDeleteId(persona.id)}
+                        className="p-2 text-muted-foreground hover:text-destructive hover:bg-destructive/10 rounded-lg transition-all"
+                        title="Delete"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </>
+                  )}
                 </div>
               )}
             </div>
@@ -298,7 +339,7 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
         {personas.length === 0 && !isAdding && (
           <div className="col-span-full py-20 text-center bg-card rounded-3xl border border-dashed border-border-dark">
             <div className="w-16 h-16 bg-background rounded-2xl flex items-center justify-center mx-auto mb-4">
-              <UserCircle className="w-8 h-8 text-primary-foreground" />
+              <UserCircle className="w-8 h-8 text-muted-foreground" />
             </div>
             <h3 className="text-lg font-bold text-foreground mb-1">No Personas Found</h3>
             <p className="text-muted-foreground text-sm mb-6">Create your first AI writing persona to get started.</p>

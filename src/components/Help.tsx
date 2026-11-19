@@ -53,7 +53,7 @@ export default function Help() {
 
       <div className="bg-card rounded-2xl shadow-sm border border-border p-8">
         <div className="relative max-w-2xl mx-auto mb-12">
-          <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-primary-foreground/70" />
+          <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-5 h-5 text-muted-foreground" />
           <input
             type="text"
             placeholder="Search for help..."
@@ -103,9 +103,9 @@ export default function Help() {
                 >
                   <span className="font-medium text-foreground">{faq.question}</span>
                   {openFaqIndex === index ? (
-                    <ChevronUp className="w-5 h-5 text-primary-foreground/70" />
+                    <ChevronUp className="w-5 h-5 text-muted-foreground" />
                   ) : (
-                    <ChevronDown className="w-5 h-5 text-primary-foreground/70" />
+                    <ChevronDown className="w-5 h-5 text-muted-foreground" />
                   )}
                 </button>
                 {openFaqIndex === index && (

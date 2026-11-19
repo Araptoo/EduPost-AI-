@@ -4,21 +4,69 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>EduAuto Post</title>
+    <meta name="description" content="AI-driven Content Automation Pipeline for teacher.co.ke" />
+    <meta property="og:title" content="EduAuto Post" />
+    <meta property="og:description" content="AI-driven Content Automation Pipeline for teacher.co.ke" />
     <link rel="manifest" href="/manifest.json" />
-    <meta name="theme-color" content="#10b981" />
-    <link rel="apple-touch-icon" href="/icon.png" />
-    <link rel="icon" href="/icon.png" />
+    <meta name="theme-color" content="#4f46e5" />
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="alternate icon" href="/favicon.ico" />
+    <link rel="apple-touch-icon" href="/icon.svg" />
   </head>
   <body>
     <div id="root"></div>
+    <script>
+      // Recover once if a stale cached HTML or chunk fails to load after a new publish
+      (function () {
+        var recoveryKey = 'eduauto_chunk_recovery';
+        function recoverFromStaleBundle() {
+          try {
+            if (sessionStorage.getItem(recoveryKey)) return;
+            sessionStorage.setItem(recoveryKey, '1');
+            var cleanup = [];
+            if ('caches' in window) {
+              cleanup.push(caches.keys().then(function (keys) {
+                return Promise.all(keys.map(function (k) { return caches.delete(k); }));
+              }));
+            }
+            if ('serviceWorker' in navigator) {
+              cleanup.push(navigator.serviceWorker.getRegistrations().then(function (regs) {
+                return Promise.all(regs.map(function (r) { return r.unregister(); }));
+              }));
+            }
+            Promise.all(cleanup).finally(function () {
+              window.location.reload();
+            });
+          } catch (e) {
+            // ignore
+          }
+        }
+        window.addEventListener('vite:preloadError', recoverFromStaleBundle);
+        window.addEventListener('error', function (event) {
+          var target = event && event.target;
+          if (target && (target.tagName === 'SCRIPT' || target.tagName === 'LINK')) {
+            var src = target.src || target.href || '';
+            if (src.indexOf('/assets/') !== -1) {
+              recoverFromStaleBundle();
+            }
+          }
+        }, true);
+        window.addEventListener('load', function () {
+          setTimeout(function () {
+            try { sessionStorage.removeItem(recoveryKey); } catch (e) {}
+          }, 5000);
+        });
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
     <script>
       if ('serviceWorker' in navigator) {
-        window.addEventListener('load', () => {
-          navigator.serviceWorker.register('/sw.js');
+        window.addEventListener('load', function () {
+          navigator.serviceWorker.register('/sw.js').then(function (reg) {
+            reg.update().catch(function () {});
+          }).catch(function () {});
         });
       }
     </script>
   </body>
 </html>
-

@@ -23,7 +23,9 @@ import {
   Shield,
   Bell,
   X,
-  Loader2
+  Loader2,
+  AlertCircle,
+  CheckCircle2
 } from "lucide-react";
 import { GoogleAuthProvider, signInWithPopup } from "firebase/auth";
 import { WPSettings, WPSite, SocialMediaConfig, BackupSettings, BrandAssets, Competitor, ApiOptimizationSettings, ImageOptimizationSettings, AiProvider } from "../types";
@@ -32,6 +34,7 @@ import { auth, db, handleFirestoreError, OperationType, sanitizeForFirestore } f
 import { collection, query, where, getDocs, doc, setDoc, collectionGroup } from "firebase/firestore";
 import { handleExportDatabase } from "../lib/dbExport";
 import { loadDraftsLocally, saveDraftsLocally } from "../lib/storage";
+import { readFileAsDataURL } from "../lib/imageUtils";
 
 export default function Settings({
   settings,
@@ -61,7 +64,7 @@ export default function Settings({
         type: "gemini",
         isEnabled: true,
         priority: 10,
-        models: ["gemini-3.8-flash", "gemini-3.1-flash-lite"],
+        models: ["gemini-4-hydrogen", "gemini-3.1-flash-lite"],
         isFree: true
       }
     ],
@@ -100,7 +103,7 @@ export default function Settings({
 
   const handleRemoveProvider = (id: string) => {
     if (id === "gemini-default") {
-      alert("Built-in Gemini provider cannot be removed.");
+      setStatusBanner({ type: "error", text: "Built-in Gemini provider cannot be removed." });
       return;
     }
     setOptSettings({
@@ -127,6 +130,9 @@ export default function Settings({
   const [newCategory, setNewCategory] = useState("");
   const [isExportingDb, setIsExportingDb] = useState(false);
   const [exportDbStatus, setExportDbStatus] = useState("");
+  const [statusBanner, setStatusBanner] = useState<{ type: "success" | "error" | "info"; text: string } | null>(null);
+  const [pendingRestoreData, setPendingRestoreData] = useState<any | null>(null);
+  const [isGeneratingIcon, setIsGeneratingIcon] = useState(false);
 
   const handleAddCategory = () => {
     if (newCategory.trim() && !categories.includes(newCategory.trim())) {
@@ -151,21 +157,73 @@ export default function Settings({
     }
   };
 
-  const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleLogoUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
     if (file.size > 1024 * 1024) { // 1MB limit
-      alert("Logo file size must be less than 1MB.");
+      setStatusBanner({ type: "error", text: "Logo file size must be less than 1MB." });
+      e.target.value = "";
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const base64 = event.target?.result as string;
+    try {
+      const base64 = await readFileAsDataURL(file);
       handleUpdateBrandAssets({ logoUrl: base64 });
-    };
-    reader.readAsDataURL(file);
+      setStatusBanner({ type: "success", text: "Logo uploaded. Remember to click Save All Configurations." });
+    } catch (err: any) {
+      console.warn("Logo read failed:", err);
+      setStatusBanner({ type: "error", text: err?.message || "Failed to read logo file." });
+    } finally {
+      e.target.value = "";
+    }
+  };
+
+  const [siteTests, setSiteTests] = useState<Record<string, { testing: boolean; ok?: boolean; message?: string }>>({});
+
+  const handleTestSite = async (site: WPSite) => {
+    setSiteTests((prev) => ({ ...prev, [site.id]: { testing: true } }));
+    try {
+      const res = await fetch("/api/wp-test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          wpUrl: site.wpUrl,
+          username: site.username,
+          password: site.appPassword,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) {
+        setSiteTests((prev) => ({
+          ...prev,
+          [site.id]: { testing: false, ok: false, message: data.error || "Connection failed" },
+        }));
+        return;
+      }
+      const { name, roles, capabilities } = data.user;
+      const missing: string[] = [];
+      if (!capabilities.editPosts) missing.push("create posts");
+      if (!capabilities.publishPosts) missing.push("publish posts");
+      if (!capabilities.uploadFiles) missing.push("upload media");
+      if (!capabilities.manageCategories) missing.push("create categories");
+      const capSummary = missing.length === 0
+        ? "All permissions OK (posts, media, categories)."
+        : `Missing capabilities: ${missing.join(", ")}.`;
+      setSiteTests((prev) => ({
+        ...prev,
+        [site.id]: {
+          testing: false,
+          ok: capabilities.editPosts && capabilities.uploadFiles,
+          message: `Connected as "${name}" (role: ${roles.join(", ") || "none"}). ${capSummary}`,
+        },
+      }));
+    } catch (err: any) {
+      setSiteTests((prev) => ({
+        ...prev,
+        [site.id]: { testing: false, ok: false, message: err?.message || "Network error testing connection" },
+      }));
+    }
   };
 
   const handleAddSite = () => {
@@ -263,10 +321,11 @@ export default function Settings({
       }
 
       setSaved(true);
+      setStatusBanner({ type: "success", text: "Settings saved successfully." });
       setTimeout(() => setSaved(false), 3000);
-    } catch (error) {
+    } catch (error: any) {
       console.error("Failed to save settings", error);
-      alert("Failed to save settings. Please check your permissions.");
+      setStatusBanner({ type: "error", text: error?.message || "Failed to save settings. Please check your permissions." });
     }
   };
 
@@ -303,18 +362,18 @@ export default function Settings({
       if (accessToken) {
         setBackup({ ...backup, googleDriveEnabled: true });
         localStorage.setItem("google_drive_token", accessToken);
-        alert("Google Drive connected successfully!");
+        setStatusBanner({ type: "success", text: "Google Drive connected successfully!" });
       }
     } catch (err: any) {
       console.error("Google Drive Auth Error:", err);
-      alert("Failed to connect Google Drive: " + err.message);
+      setStatusBanner({ type: "error", text: "Failed to connect Google Drive: " + err.message });
     }
   };
 
   const handleBackupToDrive = async () => {
     const token = localStorage.getItem("google_drive_token");
     if (!token) {
-      alert("Please connect Google Drive first.");
+      setStatusBanner({ type: "error", text: "Please connect Google Drive first." });
       return;
     }
 
@@ -349,13 +408,86 @@ export default function Settings({
       const result = await res.json();
       if (res.ok) {
         setBackup({ ...backup, lastBackupAt: Date.now() });
-        alert("Backup uploaded to Google Drive successfully!");
+        setStatusBanner({ type: "success", text: "Backup uploaded to Google Drive successfully!" });
       } else {
         throw new Error(result.error || "Failed to upload backup");
       }
     } catch (err: any) {
       console.error("Drive Backup Error:", err);
-      alert("Error backing up to Drive: " + err.message);
+      setStatusBanner({ type: "error", text: "Error backing up to Drive: " + err.message });
+    }
+  };
+
+  const executeCollectionRestore = async (data: any) => {
+    setPendingRestoreData(null);
+    const isSuper = isSuperAdmin || auth.currentUser?.email === "fredaraptoo@gmail.com";
+    try {
+      setExportDbStatus("Restoring database collections...");
+      const collections = data.collections;
+
+      if (collections.personas && Array.isArray(collections.personas)) {
+        setExportDbStatus("Restoring personas...");
+        for (const p of collections.personas) {
+          if (isSuper && p.id) {
+            await setDoc(doc(db, "personas", p.id), sanitizeForFirestore(p));
+          }
+        }
+      }
+
+      if (collections.sites && Array.isArray(collections.sites)) {
+        setExportDbStatus("Restoring WordPress sites...");
+        for (const s of collections.sites) {
+          if (isSuper && s.id) {
+            await setDoc(doc(db, "sites", s.id), sanitizeForFirestore(s));
+          }
+        }
+      }
+
+      if (collections.drafts && Array.isArray(collections.drafts)) {
+        setExportDbStatus("Restoring article drafts...");
+        for (const draft of collections.drafts) {
+          if (draft.id && (isSuper || draft.userId === auth.currentUser?.uid)) {
+            await setDoc(doc(db, "drafts", draft.id), sanitizeForFirestore(draft));
+          }
+        }
+      }
+
+      if (collections.versions && Array.isArray(collections.versions)) {
+        setExportDbStatus("Restoring draft versions...");
+        for (const ver of collections.versions) {
+          if (ver.id && ver.parentDraftId && (isSuper || ver.userId === auth.currentUser?.uid)) {
+            await setDoc(doc(db, "drafts", ver.parentDraftId, "versions", ver.id), sanitizeForFirestore(ver));
+          }
+        }
+      }
+
+      if (collections.settings && Array.isArray(collections.settings)) {
+        setExportDbStatus("Restoring user settings...");
+        for (const s of collections.settings) {
+          if (s.userId && (isSuper || s.userId === auth.currentUser?.uid)) {
+            await setDoc(doc(db, "settings", s.userId), sanitizeForFirestore(s));
+          }
+        }
+      }
+
+      const myRestoredSettings = collections.settings?.find((s: any) => s.userId === auth.currentUser?.uid);
+      if (myRestoredSettings) {
+        setSites(myRestoredSettings.sites || []);
+        setBrandVoice(myRestoredSettings.brandVoice || "");
+        setApiOptimization(myRestoredSettings.apiOptimization || "balanced");
+        setSocialMedia(myRestoredSettings.socialMedia || {});
+        setBackup(myRestoredSettings.backup || { autoBackup: false, googleDriveEnabled: false });
+        setBrandAssets(myRestoredSettings.brandAssets || { primaryColor: "#10b981", fontFamily: "sans-serif", borderStyle: "none" });
+        setCompetitors(myRestoredSettings.competitors || []);
+        setCategories(myRestoredSettings.categories || []);
+      }
+
+      setExportDbStatus("Full database restore completed successfully!");
+      setTimeout(() => setExportDbStatus(""), 4000);
+      setStatusBanner({ type: "success", text: "Database export restored successfully!" });
+    } catch (err: any) {
+      setExportDbStatus("");
+      setStatusBanner({ type: "error", text: "Failed to restore database export: " + (err?.message || "Unknown error") });
     }
   };
 
@@ -364,7 +496,7 @@ export default function Settings({
     input.type = "file";
     input.accept = "application/json";
     input.onchange = async (e: any) => {
-      const file = e.target.files[0];
+      const file = e.target.files?.[0];
       if (!file) return;
       
       const reader = new FileReader();
@@ -373,73 +505,7 @@ export default function Settings({
           const data = JSON.parse(event.target.result);
           
           if (data.collections) {
-            const isSuper = isSuperAdmin || auth.currentUser?.email === "fredaraptoo@gmail.com";
-            const confirmRestore = window.confirm("This file contains a complete database export. Do you want to restore all collections to Firestore? This will overwrite or create documents with matching IDs.");
-            if (!confirmRestore) return;
-
-            setExportDbStatus("Restoring database collections...");
-            const collections = data.collections;
-
-            if (collections.personas && Array.isArray(collections.personas)) {
-              setExportDbStatus("Restoring personas...");
-              for (const p of collections.personas) {
-                if (isSuper && p.id) {
-                  await setDoc(doc(db, "personas", p.id), sanitizeForFirestore(p));
-                }
-              }
-            }
-
-            if (collections.sites && Array.isArray(collections.sites)) {
-              setExportDbStatus("Restoring WordPress sites...");
-              for (const s of collections.sites) {
-                if (isSuper && s.id) {
-                  await setDoc(doc(db, "sites", s.id), sanitizeForFirestore(s));
-                }
-              }
-            }
-
-            if (collections.drafts && Array.isArray(collections.drafts)) {
-              setExportDbStatus("Restoring article drafts...");
-              for (const draft of collections.drafts) {
-                if (draft.id && (isSuper || draft.userId === auth.currentUser?.uid)) {
-                  await setDoc(doc(db, "drafts", draft.id), sanitizeForFirestore(draft));
-                }
-              }
-            }
-
-            if (collections.versions && Array.isArray(collections.versions)) {
-              setExportDbStatus("Restoring draft versions...");
-              for (const ver of collections.versions) {
-                if (ver.id && ver.parentDraftId && (isSuper || ver.userId === auth.currentUser?.uid)) {
-                  await setDoc(doc(db, "drafts", ver.parentDraftId, "versions", ver.id), sanitizeForFirestore(ver));
-                }
-              }
-            }
-
-            if (collections.settings && Array.isArray(collections.settings)) {
-              setExportDbStatus("Restoring user settings...");
-              for (const s of collections.settings) {
-                if (s.userId && (isSuper || s.userId === auth.currentUser?.uid)) {
-                  await setDoc(doc(db, "settings", s.userId), sanitizeForFirestore(s));
-                }
-              }
-            }
-
-            const myRestoredSettings = collections.settings?.find((s: any) => s.userId === auth.currentUser?.uid);
-            if (myRestoredSettings) {
-              setSites(myRestoredSettings.sites || []);
-              setBrandVoice(myRestoredSettings.brandVoice || "");
-              setApiOptimization(myRestoredSettings.apiOptimization || "balanced");
-              setSocialMedia(myRestoredSettings.socialMedia || {});
-              setBackup(myRestoredSettings.backup || { autoBackup: false, googleDriveEnabled: false });
-              setBrandAssets(myRestoredSettings.brandAssets || { primaryColor: "#10b981", fontFamily: "sans-serif", borderStyle: "none" });
-              setCompetitors(myRestoredSettings.competitors || []);
-              setCategories(myRestoredSettings.categories || []);
-            }
-
-            setExportDbStatus("Full database restore completed successfully!");
-            setTimeout(() => setExportDbStatus(""), 4000);
-            alert("Database export restored successfully!");
+            setPendingRestoreData(data);
             return;
           }
 
@@ -464,12 +530,12 @@ export default function Settings({
                 status: draft.status || activeVersion?.status || "draft",
               }));
             }
-            alert("Settings and drafts restored successfully! Click Save to apply.");
+            setStatusBanner({ type: "success", text: "Settings and drafts restored successfully! Click Save All Configurations to apply." });
           } else {
-            alert("Settings restored successfully! Click Save to apply.");
+            setStatusBanner({ type: "success", text: "Settings restored successfully! Click Save All Configurations to apply." });
           }
         } catch (err: any) {
-          alert("Failed to restore data: " + err.message);
+          setStatusBanner({ type: "error", text: "Failed to restore data: " + err.message });
         }
       };
       reader.readAsText(file);
@@ -478,10 +544,14 @@ export default function Settings({
   };
 
   const handleGenerateIcon = async () => {
-    alert("Generating app icon... This might take a moment.");
+    setIsGeneratingIcon(true);
+    setStatusBanner({ type: "info", text: "Generating AI app icon... This might take a moment." });
     try {
       const { generateImage } = await import("../lib/gemini");
-      const base64 = await generateImage("A modern, professional app icon for an educational content management system called EduAuto. Stylized 'E' with a gear, emerald green and slate blue, minimalist flat design.");
+      const base64 = await generateImage(
+        "A modern, professional app icon for an educational content management system called EduAuto. Stylized 'E' with a gear, emerald green and slate blue, minimalist flat design.",
+        optSettings
+      );
       
       const link = document.createElement("a");
       link.href = base64;
@@ -490,15 +560,17 @@ export default function Settings({
       link.click();
       document.body.removeChild(link);
       
-      alert("Icon generated! Please upload this to your /public folder as icon-512.png and icon-192.png to complete PWA setup.");
+      setStatusBanner({ type: "success", text: "Icon generated and downloaded! Upload it to /public as icon-512.png and icon-192.png." });
     } catch (err: any) {
       console.error("Icon Generation Error:", err);
-      alert("Failed to generate icon: " + err.message);
+      setStatusBanner({ type: "error", text: "Failed to generate icon: " + (err?.message || "Unknown error") });
+    } finally {
+      setIsGeneratingIcon(false);
     }
   };
 
   return (
-    <div className="max-w-4xl mx-auto py-8 px-6 pb-24">
+    <div className="max-w-4xl mx-auto py-8 px-6 pb-32">
       <div className="mb-8">
         <h2 className="text-3xl font-bold text-foreground tracking-tight">
           Settings
@@ -507,6 +579,57 @@ export default function Settings({
           Configure your sites, social media, and data safety.
         </p>
       </div>
+
+      {statusBanner && (
+        <div className={`mb-6 p-4 rounded-2xl border text-xs font-medium flex items-center justify-between gap-3 ${
+          statusBanner.type === "error"
+            ? "bg-destructive/10 border-destructive/20 text-destructive"
+            : statusBanner.type === "info"
+              ? "bg-info/10 border-info/20 text-info"
+              : "bg-emerald-500/10 border-emerald-500/20 text-emerald-700 dark:text-emerald-300"
+        }`}>
+          <div className="flex items-center gap-2">
+            {statusBanner.type === "error" ? (
+              <AlertCircle className="w-4 h-4 shrink-0" />
+            ) : statusBanner.type === "info" ? (
+              <Loader2 className={`w-4 h-4 shrink-0 ${isGeneratingIcon ? "animate-spin" : ""}`} />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+            )}
+            <span>{statusBanner.text}</span>
+          </div>
+          <button type="button" onClick={() => setStatusBanner(null)} className="p-1 rounded hover:bg-black/5">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {pendingRestoreData && (
+        <div className="mb-6 p-5 rounded-2xl border border-warning/40 bg-warning/10 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <p className="text-sm font-bold text-foreground">Confirm Full Database Restore</p>
+            <p className="text-xs text-muted-foreground">
+              This backup contains full Firestore collections. Restoring will overwrite or create documents with matching IDs.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => executeCollectionRestore(pendingRestoreData)}
+              className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition-colors"
+            >
+              Confirm Restore
+            </button>
+            <button
+              type="button"
+              onClick={() => setPendingRestoreData(null)}
+              className="px-4 py-2 bg-card border border-border text-muted-foreground hover:text-foreground rounded-xl text-xs font-bold transition-colors"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="flex items-center gap-1 mb-8 bg-muted p-1 rounded-xl w-fit overflow-x-auto max-w-full">
         {(["general", "ai", "branding", "sites", "social", "data", "competitors", "usage"] as const).map((tab) => (
@@ -532,7 +655,7 @@ export default function Settings({
 
             <div className="space-y-6">
               <div className="space-y-2">
-                <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Default Brand Voice</label>
+                <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Default Brand Voice</label>
                 <textarea
                   className="w-full px-4 py-3 bg-background border border-border rounded-xl focus:bg-card focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 outline-none transition-all text-sm"
                   rows={4}
@@ -543,7 +666,7 @@ export default function Settings({
               </div>
 
               <div className="space-y-2">
-                <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Categories</label>
+                <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Categories</label>
                 <div className="flex gap-2 mb-4">
                   <input
                     type="text"
@@ -596,7 +719,7 @@ export default function Settings({
             {imageOpt.enabled && (
               <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                 <div className="space-y-2">
-                  <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Max Width (px)</label>
+                  <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Max Width (px)</label>
                   <input
                     type="number"
                     value={imageOpt.maxWidth}
@@ -605,7 +728,7 @@ export default function Settings({
                   />
                 </div>
                 <div className="space-y-2">
-                  <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Max Size (KB)</label>
+                  <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Max Size (KB)</label>
                   <input
                     type="number"
                     value={imageOpt.maxSizeKB}
@@ -614,7 +737,7 @@ export default function Settings({
                   />
                 </div>
                 <div className="space-y-2">
-                  <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Format</label>
+                  <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Format</label>
                   <select
                     value={imageOpt.format}
                     onChange={(e) => setImageOpt({ ...imageOpt, format: e.target.value as any })}
@@ -660,18 +783,18 @@ export default function Settings({
 
             <div className="space-y-8">
               <div className="space-y-4">
-                <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Optimization Strategy</label>
+                <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Optimization Strategy</label>
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                   <button
                     onClick={() => setOptSettings({ ...optSettings, level: "quality" })}
                     className={`p-4 rounded-2xl border-2 transition-all text-left ${optSettings.level === "quality" ? "border-emerald-500 bg-emerald-50" : "border-border hover:border-border"}`}
                   >
                     <div className="flex items-center gap-2 mb-2">
-                      <ShieldCheck className={`w-5 h-5 ${optSettings.level === "quality" ? "text-emerald-500" : "text-primary-foreground/70"}`} />
+                      <ShieldCheck className={`w-5 h-5 ${optSettings.level === "quality" ? "text-emerald-500" : "text-muted-foreground"}`} />
                       <span className="font-bold text-sm">Quality First</span>
                     </div>
                     <p className="text-[10px] text-muted-foreground leading-relaxed">
-                      Uses Gemini 1.5 Pro for maximum accuracy.
+                      Uses Gemini 4 Pro / Hydrogen for maximum accuracy.
                     </p>
                   </button>
                   
@@ -680,7 +803,7 @@ export default function Settings({
                     className={`p-4 rounded-2xl border-2 transition-all text-left ${optSettings.level === "balanced" ? "border-info bg-info/10" : "border-border hover:border-border"}`}
                   >
                     <div className="flex items-center gap-2 mb-2">
-                      <Zap className={`w-5 h-5 ${optSettings.level === "balanced" ? "text-info" : "text-primary-foreground/70"}`} />
+                      <Zap className={`w-5 h-5 ${optSettings.level === "balanced" ? "text-info" : "text-muted-foreground"}`} />
                       <span className="font-bold text-sm">Balanced</span>
                     </div>
                     <p className="text-[10px] text-muted-foreground leading-relaxed">
@@ -693,11 +816,11 @@ export default function Settings({
                     className={`p-4 rounded-2xl border-2 transition-all text-left ${optSettings.level === "cost" ? "border-warning bg-warning/10" : "border-border hover:border-border"}`}
                   >
                     <div className="flex items-center gap-2 mb-2">
-                      <Coins className={`w-5 h-5 ${optSettings.level === "cost" ? "text-warning" : "text-primary-foreground/70"}`} />
+                      <Coins className={`w-5 h-5 ${optSettings.level === "cost" ? "text-warning" : "text-muted-foreground"}`} />
                       <span className="font-bold text-sm">Cost Saver</span>
                     </div>
                     <p className="text-[10px] text-muted-foreground leading-relaxed">
-                      Uses Gemini 1.5 Flash for everything.
+                      Uses Gemini 3.1 Flash Lite for everything.
                     </p>
                   </button>
                 </div>
@@ -747,7 +870,7 @@ export default function Settings({
 
                 <div className="space-y-4">
                   <div className="space-y-2">
-                    <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Daily Token Budget</label>
+                    <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Daily Token Budget</label>
                     <div className="flex items-center gap-2">
                       <input
                         type="number"
@@ -756,12 +879,12 @@ export default function Settings({
                         className="w-full bg-background border border-border rounded-xl px-4 py-2 text-sm outline-none"
                         placeholder="0 for unlimited"
                       />
-                      <span className="text-[10px] text-primary-foreground/70 font-bold">TOKENS</span>
+                      <span className="text-[10px] text-muted-foreground font-bold">TOKENS</span>
                     </div>
                   </div>
 
                   <div className="space-y-2">
-                    <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Context Window Limit</label>
+                    <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Context Window Limit</label>
                     <div className="flex items-center gap-2">
                       <input
                         type="number"
@@ -769,7 +892,7 @@ export default function Settings({
                         onChange={(e) => setOptSettings({ ...optSettings, contextLimit: parseInt(e.target.value) || 2000 })}
                         className="w-full bg-background border border-border rounded-xl px-4 py-2 text-sm outline-none"
                       />
-                      <span className="text-[10px] text-primary-foreground/70 font-bold">CHARS</span>
+                      <span className="text-[10px] text-muted-foreground font-bold">CHARS</span>
                     </div>
                   </div>
                 </div>
@@ -777,7 +900,7 @@ export default function Settings({
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6 pt-4 border-t border-border">
                 <div className="space-y-2">
-                  <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Max Article Tokens</label>
+                  <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Max Article Tokens</label>
                   <input
                     type="number"
                     value={optSettings.maxArticleTokens}
@@ -786,7 +909,7 @@ export default function Settings({
                   />
                 </div>
                 <div className="space-y-2">
-                  <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Max Utility Tokens</label>
+                  <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Max Utility Tokens</label>
                   <input
                     type="number"
                     value={optSettings.maxUtilityTokens}
@@ -898,7 +1021,7 @@ export default function Settings({
                       onChange={(e) => {
                         const type = e.target.value as any;
                         let models = ["gpt-4o", "gpt-4o-mini"];
-                        if (type === 'gemini') models = ["gemini-1.5-pro", "gemini-1.5-flash"];
+                        if (type === 'gemini') models = ["gemini-4-hydrogen", "gemini-3.1-flash-lite"];
                         if (type === 'anthropic') models = ["claude-3-5-sonnet-latest", "claude-3-haiku-20240307"];
                         if (type === 'groq') models = ["llama-3.1-70b-versatile", "mixtral-8x7b-32768"];
                         setNewProvider({...newProvider, type, models});
@@ -965,7 +1088,7 @@ export default function Settings({
             
             <div className="space-y-4">
               <div className="space-y-2">
-                <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Select Brand Configuration</label>
+                <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Select Brand Configuration</label>
                 <select
                   value={selectedBrandSiteId}
                   onChange={(e) => setSelectedBrandSiteId(e.target.value)}
@@ -979,7 +1102,7 @@ export default function Settings({
               </div>
 
               <div className="space-y-2">
-                <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Logo Upload</label>
+                <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Logo Upload</label>
                 <div className="flex items-center gap-4">
                   {currentBrandAssets.logoUrl ? (
                     <div className="relative w-16 h-16 rounded-xl border border-border overflow-hidden bg-background flex items-center justify-center">
@@ -992,7 +1115,7 @@ export default function Settings({
                       </button>
                     </div>
                   ) : (
-                    <div className="w-16 h-16 rounded-xl border-2 border-dashed border-border bg-background flex items-center justify-center text-primary-foreground/70">
+                    <div className="w-16 h-16 rounded-xl border-2 border-dashed border-border bg-background flex items-center justify-center text-muted-foreground">
                       <ImageIcon className="w-6 h-6" />
                     </div>
                   )}
@@ -1007,13 +1130,13 @@ export default function Settings({
                         onChange={handleLogoUpload}
                       />
                     </label>
-                    <p className="text-[10px] text-primary-foreground/70 mt-2">Max 1MB. PNG, JPG, or SVG.</p>
+                    <p className="text-[10px] text-muted-foreground mt-2">Max 1MB. PNG, JPG, or SVG.</p>
                   </div>
                 </div>
               </div>
 
               <div className="space-y-2">
-                <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Logo URL (Fallback)</label>
+                <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Logo URL (Fallback)</label>
                 <input
                   type="text"
                   value={currentBrandAssets.logoUrl || ""}
@@ -1025,7 +1148,7 @@ export default function Settings({
 
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Primary Color</label>
+                  <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Primary Color</label>
                   <div className="flex gap-2">
                     <input
                       type="color"
@@ -1042,7 +1165,7 @@ export default function Settings({
                   </div>
                 </div>
                 <div className="space-y-2">
-                  <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Font Family</label>
+                  <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Font Family</label>
                   <select
                     value={currentBrandAssets.fontFamily || "sans-serif"}
                     onChange={(e) => handleUpdateBrandAssets({ fontFamily: e.target.value })}
@@ -1058,7 +1181,7 @@ export default function Settings({
               </div>
 
               <div className="space-y-2">
-                <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Border Style</label>
+                <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Border Style</label>
                 <div className="grid grid-cols-3 gap-2">
                   {(["none", "thin", "thick"] as const).map((style) => (
                     <button
@@ -1074,7 +1197,7 @@ export default function Settings({
 
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
-                  <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Text Color</label>
+                  <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Text Color</label>
                   <div className="flex gap-2">
                     <input
                       type="color"
@@ -1091,7 +1214,7 @@ export default function Settings({
                   </div>
                 </div>
                 <div className="space-y-2">
-                  <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Textbox Color</label>
+                  <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Textbox Color</label>
                   <div className="flex gap-2">
                     <input
                       type="color"
@@ -1110,7 +1233,7 @@ export default function Settings({
               </div>
 
               <div className="space-y-2">
-                <label className="block text-[10px] font-bold text-primary-foreground/70 uppercase tracking-widest">Logo Size ({currentBrandAssets.logoSize || 15}%)</label>
+                <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Logo Size ({currentBrandAssets.logoSize || 15}%)</label>
                 <input
                   type="range"
                   min="5"
@@ -1158,7 +1281,7 @@ export default function Settings({
           <div className="space-y-6">
             {sites.length === 0 ? (
               <div className="text-center py-12 bg-background rounded-2xl border border-border border-dashed">
-                <Globe className="w-12 h-12 text-primary-foreground mx-auto mb-3" />
+                <Globe className="w-12 h-12 text-muted-foreground mx-auto mb-3" />
                 <p className="text-muted-foreground font-medium">No sites configured yet.</p>
               </div>
             ) : (
@@ -1176,7 +1299,7 @@ export default function Settings({
                           placeholder="Site Name"
                         />
                       </div>
-                      <button onClick={() => handleRemoveSite(site.id)} className="p-2 text-primary-foreground/70 hover:text-destructive transition-colors">
+                      <button onClick={() => handleRemoveSite(site.id)} className="p-2 text-muted-foreground hover:text-destructive transition-colors">
                         <Trash2 className="w-5 h-5" />
                       </button>
                     </div>
@@ -1202,6 +1325,26 @@ export default function Settings({
                         value={site.appPassword}
                         onChange={(e) => handleUpdateSite(site.id, { appPassword: e.target.value })}
                       />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+                      <button
+                        type="button"
+                        onClick={() => handleTestSite(site)}
+                        disabled={siteTests[site.id]?.testing || !site.wpUrl || !site.username || !site.appPassword}
+                        className="inline-flex items-center gap-2 px-3 py-1.5 bg-muted hover:bg-muted/80 text-foreground border border-border rounded-lg text-xs font-bold transition-all disabled:opacity-50"
+                      >
+                        {siteTests[site.id]?.testing ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
+                        )}
+                        Test Connection &amp; Role
+                      </button>
+                      {siteTests[site.id]?.message && (
+                        <p className={`text-xs font-medium ${siteTests[site.id]?.ok ? "text-emerald-600 dark:text-emerald-400" : "text-amber-600 dark:text-amber-400"}`}>
+                          {siteTests[site.id]?.message}
+                        </p>
+                      )}
                     </div>
                   </div>
                 </div>
@@ -1233,14 +1376,14 @@ export default function Settings({
                   placeholder="Page ID"
                   className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
                   value={socialMedia.facebook?.pageId || ""}
-                  onChange={(e) => setSocialMedia({...socialMedia, facebook: { ...socialMedia.facebook!, pageId: e.target.value }})}
+                  onChange={(e) => setSocialMedia({...socialMedia, facebook: { ...(socialMedia.facebook || { accessToken: "" }), pageId: e.target.value }})}
                 />
                 <input 
                   type="password" 
                   placeholder="Page Access Token"
                   className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
                   value={socialMedia.facebook?.accessToken || ""}
-                  onChange={(e) => setSocialMedia({...socialMedia, facebook: { ...socialMedia.facebook!, accessToken: e.target.value }})}
+                  onChange={(e) => setSocialMedia({...socialMedia, facebook: { ...(socialMedia.facebook || { pageId: "" }), accessToken: e.target.value }})}
                 />
               </div>
             </div>
@@ -1259,14 +1402,14 @@ export default function Settings({
                   placeholder="API Key"
                   className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
                   value={socialMedia.twitter?.apiKey || ""}
-                  onChange={(e) => setSocialMedia({...socialMedia, twitter: { ...socialMedia.twitter!, apiKey: e.target.value }})}
+                  onChange={(e) => setSocialMedia({...socialMedia, twitter: { ...(socialMedia.twitter || { apiKey: "", apiSecret: "", accessToken: "", accessSecret: "" }), apiKey: e.target.value }})}
                 />
                 <input 
                   type="password" 
                   placeholder="API Secret"
                   className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
                   value={socialMedia.twitter?.apiSecret || ""}
-                  onChange={(e) => setSocialMedia({...socialMedia, twitter: { ...socialMedia.twitter!, apiSecret: e.target.value }})}
+                  onChange={(e) => setSocialMedia({...socialMedia, twitter: { ...(socialMedia.twitter || { apiKey: "", apiSecret: "", accessToken: "", accessSecret: "" }), apiSecret: e.target.value }})}
                 />
               </div>
             </div>
@@ -1286,14 +1429,14 @@ export default function Settings({
                   placeholder="Bot Token"
                   className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
                   value={socialMedia.telegram?.botToken || ""}
-                  onChange={(e) => setSocialMedia({...socialMedia, telegram: { ...socialMedia.telegram!, botToken: e.target.value }})}
+                  onChange={(e) => setSocialMedia({...socialMedia, telegram: { ...(socialMedia.telegram || { chatId: "" }), botToken: e.target.value }})}
                 />
                 <input 
                   type="text" 
                   placeholder="Chat ID"
                   className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
                   value={socialMedia.telegram?.chatId || ""}
-                  onChange={(e) => setSocialMedia({...socialMedia, telegram: { ...socialMedia.telegram!, chatId: e.target.value }})}
+                  onChange={(e) => setSocialMedia({...socialMedia, telegram: { ...(socialMedia.telegram || { botToken: "" }), chatId: e.target.value }})}
                 />
               </div>
             </div>
@@ -1362,7 +1505,7 @@ export default function Settings({
               </button>
 
               <button onClick={handleBackupNow} className="flex items-center justify-center gap-3 p-4 bg-card border border-border rounded-2xl hover:bg-background transition-all group">
-                <Download className="w-5 h-5 text-primary-foreground/70 group-hover:text-emerald-500" />
+                <Download className="w-5 h-5 text-muted-foreground group-hover:text-emerald-500" />
                 <div className="text-left">
                   <p className="font-bold text-foreground text-sm">Manual Backup</p>
                   <p className="text-[10px] text-muted-foreground">Export to JSON</p>
@@ -1370,17 +1513,21 @@ export default function Settings({
               </button>
 
               <button onClick={handleRestore} className="flex items-center justify-center gap-3 p-4 bg-card border border-border rounded-2xl hover:bg-background transition-all group">
-                <Upload className="w-5 h-5 text-primary-foreground/70 group-hover:text-info" />
+                <Upload className="w-5 h-5 text-muted-foreground group-hover:text-info" />
                 <div className="text-left">
                   <p className="font-bold text-foreground text-sm">Restore Data</p>
                   <p className="text-[10px] text-muted-foreground">Import from file</p>
                 </div>
               </button>
 
-              <button onClick={handleGenerateIcon} className="flex items-center justify-center gap-3 p-4 bg-card border border-border rounded-2xl hover:bg-background transition-all group">
-                <Layout className="w-5 h-5 text-primary-foreground/70 group-hover:text-warning" />
+              <button onClick={handleGenerateIcon} disabled={isGeneratingIcon} className="flex items-center justify-center gap-3 p-4 bg-card border border-border rounded-2xl hover:bg-background transition-all group disabled:opacity-50">
+                {isGeneratingIcon ? (
+                  <Loader2 className="w-5 h-5 text-warning animate-spin" />
+                ) : (
+                  <Layout className="w-5 h-5 text-muted-foreground group-hover:text-warning" />
+                )}
                 <div className="text-left">
-                  <p className="font-bold text-foreground text-sm">Generate Icon</p>
+                  <p className="font-bold text-foreground text-sm">{isGeneratingIcon ? "Generating..." : "Generate Icon"}</p>
                   <p className="text-[10px] text-muted-foreground">AI PWA icon</p>
                 </div>
               </button>
@@ -1413,7 +1560,7 @@ export default function Settings({
                 <div className="flex items-center justify-between gap-4">
                   <div className="flex-1 grid grid-cols-1 md:grid-cols-2 gap-4">
                     <div className="space-y-1.5">
-                      <label className="text-[10px] font-bold text-primary-foreground/70 uppercase tracking-wider">Name</label>
+                      <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">Name</label>
                       <input
                         type="text"
                         value={competitor.name}
@@ -1423,7 +1570,7 @@ export default function Settings({
                       />
                     </div>
                     <div className="space-y-1.5">
-                      <label className="text-[10px] font-bold text-primary-foreground/70 uppercase tracking-wider">Blog URL</label>
+                      <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">Blog URL</label>
                       <input
                         type="url"
                         value={competitor.url}
@@ -1435,7 +1582,7 @@ export default function Settings({
                   </div>
                   <button
                     onClick={() => handleRemoveCompetitor(competitor.id)}
-                    className="p-2 text-primary-foreground/70 hover:text-destructive transition-colors"
+                    className="p-2 text-muted-foreground hover:text-destructive transition-colors"
                   >
                     <Trash2 className="w-5 h-5" />
                   </button>
@@ -1445,7 +1592,7 @@ export default function Settings({
 
             {competitors.length === 0 && (
               <div className="text-center py-12 bg-background rounded-2xl border-2 border-dashed border-border">
-                <Globe className="w-12 h-12 text-primary-foreground mx-auto mb-4" />
+                <Globe className="w-12 h-12 text-muted-foreground mx-auto mb-4" />
                 <p className="text-muted-foreground text-sm">No competitors added yet. Add some to start monitoring.</p>
               </div>
             )}
