@@ -1,7 +1,21 @@
 <svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
-  <rect width="512" height="512" rx="128" fill="#10b981"/>
-  <path d="M128 160C128 142.327 142.327 128 160 128H352C369.673 128 384 142.327 384 160V352C384 369.673 369.673 384 352 384H160C142.327 384 128 369.673 128 352V160Z" fill="white"/>
-  <path d="M192 208H320M192 256H320M192 304H256" stroke="#10b981" stroke-width="24" stroke-linecap="round"/>
-  <circle cx="384" cy="128" r="64" fill="#059669"/>
-  <path d="M364 128L377.333 141.333L404 114.667" stroke="white" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+  <defs>
+    <linearGradient id="bgGrad" x1="40" y1="24" x2="472" y2="488" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6366f1"/>
+      <stop offset="55%" stop-color="#4f46e5"/>
+      <stop offset="100%" stop-color="#312e81"/>
+    </linearGradient>
+    <linearGradient id="badgeGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#bgGrad)"/>
+  <rect x="122" y="106" width="248" height="300" rx="34" fill="#ffffff"/>
+  <rect x="164" y="162" width="124" height="22" rx="11" fill="#4f46e5"/>
+  <rect x="164" y="212" width="164" height="18" rx="9" fill="#cbd5e1"/>
+  <rect x="164" y="254" width="164" height="18" rx="9" fill="#cbd5e1"/>
+  <rect x="164" y="296" width="112" height="18" rx="9" fill="#cbd5e1"/>
+  <circle cx="372" cy="364" r="68" fill="url(#badgeGrad)" stroke="#312e81" stroke-width="12"/>
+  <path d="M372 328L382 354L408 364L382 374L372 400L362 374L336 364L362 354L372 328Z" fill="#ffffff"/>
 </svg>

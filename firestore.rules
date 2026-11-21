@@ -134,12 +134,32 @@ service cloud.firestore {
              data.topics is list;
     }
 
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
     function isValidBrandedImage(data) {
       return hasRequiredFields(['id', 'userId', 'url', 'createdAt']) &&
              data.userId == request.auth.uid &&
              data.id is string &&
              data.url is string && data.url.size() < 2000 &&
              data.createdAt is number;
+    }
+
+    function isValidGapReport(data) {
+      return data.keys().hasAll(['id', 'userId', 'targetSiteUrl', 'competitorUrls', 'gaps', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['id', 'userId', 'targetSiteUrl', 'targetSiteName', 'competitorUrls', 'gaps', 'createdAt', 'updatedAt', 'tokensEstimated']) &&
+             isValidId(data.id) &&
+             data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
+             (data.userId == request.auth.uid || isSuperAdmin()) &&
+             data.targetSiteUrl is string && data.targetSiteUrl.size() > 0 && data.targetSiteUrl.size() <= 500 &&
+             (!('targetSiteName' in data) || data.targetSiteName == null || (data.targetSiteName is string && data.targetSiteName.size() <= 120)) &&
+             data.competitorUrls is list && data.competitorUrls.size() > 0 && data.competitorUrls.size() <= 30 &&
+             data.competitorUrls[0] is string &&
+             data.gaps is list && data.gaps.size() <= 60 &&
+             data.createdAt is number &&
+             data.updatedAt is number &&
+             (!('tokensEstimated' in data) || data.tokensEstimated == null || data.tokensEstimated is number);
     }
 
     // ===============================================================
@@ -210,6 +230,14 @@ service cloud.firestore {
     match /branded_images/{imageId} {
       allow read: if isAuthenticated() && resource.data.userId == request.auth.uid;
       allow create: if isAuthenticated() && isValidBrandedImage(request.resource.data);
+    }
+
+    match /gap_reports/{reportId} {
+      allow get: if isAuthenticated() && isValidId(reportId) && (resource.data.userId == request.auth.uid || isSuperAdmin());
+      allow list: if isAuthenticated() && (resource.data.userId == request.auth.uid || isSuperAdmin());
+      allow create: if isAuthenticated() && isValidId(reportId) && isValidGapReport(request.resource.data) && (request.resource.data.userId == request.auth.uid || isSuperAdmin());
+      allow update: if isAuthenticated() && isValidId(reportId) && isValidGapReport(request.resource.data) && (resource.data.userId == request.auth.uid || isSuperAdmin()) && request.resource.data.userId == resource.data.userId && request.resource.data.createdAt == resource.data.createdAt;
+      allow delete: if isAuthenticated() && isValidId(reportId) && (resource.data.userId == request.auth.uid || isSuperAdmin());
     }
 
     // Collection Group rule for calendar view

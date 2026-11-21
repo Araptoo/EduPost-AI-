@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import {
   Settings as SettingsIcon,
   LayoutDashboard,
@@ -58,16 +58,23 @@ import ActivityLogView from "./components/ActivityLogView";
 import ApiUsageView from "./components/ApiUsageView";
 import PersonaManagement from "./components/PersonaManagement";
 import BulkGenerator from "./components/BulkGenerator";
+import { resolvePublisherById, resolveWpAuthorId, savePublishers } from "./lib/publishers";
 import ResourceGenerator from "./components/ResourceGenerator";
 import StandaloneBranding from "./components/StandaloneBranding";
 import LoadingScreen from "./components/LoadingScreen";
 import Help from "./components/Help";
-import { ArticleDraft, WPSettings, TeamMember, AppUser, ArticleVersion, WPSite, Persona } from "./types";
+import { ArticleDraft, WPSettings, TeamMember, AppUser, ArticleVersion, WPSite, Persona, BulkPrefillPayload } from "./types";
 import { logActivity } from "./lib/activity";
 import localforage from "localforage";
 import { optimizeBase64Image, slugifySeoFileName } from "./lib/imageUtils";
 import { generateAutoImageMetadata } from "./lib/gemini";
 import { saveDraftsLocally, loadDraftsLocally } from "./lib/storage";
+import { ThemeMode, loadThemeMode, applyThemeMode, subscribeSystemThemeChange } from "./lib/theme";
+import ThemeSelector from "./components/ThemeSelector";
+import PWAInstallButton from "./components/PWAInstallButton";
+import OfflineIndicator from "./components/OfflineIndicator";
+import { SecurityPinProvider } from "./context/SecurityPinContext";
+import { syncBackgroundJobsToDrafts } from "./lib/backgroundBulkSync";
 
 // Helper to remove undefined values before saving to Firestore
 const sanitizeForFirestore = (obj: any): any => {
@@ -103,12 +110,39 @@ export default function App() {
   const [superAdminSettings, setSuperAdminSettings] = useState<WPSettings | null>(null);
   const [editingDraft, setEditingDraft] = useState<ArticleDraft | null>(null);
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
-  const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => loadThemeMode());
+  const [pendingBulkPrefill, setPendingBulkPrefill] = useState<BulkPrefillPayload | null>(null);
   const [showExitConfirmation, setShowExitConfirmation] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [loginError, setLoginError] = useState("");
+  const draftsRef = useRef<ArticleDraft[]>([]);
+  const settingsRef = useRef<WPSettings>(settings);
+  const isSyncingBgRef = useRef(false);
+  const isCheckingScheduleRef = useRef(false);
+  const [activeBgJobsCount, setActiveBgJobsCount] = useState(0);
 
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+
+  useEffect(() => {
+    draftsRef.current = drafts;
+  }, [drafts]);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+
+  useEffect(() => {
+    applyThemeMode(themeMode);
+    if (themeMode !== "system") return;
+    return subscribeSystemThemeChange(() => {
+      applyThemeMode("system");
+    });
+  }, [themeMode]);
+
+  const handleThemeChange = (mode: ThemeMode) => {
+    setThemeMode(mode);
+    applyThemeMode(mode);
+  };
 
   // Accidental Page Exit Prevention
   useEffect(() => {
@@ -140,28 +174,6 @@ export default function App() {
       window.removeEventListener("popstate", handlePopState);
     };
   }, [editingDraft]);
-
-  useEffect(() => {
-    const handleBeforeInstallPrompt = (e: any) => {
-      e.preventDefault();
-      setDeferredPrompt(e);
-    };
-
-    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-
-    return () => {
-      window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-    };
-  }, []);
-
-  const handleInstallClick = async () => {
-    if (!deferredPrompt) return;
-    deferredPrompt.prompt();
-    const { outcome } = await deferredPrompt.userChoice;
-    if (outcome === 'accepted') {
-      setDeferredPrompt(null);
-    }
-  };
 
   const SUPER_ADMIN_EMAIL = "fredaraptoo@gmail.com";
 
@@ -230,6 +242,9 @@ export default function App() {
     if (localSettings) {
       try {
         const parsed = JSON.parse(localSettings);
+        if (Array.isArray(parsed.publishers) && parsed.publishers.length > 0) {
+          savePublishers(parsed.publishers);
+        }
         setSettings(prev => ({ ...parsed, sites: prev.sites }));
       } catch (e) {
         console.error("Failed to parse local settings", e);
@@ -292,6 +307,47 @@ export default function App() {
     };
   }, [user, appUser]);
 
+  // Periodically sync server-side background bulk jobs into Drafts & Gap Reports
+  useEffect(() => {
+    if (!user || !appUser) return;
+
+    const runBgSync = async () => {
+      if (isSyncingBgRef.current) return;
+      isSyncingBgRef.current = true;
+      try {
+        const result = await syncBackgroundJobsToDrafts({
+          userId: user.uid,
+          isSuperAdmin: appUser.role === "superadmin",
+          currentDrafts: draftsRef.current,
+          onMergeDrafts: (newDrafts) => {
+            if (newDrafts.length === 0) return;
+            setDrafts((prev) => {
+              const existingIds = new Set(prev.map((d) => d.id));
+              const merged = [...prev, ...newDrafts.filter((d) => !existingIds.has(d.id))];
+              saveDraftsLocally(user.uid, merged);
+              return merged;
+            });
+          },
+        });
+        const activeCount = (result.jobs || []).filter(
+          (j) => j.status === "pending" || j.status === "processing"
+        ).length;
+        setActiveBgJobsCount(activeCount);
+      } catch (err) {
+        console.warn("Background bulk sync tick failed:", err);
+      } finally {
+        isSyncingBgRef.current = false;
+      }
+    };
+
+    const initialTimer = setTimeout(runBgSync, 2500);
+    const interval = setInterval(runBgSync, 15000);
+    return () => {
+      clearTimeout(initialTimer);
+      clearInterval(interval);
+    };
+  }, [user, appUser]);
+
   // API Server Health Check on mount
   useEffect(() => {
     const checkHealthWithRetry = (retryCount = 0) => {
@@ -321,31 +377,43 @@ export default function App() {
 
   // Check Scheduled Posts
   useEffect(() => {
-    if (!user || drafts.length === 0) return;
+    if (!user) return;
 
     const checkScheduled = async () => {
-      const now = Date.now();
-      const duePosts = drafts.filter(d => {
-        const activeVersion = d.versions?.find(v => v.id === d.activeVersionId) || d.versions?.[0];
-        if (!activeVersion) return false;
-        return activeVersion?.status === "scheduled" && activeVersion?.scheduledAt && activeVersion?.scheduledAt <= now;
-      });
+      if (isCheckingScheduleRef.current) return;
+      const currentDrafts = draftsRef.current;
+      const currentSettings = settingsRef.current;
+      if (currentDrafts.length === 0 || currentSettings.sites.length === 0) return;
 
-      for (const draft of duePosts) {
+      isCheckingScheduleRef.current = true;
+      try {
+        const now = Date.now();
+        const duePosts = currentDrafts.filter(d => {
+          const activeVersion = d.versions?.find(v => v.id === d.activeVersionId) || d.versions?.[0];
+          if (!activeVersion) return false;
+          return activeVersion?.status === "scheduled" && activeVersion?.scheduledAt && activeVersion?.scheduledAt <= now;
+        });
+
+        for (const draft of duePosts) {
           try {
             const activeVersion = draft.versions?.find(v => v.id === draft.activeVersionId) || draft.versions?.[0];
             if (!activeVersion) continue;
-            
-            const targetSite = settings.sites.find(s => s.id === activeVersion.targetSiteId);
-            
+
+            const targetSite = currentSettings.sites.find(s => s.id === activeVersion.targetSiteId);
             if (!targetSite) continue;
-  
+
             console.log(`Auto-publishing scheduled post: ${draft.id}`);
-            
-            let res;
+
+            let res: Response | undefined;
             let publishSuccess = false;
             let publishAttempt = 0;
-            const maxPublishRetries = 10;
+            const maxPublishRetries = 5;
+
+            const publisherProfile = resolvePublisherById(
+              activeVersion.publisherId || currentSettings.defaultPublisherId,
+              currentSettings.publishers
+            );
+            const authorId = resolveWpAuthorId(publisherProfile, targetSite, activeVersion.siteName);
 
             while (publishAttempt < maxPublishRetries) {
               try {
@@ -357,6 +425,8 @@ export default function App() {
                     username: targetSite.username,
                     password: targetSite.appPassword,
                     title: activeVersion.title,
+                    seoTitle: activeVersion.seoTitle,
+                    slug: activeVersion.urlSlug,
                     content: activeVersion.content,
                     excerpt: activeVersion.excerpt,
                     status: "publish",
@@ -364,11 +434,12 @@ export default function App() {
                     categories: activeVersion.categories,
                     wpPostId: activeVersion.wpPostId,
                     featuredImageUrl: activeVersion.featuredImageUrl,
-                    socialMedia: settings.socialMedia,
+                    faqs: activeVersion.faqs,
+                    authorId,
+                    socialMedia: currentSettings.socialMedia,
                     socialMediaSnippets: activeVersion.socialMediaSnippets,
                   }),
                 });
-                
                 publishSuccess = true;
                 break;
               } catch (netErr: any) {
@@ -383,7 +454,7 @@ export default function App() {
             }
 
             if (!publishSuccess || !res) {
-              continue; // Skip this one since it failed network retries
+              continue;
             }
 
             const contentType = res.headers.get("content-type");
@@ -396,7 +467,7 @@ export default function App() {
               }
               throw new Error(`WordPress server returned HTML instead of JSON. Response text: ${text.substring(0, 150)}`);
             }
-  
+
             if (res.ok) {
               if (!contentType || !contentType.includes("application/json")) {
                 const text = await res.text();
@@ -404,40 +475,52 @@ export default function App() {
               }
 
               const data = await res.json();
-              
-              // Update the active version and draft in localforage
-              const updatedDrafts = drafts.map(d => {
-                if (d.id === draft.id) {
-                  const updatedVersions = d.versions?.map(v => {
-                    if (v.id === activeVersion.id) {
-                      return {
-                        ...v,
-                        status: "published" as const,
-                        publishedUrl: data.postUrl,
-                        wpPostId: data.wpPostId != null ? String(data.wpPostId) : v.wpPostId,
-                        scheduledAt: null
-                      };
-                    }
-                    return v;
-                  });
-                  return {
-                    ...d,
-                    status: "published" as const,
-                    versions: updatedVersions
-                  };
-                }
-                return d;
+              let updatedDraftToPersist: ArticleDraft | null = null;
+
+              setDrafts(prev => {
+                const next = prev.map(d => {
+                  if (d.id === draft.id) {
+                    const updatedVersions = d.versions?.map(v => {
+                      if (v.id === activeVersion.id) {
+                        return {
+                          ...v,
+                          status: "published" as const,
+                          publishedUrl: data.postUrl,
+                          wpPostId: data.wpPostId != null ? String(data.wpPostId) : v.wpPostId,
+                          scheduledAt: null
+                        };
+                      }
+                      return v;
+                    });
+                    const nextDraft: ArticleDraft = {
+                      ...d,
+                      status: "published" as const,
+                      publishedUrl: data.postUrl || d.publishedUrl,
+                      wpPostId: data.wpPostId != null ? String(data.wpPostId) : d.wpPostId,
+                      versions: updatedVersions
+                    };
+                    updatedDraftToPersist = nextDraft;
+                    return nextDraft;
+                  }
+                  return d;
+                });
+                saveDraftsLocally(user.uid, next);
+                return next;
               });
-              
-              setDrafts(updatedDrafts);
-              saveDraftsLocally(user.uid, updatedDrafts);
-              
+
+              if (updatedDraftToPersist) {
+                try {
+                  await setDoc(doc(db, "drafts", draft.id), sanitizeForFirestore(updatedDraftToPersist));
+                } catch (fsErr) {
+                  handleFirestoreError(fsErr, OperationType.WRITE, `drafts/${draft.id}`);
+                }
+              }
+
               await logActivity("auto_publish", `Auto-published scheduled post: ${activeVersion.title}`);
             } else {
-              // Handle response error gracefully
-              const contentType = res.headers.get("content-type");
+              const errContentType = res.headers.get("content-type");
               let errMsg = `Server returned status ${res.status}`;
-              if (contentType && contentType.includes("application/json")) {
+              if (errContentType && errContentType.includes("application/json")) {
                 const errData = await res.json();
                 errMsg = errData.error || errMsg;
               } else {
@@ -449,14 +532,20 @@ export default function App() {
           } catch (error) {
             console.warn(`Failed to auto-publish draft ${draft.id}:`, error);
           }
+        }
+      } finally {
+        isCheckingScheduleRef.current = false;
       }
     };
 
-    const interval = setInterval(checkScheduled, 60000); // Check every minute
-    checkScheduled(); // Initial check
-    
-    return () => clearInterval(interval);
-  }, [user, drafts, settings]);
+    const interval = setInterval(checkScheduled, 60000);
+    const initialTimer = setTimeout(checkScheduled, 5000);
+
+    return () => {
+      clearInterval(interval);
+      clearTimeout(initialTimer);
+    };
+  }, [user]);
 
   const handleLogin = async () => {
     if (isLoggingIn) return;
@@ -506,6 +595,9 @@ export default function App() {
     if (!user) return;
     try {
       const settingsToSave = { ...newSettings, userId: user.uid };
+      if (Array.isArray(settingsToSave.publishers) && settingsToSave.publishers.length > 0) {
+        savePublishers(settingsToSave.publishers);
+      }
       localStorage.setItem(`settings_${user.uid}`, JSON.stringify(settingsToSave));
       setSettings(prev => ({ ...settingsToSave, sites: prev.sites }));
       await logActivity("settings_update", "Updated WordPress settings");
@@ -525,7 +617,12 @@ export default function App() {
 
   if (!user) {
     return (
-      <div className="h-screen w-screen flex flex-col items-center justify-center bg-background p-6">
+      <div className="min-h-screen w-screen flex flex-col items-center justify-center bg-background p-6 relative">
+        <div className="absolute top-4 right-4 flex items-center gap-2">
+          <div className="bg-primary rounded-xl p-1 shadow-md">
+            <ThemeSelector mode={themeMode} onChange={handleThemeChange} variant="compact" />
+          </div>
+        </div>
         <div className="max-w-md w-full bg-card rounded-3xl shadow-2xl border border-border p-10 text-center">
           <div className="w-20 h-20 bg-emerald-500 rounded-2xl flex items-center justify-center mx-auto mb-8 shadow-lg shadow-emerald-500/20 rotate-3">
             <PenTool className="w-10 h-10 text-white -rotate-3" />
@@ -557,6 +654,7 @@ export default function App() {
             Secure Authentication via Google
           </p>
         </div>
+        <OfflineIndicator />
       </div>
     );
   }
@@ -565,6 +663,8 @@ export default function App() {
 
   return (
     <ErrorBoundary>
+      <SecurityPinProvider userId={user.uid}>
+      <OfflineIndicator />
       <div className="flex h-screen bg-background text-foreground font-sans overflow-hidden flex-col md:flex-row">
       
       {/* Mobile Header */}
@@ -577,9 +677,13 @@ export default function App() {
             EduAuto
           </h1>
         </div>
-        <button onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)} className="p-2 hover:bg-white/10 rounded-xl transition-colors">
-          {isMobileMenuOpen ? <X className="w-6 h-6" /> : <Menu className="w-6 h-6" />}
-        </button>
+        <div className="flex items-center gap-2">
+          <PWAInstallButton variant="header" />
+          <ThemeSelector mode={themeMode} onChange={handleThemeChange} variant="compact" />
+          <button onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)} className="p-2 hover:bg-white/10 rounded-xl transition-colors">
+            {isMobileMenuOpen ? <X className="w-6 h-6" /> : <Menu className="w-6 h-6" />}
+          </button>
+        </div>
       </div>
 
       {/* Mobile Menu Overlay */}
@@ -651,7 +755,12 @@ export default function App() {
               } ${isSidebarCollapsed ? "md:justify-center" : ""}`}
             >
               <item.icon className={`w-5 h-5 shrink-0 transition-transform group-hover:scale-110 ${activeTab === item.id ? "text-white" : "text-white/30"}`} />
-              {!isSidebarCollapsed && <span className="text-sm font-semibold tracking-wide">{item.label}</span>}
+              {!isSidebarCollapsed && <span className="text-sm font-semibold tracking-wide flex-1 text-left">{item.label}</span>}
+              {item.id === "bulk" && activeBgJobsCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-emerald-400 text-slate-950 text-[10px] font-black tabular-nums">
+                  {activeBgJobsCount}
+                </span>
+              )}
               {activeTab === item.id && (
                 <div className="absolute left-0 w-1 h-6 bg-white rounded-r-full shadow-[0_0_10px_rgba(255,255,255,0.5)]" />
               )}
@@ -659,8 +768,12 @@ export default function App() {
           ))}
         </nav>
 
-        <div className="p-6 border-t border-white/5 bg-white/5 backdrop-blur-sm">
-          <div className={`flex items-center gap-4 ${isSidebarCollapsed ? "justify-center" : ""}`}>
+        <div className="p-4 border-t border-white/10 bg-white/5 backdrop-blur-sm space-y-3">
+          <div className="space-y-2">
+            <ThemeSelector mode={themeMode} onChange={handleThemeChange} variant="sidebar" collapsed={isSidebarCollapsed} />
+            <PWAInstallButton variant="sidebar" collapsed={isSidebarCollapsed} />
+          </div>
+          <div className={`flex items-center gap-4 pt-1 ${isSidebarCollapsed ? "justify-center" : ""}`}>
             {user.photoURL ? (
               <img src={user.photoURL} alt={user.displayName || ""} className="w-10 h-10 rounded-xl border border-white/10 shrink-0 object-cover shadow-lg" referrerPolicy="no-referrer" />
             ) : (
@@ -676,7 +789,7 @@ export default function App() {
                 </div>
                 <button 
                   onClick={handleLogout}
-                  className="text-[10px] text-white/40 hover:text-destructive transition-colors flex items-center gap-1 mt-0.5"
+                  className="text-[10px] text-white/60 hover:text-destructive transition-colors flex items-center gap-1 mt-0.5"
                 >
                   <LogOut className="w-2.5 h-2.5" /> Sign Out
                 </button>
@@ -699,19 +812,33 @@ export default function App() {
             personas={personas}
             sites={settings.sites}
             settings={settings}
+            onSaveSettings={saveSettings}
           />
         )}
         {activeTab === "calendar" && (
           <CalendarView drafts={drafts} onEdit={handleEditDraft} />
         )}
         {activeTab === "settings" && (
-          <Settings settings={settings} onSave={saveSettings} isSuperAdmin={isSuperAdmin} />
+          <Settings
+            settings={settings}
+            onSave={saveSettings}
+            isSuperAdmin={isSuperAdmin}
+            themeMode={themeMode}
+            onThemeChange={handleThemeChange}
+          />
         )}
         {activeTab === "competitors" && (
           <CompetitorGapAnalysis 
             siteUrl={settings.sites[0]?.wpUrl || ""} 
+            sites={settings.sites}
             optimization={settings.apiOptimizationSettings}
             savedCompetitors={settings.competitors}
+            drafts={drafts}
+            onSendToBulk={(payload) => {
+              setPendingBulkPrefill(payload);
+              setActiveTab("bulk");
+            }}
+            onOpenDraft={handleEditDraft}
           />
         )}
         {activeTab === "team" && (
@@ -799,6 +926,8 @@ export default function App() {
             siteId={settings.sites[0]?.id || ""} 
             siteName={settings.sites[0]?.name}
             siteUrl={settings.sites[0]?.wpUrl}
+            sites={settings.sites}
+            drafts={drafts}
             publishedCount={drafts.filter(d => d.status === "published").length}
             optimization={settings.apiOptimizationSettings}
           />
@@ -819,6 +948,11 @@ export default function App() {
             optimization={settings.apiOptimizationSettings}
             drafts={drafts}
             setDrafts={setDrafts}
+            settings={settings}
+            onSaveSettings={saveSettings}
+            prefillPayload={pendingBulkPrefill}
+            onConsumePrefill={() => setPendingBulkPrefill(null)}
+            onOpenDraft={handleEditDraft}
           />
         )}
         {activeTab === "branding" && (
@@ -843,6 +977,7 @@ export default function App() {
             draft={editingDraft}
             allDrafts={drafts}
             settings={settings}
+            onSaveSettings={saveSettings}
             isSuperAdmin={isSuperAdmin}
             allowedSiteIds={appUser?.allowedSiteIds || []}
             personas={personas}
@@ -1071,6 +1206,7 @@ export default function App() {
         </div>
       </div>
     )}
+    </SecurityPinProvider>
     </ErrorBoundary>
   );
 }

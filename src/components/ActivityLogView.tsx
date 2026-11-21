@@ -172,7 +172,7 @@ export default function ActivityLogView({ isSuperAdmin = false }: { isSuperAdmin
                 <th className="px-6 py-4 text-xs font-bold text-muted-foreground uppercase tracking-widest border-b border-border">Details</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
+            <tbody className="divide-y divide-border">
               {filteredLogs.map((log) => (
                 <tr key={log.id} className="hover:bg-background/50 transition-colors group">
                   <td className="px-6 py-4 whitespace-nowrap">
@@ -185,7 +185,7 @@ export default function ActivityLogView({ isSuperAdmin = false }: { isSuperAdmin
                     <div className="text-[10px] text-muted-foreground font-mono">{log.userId}</div>
                   </td>
                   <td className="px-6 py-4">
-                    <span className="px-2 py-1 bg-emerald-50 text-emerald-600 rounded-lg text-xs font-bold uppercase tracking-wider">
+                    <span className="px-2 py-1 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 rounded-lg text-xs font-bold uppercase tracking-wider">
                       {log.action}
                     </span>
                   </td>

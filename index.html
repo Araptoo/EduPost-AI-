@@ -4,14 +4,33 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>EduAuto Post</title>
-    <meta name="description" content="AI-driven Content Automation Pipeline for teacher.co.ke" />
+    <meta name="description" content="AI-driven Content Automation Pipeline for teacher.co.ke, teacher.ac, and education.co.ke" />
     <meta property="og:title" content="EduAuto Post" />
-    <meta property="og:description" content="AI-driven Content Automation Pipeline for teacher.co.ke" />
-    <link rel="manifest" href="/manifest.json" />
+    <meta property="og:description" content="AI-driven Content Automation Pipeline for Kenyan education publications" />
     <meta name="theme-color" content="#4f46e5" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="EduAuto Post" />
     <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="icon" href="/pwa-192x192.png" sizes="192x192" type="image/png" />
     <link rel="alternate icon" href="/favicon.ico" />
-    <link rel="apple-touch-icon" href="/icon.svg" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem('eduauto_theme') || 'system';
+          var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+          var resolved = saved === 'dark' || (saved === 'system' && prefersDark) ? 'dark' : 'light';
+          var root = document.documentElement;
+          root.classList.remove('light', 'dark');
+          root.classList.add(resolved);
+          root.style.colorScheme = resolved;
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', resolved === 'dark' ? '#0f172a' : '#4f46e5');
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <div id="root"></div>
@@ -59,14 +78,5 @@
       })();
     </script>
     <script type="module" src="/src/main.tsx"></script>
-    <script>
-      if ('serviceWorker' in navigator) {
-        window.addEventListener('load', function () {
-          navigator.serviceWorker.register('/sw.js').then(function (reg) {
-            reg.update().catch(function () {});
-          }).catch(function () {});
-        });
-      }
-    </script>
   </body>
 </html>

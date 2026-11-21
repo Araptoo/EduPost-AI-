@@ -24,12 +24,14 @@ import {
 import { db, handleFirestoreError, OperationType } from "../lib/firebase";
 import { Persona } from "../types";
 import { logActivity } from "../lib/activity";
+import { useSecurityPin } from "../context/SecurityPinContext";
 
 interface PersonaManagementProps {
   isSuperAdmin: boolean;
 }
 
 export default function PersonaManagement({ isSuperAdmin }: PersonaManagementProps) {
+  const { requirePinConfirmation } = useSecurityPin();
   const [personas, setPersonas] = useState<Persona[]>([]);
   const [isAdding, setIsAdding] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -94,6 +96,14 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
 
   const handleDelete = async (id: string, name: string) => {
     setFeedback(null);
+    const confirmed = await requirePinConfirmation({
+      actionLabel: `Delete persona "${name}"`,
+      category: "delete",
+    });
+    if (!confirmed) {
+      setConfirmDeleteId(null);
+      return;
+    }
     try {
       await deleteDoc(doc(db, "personas", id));
       await logActivity("persona_delete", `Deleted persona: ${name}`);
@@ -272,7 +282,7 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
             )}
             
             <div className="flex items-start gap-4 mb-4">
-              <div className="w-12 h-12 bg-muted rounded-2xl flex items-center justify-center text-muted-foreground group-hover:bg-emerald-50 group-hover:text-emerald-500 transition-colors">
+              <div className="w-12 h-12 bg-muted rounded-2xl flex items-center justify-center text-muted-foreground group-hover:bg-emerald-500/15 group-hover:text-emerald-500 transition-colors">
                 <UserCircle className="w-6 h-6" />
               </div>
               <div className="flex-1 min-w-0">
@@ -316,7 +326,7 @@ export default function PersonaManagement({ isSuperAdmin }: PersonaManagementPro
                     <>
                       <button
                         onClick={() => startEdit(persona)}
-                        className="p-2 text-muted-foreground hover:text-emerald-500 hover:bg-emerald-50 rounded-lg transition-all"
+                        className="p-2 text-muted-foreground hover:text-emerald-500 hover:bg-emerald-500/15 rounded-lg transition-all"
                         title="Edit"
                       >
                         <Edit3 className="w-4 h-4" />

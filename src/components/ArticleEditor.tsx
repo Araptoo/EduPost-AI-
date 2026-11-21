@@ -19,14 +19,18 @@ import {
   Upload,
   X,
   Plus,
-  Layout
+  Layout,
+  Copy
 } from "lucide-react";
-import { ArticleDraft, WPSettings, ArticleVersion, UploadedImageMetadata } from "../types";
+import { ArticleDraft, WPSettings, ArticleVersion, UploadedImageMetadata, PublisherProfile } from "../types";
 import { auth, storage } from "../lib/firebase";
 import { ref, uploadBytes, uploadString, getDownloadURL, deleteObject } from "firebase/storage";
 import { generateArticleVariation, generateImage, generateContentRepurposing, generateSEOAnalysis, generateInternalLinkSuggestions, tweakSEOTitle, generateAutoImageMetadata, expandAndOptimizeArticle } from "../lib/gemini";
 import { analyzeSEO, generateFaqSchemaMarkup } from "../lib/seoUtils";
 import { countWordsFromHtml, estimateReadingMinutes, getPurposeLabel } from "../lib/articlePresets";
+import { mapPurposeToEditorialPostType, markdownToWpHtml } from "../lib/editorialConfig";
+import { DEFAULT_PUBLISHER_ID, loadPublishers, resolvePublisherById, resolvePublisherFooter, resolveWpAuthorId, saveSelectedPublisherId } from "../lib/publishers";
+import PublisherManagerModal from "./PublisherManagerModal";
 import SEOSuite from "./SEOSuite";
 import InternalLinker from "./InternalLinker";
 import ImageBranding from "./ImageBranding";
@@ -37,6 +41,7 @@ export default function ArticleEditor({
   draft,
   allDrafts,
   settings,
+  onSaveSettings,
   onSave,
   onClose,
   isSuperAdmin = false,
@@ -46,6 +51,7 @@ export default function ArticleEditor({
   draft: ArticleDraft;
   allDrafts: ArticleDraft[];
   settings: WPSettings;
+  onSaveSettings?: (s: WPSettings) => void;
   onSave: (d: ArticleDraft) => void;
   onClose: () => void;
   isSuperAdmin?: boolean;
@@ -94,10 +100,16 @@ export default function ArticleEditor({
     null,
   );
   const [imageConfig, setImageConfig] = useState<{ width: number; height: number; caption: string; align: "left" | "center" | "right" }>({ width: 600, height: 400, caption: "", align: "center" });
+  const [copiedContentType, setCopiedContentType] = useState<"html" | "md" | null>(null);
+  const [copiedPromptIndex, setCopiedPromptIndex] = useState<number | null>(null);
+  const [copiedSchema, setCopiedSchema] = useState(false);
+
   const formatDatetimeLocal = (ts?: number | null) => {
     if (!ts) return "";
     const d = new Date(ts);
-    return Number.isNaN(d.getTime()) ? "" : d.toISOString().slice(0, 16);
+    if (Number.isNaN(d.getTime())) return "";
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
   };
 
   const [publishStatus, setPublishStatus] = useState<"publish" | "draft" | "scheduled">(
@@ -107,6 +119,11 @@ export default function ArticleEditor({
     formatDatetimeLocal(activeVersion?.scheduledAt)
   );
   const [personaId, setPersonaId] = useState<string>(activeVersion?.personaId || "");
+  const [publishers, setPublishers] = useState<PublisherProfile[]>(() => loadPublishers(settings.publishers));
+  const [publisherId, setPublisherId] = useState<string>(
+    activeVersion?.publisherId || settings.defaultPublisherId || DEFAULT_PUBLISHER_ID
+  );
+  const [isPublisherModalOpen, setIsPublisherModalOpen] = useState(false);
   const [targetSiteId, setTargetSiteId] = useState<string>(activeVersion?.targetSiteId || "");
   const [isExpanding, setIsExpanding] = useState(false);
   const [expandTargetWords, setExpandTargetWords] = useState<number>(1800);
@@ -123,9 +140,14 @@ export default function ArticleEditor({
   } | null>(null);
 
   useEffect(() => {
+    setPublishers(loadPublishers(settings.publishers));
+  }, [settings.publishers]);
+
+  useEffect(() => {
     setPublishStatus(activeVersion?.status === "published" ? "publish" : (activeVersion?.status === "scheduled" ? "scheduled" : "draft"));
     setScheduledAt(formatDatetimeLocal(activeVersion?.scheduledAt));
     setPersonaId(activeVersion?.personaId || "");
+    setPublisherId(activeVersion?.publisherId || settings.defaultPublisherId || DEFAULT_PUBLISHER_ID);
     setTargetSiteId(activeVersion?.targetSiteId || "");
   }, [activeVersion]);
 
@@ -162,6 +184,7 @@ export default function ArticleEditor({
 
   const handleSave = () => {
     const finalStatus = (publishStatus === "publish" ? "published" : (publishStatus === "scheduled" ? "scheduled" : "draft")) as "draft" | "published" | "scheduled";
+    const resolvedPub = resolvePublisherById(publisherId, publishers);
     const updatedVersions = localDraft.versions.map((v) => {
       if (v.id === activeVersionId) {
         return {
@@ -169,6 +192,8 @@ export default function ArticleEditor({
           status: finalStatus,
           scheduledAt: scheduledAt ? new Date(scheduledAt).getTime() : null,
           personaId: personaId || null,
+          publisherId: resolvedPub.id,
+          publisherName: resolvedPub.display_name,
           targetSiteId: effectiveTargetSiteId || null,
           wordCount: countWordsFromHtml(v.content),
         };
@@ -184,15 +209,34 @@ export default function ArticleEditor({
   };
 
   // Aggressive Auto-Save Debouncing (30 seconds)
+  const lastSavedSignatureRef = useRef<string>("");
   useEffect(() => {
+    lastSavedSignatureRef.current = JSON.stringify({
+      versions: draft.versions,
+      uploadedImages: draft.uploadedImages,
+      imageSuggestions: draft.imageSuggestions,
+      activeVersionId: draft.activeVersionId,
+      targetSiteId: draft.targetSiteId,
+    });
+  }, [draft]);
+
+  useEffect(() => {
+    const currentSignature = JSON.stringify({
+      versions: localDraft.versions,
+      uploadedImages: localDraft.uploadedImages,
+      imageSuggestions: localDraft.imageSuggestions,
+      activeVersionId,
+      targetSiteId: effectiveTargetSiteId,
+    });
+    if (currentSignature === lastSavedSignatureRef.current) return;
+
     const timeoutId = setTimeout(() => {
-      if (localDraft !== draft) {
-        handleSave();
-      }
+      lastSavedSignatureRef.current = currentSignature;
+      handleSave();
     }, 30000); // 30 seconds
 
     return () => clearTimeout(timeoutId);
-  }, [localDraft, draft, activeVersionId, publishStatus, scheduledAt, personaId, targetSiteId]);
+  }, [localDraft, activeVersionId, publishStatus, scheduledAt, personaId, publisherId, effectiveTargetSiteId]);
 
   const updateActiveVersion = (updates: Partial<ArticleVersion>) => {
     setLocalDraft((prev) => {
@@ -395,6 +439,7 @@ export default function ArticleEditor({
         content: activeVersion.content,
       }, personaInstructions || settings.brandVoice, settings.apiOptimizationSettings);
       
+      const resolvedPub = resolvePublisherById(publisherId || activeVersion.publisherId, publishers);
       const newVersion: ArticleVersion = {
         id: crypto.randomUUID(),
         draftId: localDraft.id,
@@ -404,6 +449,10 @@ export default function ArticleEditor({
         createdAt: Date.now(),
         status: "draft",
         personaId: activeVersion.personaId,
+        publisherId: resolvedPub.id,
+        publisherName: resolvedPub.display_name,
+        siteName: activeVersion.siteName,
+        targetSiteId: activeVersion.targetSiteId,
       };
 
       const updatedVersions = [...(localDraft.versions || []), newVersion];
@@ -449,6 +498,7 @@ export default function ArticleEditor({
     setPublishError("");
     try {
       const persona = personas.find((p) => p.id === activeVersion.personaId);
+      const resolvedPub = resolvePublisherById(publisherId || activeVersion.publisherId, publishers);
       const expanded = await expandAndOptimizeArticle(
         {
           title: activeVersion.title,
@@ -462,6 +512,7 @@ export default function ArticleEditor({
           targetWordCount: expandTargetWords,
           evergreenResearch: true,
           siteName: activeVersion.siteName || "Teacher.co.ke",
+          publisherId: resolvedPub.id,
         },
         persona?.instructions || settings.brandVoice,
         settings.apiOptimizationSettings
@@ -476,6 +527,8 @@ export default function ArticleEditor({
         createdAt: Date.now(),
         status: "draft",
         personaId: activeVersion.personaId,
+        publisherId: expanded.publisherId || resolvedPub.id,
+        publisherName: expanded.publisherName || resolvedPub.display_name,
         targetSiteId: activeVersion.targetSiteId,
         postPurpose: "evergreen_pillar",
         lengthPreset: expandTargetWords >= 2200 ? "pillar" : "detailed",
@@ -656,7 +709,12 @@ export default function ArticleEditor({
     setPublishError("");
 
     const featuredImageUrl = effectiveFeaturedImage.url;
-    console.log("Publishing with Featured Image URL:", featuredImageUrl ? featuredImageUrl.substring(0, 50) + "..." : "None");
+    const selectedPublisher = resolvePublisherById(
+      publisherId || activeVersion.publisherId || settings.defaultPublisherId,
+      publishers
+    );
+    const wpAuthorId = resolveWpAuthorId(selectedPublisher, targetSite, activeVersion.siteName);
+    console.log("Publishing with Featured Image URL:", featuredImageUrl ? featuredImageUrl.substring(0, 50) + "..." : "None", "| Author ID:", wpAuthorId ?? "default");
 
     try {
       let res;
@@ -679,6 +737,7 @@ export default function ArticleEditor({
             categories: activeVersion.categories,
             wpPostId: activeVersion.wpPostId,
             featuredImageUrl,
+            authorId: wpAuthorId,
             scheduledAt: publishStatus === "scheduled" ? (scheduledAt ? new Date(scheduledAt).getTime() : null) : null,
             socialMedia: shareToSocial ? settings.socialMedia : undefined,
             socialMediaSnippets: activeVersion.socialMediaSnippets,
@@ -722,6 +781,8 @@ export default function ArticleEditor({
         wpPostId: normalizedWpPostId,
         targetSiteId: siteIdToUse,
         personaId: personaId || null,
+        publisherId: selectedPublisher.id,
+        publisherName: selectedPublisher.display_name,
         scheduledAt: isScheduled ? parsedScheduleTs : null,
         featuredImageUrl: activeVersion.featuredImageUrl === "" ? "" : (featuredImageUrl || activeVersion.featuredImageUrl || null),
       };
@@ -862,7 +923,7 @@ export default function ArticleEditor({
                 href={activeVersion.publishedUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 rounded-lg text-xs font-bold transition-all shrink-0"
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25 rounded-lg text-xs font-bold transition-all shrink-0"
               >
                 <ExternalLink className="w-3.5 h-3.5" /> View
               </a>
@@ -965,6 +1026,60 @@ export default function ArticleEditor({
                 <option key={p.id} value={p.id}>{p.name}</option>
               ))}
             </select>
+            <div className="flex items-center gap-1">
+              <select
+                value={publisherId}
+                onChange={(e) => {
+                  const newPubId = e.target.value;
+                  const oldPub = resolvePublisherById(publisherId, publishers);
+                  const newPub = resolvePublisherById(newPubId, publishers);
+                  const postType = mapPurposeToEditorialPostType(
+                    activeVersion.postPurpose || "seo_article",
+                    activeVersion.targetWordCount || undefined
+                  );
+                  const siteVoice = activeVersion.siteName || "Teacher.co.ke";
+                  const oldFooterMd = resolvePublisherFooter(oldPub, postType, siteVoice);
+                  const newFooterMd = resolvePublisherFooter(newPub, postType, siteVoice);
+                  const oldFooterHtml = markdownToWpHtml(oldFooterMd);
+                  const newFooterHtml = markdownToWpHtml(newFooterMd);
+
+                  let nextContent = activeVersion.content || "";
+                  if (oldFooterHtml && nextContent.includes(oldFooterHtml)) {
+                    nextContent = nextContent.replace(oldFooterHtml, newFooterHtml);
+                  }
+                  let nextMarkdown = activeVersion.articleMarkdown || "";
+                  if (oldFooterMd && nextMarkdown.includes(oldFooterMd)) {
+                    nextMarkdown = nextMarkdown.replace(oldFooterMd, newFooterMd);
+                  }
+
+                  setPublisherId(newPub.id);
+                  saveSelectedPublisherId(newPub.id);
+                  updateActiveVersion({
+                    publisherId: newPub.id,
+                    publisherName: newPub.display_name,
+                    ...(nextContent !== (activeVersion.content || "") ? { content: nextContent } : {}),
+                    ...(nextMarkdown !== (activeVersion.articleMarkdown || "") ? { articleMarkdown: nextMarkdown } : {}),
+                  });
+                }}
+                className="bg-card text-muted-foreground text-[10px] font-bold px-2 py-1 rounded-md border border-border outline-none max-w-[150px]"
+                disabled={isPublishing}
+                title="Select Publisher / Author (maps WordPress author & footer)"
+              >
+                {publishers.map((pub) => (
+                  <option key={pub.id} value={pub.id}>
+                    Author: {pub.display_name}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                onClick={() => setIsPublisherModalOpen(true)}
+                className="px-2 py-1 bg-card border border-border text-[10px] font-bold text-primary hover:bg-muted rounded-md transition-colors"
+                title="Manage Publishers & WP Author IDs"
+              >
+                Manage
+              </button>
+            </div>
             <select
               value={publishStatus}
               onChange={(e) =>
@@ -1117,10 +1232,10 @@ export default function ArticleEditor({
                     onChange={(e) => updateActiveVersion({ title: e.target.value })}
                   />
                   {suggestedTitles.length > 0 && (
-                    <div className="mt-3 p-4 bg-emerald-50 rounded-xl border border-emerald-100 space-y-2">
+                    <div className="mt-3 p-4 bg-emerald-500/10 rounded-xl border border-emerald-500/25 space-y-2">
                       <div className="flex items-center justify-between">
-                        <span className="text-[10px] font-bold text-emerald-700 uppercase tracking-wider">Suggested SEO Titles</span>
-                        <button onClick={() => setSuggestedTitles([])} className="text-emerald-400 hover:text-emerald-600">
+                        <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300 uppercase tracking-wider">Suggested SEO Titles</span>
+                        <button onClick={() => setSuggestedTitles([])} className="text-emerald-500 hover:text-emerald-600 dark:hover:text-emerald-300">
                           <X className="w-3 h-3" />
                         </button>
                       </div>
@@ -1132,7 +1247,7 @@ export default function ArticleEditor({
                               updateActiveVersion({ title });
                               setSuggestedTitles([]);
                             }}
-                            className="w-full text-left p-2 bg-card border border-emerald-200 rounded-lg text-xs text-muted-foreground hover:border-emerald-400 hover:shadow-sm transition-all"
+                            className="w-full text-left p-2 bg-card border border-emerald-500/30 rounded-lg text-xs text-muted-foreground hover:text-foreground hover:border-emerald-400 hover:shadow-sm transition-all"
                           >
                             {title}
                           </button>
@@ -1201,21 +1316,52 @@ export default function ArticleEditor({
                 </div>
 
                 <div>
-                  <label className="block text-[10px] font-black text-foreground uppercase tracking-widest mb-2 flex justify-between">
-                    Article Content (HTML)
-                    <button 
-                      onClick={() => {
-                        const title = activeVersion.title;
-                        const content = activeVersion.content;
-                        if (content.startsWith(title)) {
-                          updateActiveVersion({ content: content.replace(title, "").trim() });
-                        }
-                      }}
-                      className="text-primary hover:text-primary-hover font-black"
-                    >
-                      Clean Title
-                    </button>
-                  </label>
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                    <label className="text-[10px] font-black text-foreground uppercase tracking-widest">
+                      Article Content (HTML)
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard.writeText(activeVersion.content || "").catch(() => {});
+                          setCopiedContentType("html");
+                          setTimeout(() => setCopiedContentType(null), 2000);
+                        }}
+                        className="flex items-center gap-1 text-[10px] font-bold text-muted-foreground hover:text-foreground px-2 py-0.5 rounded bg-muted/60 hover:bg-muted transition-colors"
+                      >
+                        {copiedContentType === "html" ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                        {copiedContentType === "html" ? "Copied HTML" : "Copy HTML"}
+                      </button>
+                      {activeVersion.articleMarkdown && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard.writeText(activeVersion.articleMarkdown || "").catch(() => {});
+                            setCopiedContentType("md");
+                            setTimeout(() => setCopiedContentType(null), 2000);
+                          }}
+                          className="flex items-center gap-1 text-[10px] font-bold text-muted-foreground hover:text-foreground px-2 py-0.5 rounded bg-muted/60 hover:bg-muted transition-colors"
+                        >
+                          {copiedContentType === "md" ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+                          {copiedContentType === "md" ? "Copied MD" : "Copy MD"}
+                        </button>
+                      )}
+                      <button 
+                        type="button"
+                        onClick={() => {
+                          const title = activeVersion.title;
+                          const content = activeVersion.content;
+                          if (content.startsWith(title)) {
+                            updateActiveVersion({ content: content.replace(title, "").trim() });
+                          }
+                        }}
+                        className="text-[10px] text-primary hover:text-primary-hover font-black"
+                      >
+                        Clean Title
+                      </button>
+                    </div>
+                  </div>
                   <textarea
                     ref={contentRef}
                     className="w-full px-4 py-4 bg-muted/30 border border-border rounded-xl focus:bg-card focus:ring-4 focus:ring-primary/10 focus:border-primary outline-none transition-all font-mono text-sm h-[calc(100vh-300px)] leading-relaxed hover:bg-muted/50"
@@ -1401,7 +1547,7 @@ export default function ArticleEditor({
                         <div className="text-xs font-bold flex items-center gap-2">
                           Version {v.versionNumber}
                           {v?.status === "published" && (
-                            <span className="text-[8px] font-bold text-emerald-600 bg-emerald-50 px-1 rounded uppercase">Live</span>
+                            <span className="text-[8px] font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-500/15 px-1 rounded uppercase">Live</span>
                           )}
                           {v?.status === "scheduled" && (
                             <span className="text-[8px] font-bold text-info bg-info/10 px-1 rounded uppercase">Scheduled</span>
@@ -1606,11 +1752,11 @@ export default function ArticleEditor({
                           className="w-full h-40 object-cover rounded-lg border border-border shadow-sm"
                           referrerPolicy="no-referrer"
                         />
-                        <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center gap-2 rounded-lg p-4">
-                          <input type="number" placeholder="Width" value={imageConfig.width} onChange={(e) => setImageConfig({...imageConfig, width: parseInt(e.target.value)})} className="w-full text-xs p-1 rounded" />
-                          <input type="number" placeholder="Height" value={imageConfig.height} onChange={(e) => setImageConfig({...imageConfig, height: parseInt(e.target.value)})} className="w-full text-xs p-1 rounded" />
-                          <input type="text" placeholder="Caption" value={imageConfig.caption} onChange={(e) => setImageConfig({...imageConfig, caption: e.target.value})} className="w-full text-xs p-1 rounded" />
-                          <select value={imageConfig.align} onChange={(e) => setImageConfig({...imageConfig, align: e.target.value as any})} className="w-full text-xs p-1 rounded">
+                        <div className="absolute inset-0 bg-black/55 opacity-0 group-hover:opacity-100 transition-opacity flex flex-col items-center justify-center gap-2 rounded-lg p-4">
+                          <input type="number" placeholder="Width" value={imageConfig.width} onChange={(e) => setImageConfig({...imageConfig, width: parseInt(e.target.value) || 600})} className="w-full text-xs p-1.5 rounded bg-card text-foreground border border-border" />
+                          <input type="number" placeholder="Height" value={imageConfig.height} onChange={(e) => setImageConfig({...imageConfig, height: parseInt(e.target.value) || 400})} className="w-full text-xs p-1.5 rounded bg-card text-foreground border border-border" />
+                          <input type="text" placeholder="Caption" value={imageConfig.caption} onChange={(e) => setImageConfig({...imageConfig, caption: e.target.value})} className="w-full text-xs p-1.5 rounded bg-card text-foreground border border-border" />
+                          <select value={imageConfig.align} onChange={(e) => setImageConfig({...imageConfig, align: e.target.value as any})} className="w-full text-xs p-1.5 rounded bg-card text-foreground border border-border">
                             <option value="left">Left</option>
                             <option value="center">Center</option>
                             <option value="right">Right</option>
@@ -1643,11 +1789,16 @@ export default function ArticleEditor({
                         <span className="block opacity-60">Prompt:</span>
                         {img.prompt}
                         <button 
-                          onClick={() => navigator.clipboard.writeText(img.prompt || "")}
+                          type="button"
+                          onClick={() => {
+                            navigator.clipboard.writeText(img.prompt || "").catch(() => {});
+                            setCopiedPromptIndex(i);
+                            setTimeout(() => setCopiedPromptIndex(null), 2000);
+                          }}
                           className="absolute top-1 right-1 opacity-0 group-hover:opacity-100 p-1 hover:bg-muted rounded transition-all"
                           title="Copy Prompt"
                         >
-                          <Save className="w-3 h-3" />
+                          {copiedPromptIndex === i ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
                         </button>
                       </div>
                     )}
@@ -1662,7 +1813,7 @@ export default function ArticleEditor({
                 <h3 className="text-sm font-bold text-foreground flex items-center gap-2">
                   <Upload className="w-4 h-4 text-emerald-500" /> Custom Uploads
                 </h3>
-                <label className="cursor-pointer bg-emerald-50 hover:bg-emerald-100 text-emerald-600 px-3 py-1.5 rounded-lg text-[10px] font-bold transition-all flex items-center gap-1">
+                <label className="cursor-pointer bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 px-3 py-1.5 rounded-lg text-[10px] font-bold transition-all flex items-center gap-1">
                   <Plus className="w-3 h-3" />
                   Upload
                   <input 
@@ -1900,12 +2051,14 @@ export default function ArticleEditor({
                       if (schemaObj) {
                         navigator.clipboard.writeText(
                           `<script type="application/ld+json">\n${JSON.stringify(schemaObj, null, 2)}\n</script>`
-                        );
+                        ).catch(() => {});
+                        setCopiedSchema(true);
+                        setTimeout(() => setCopiedSchema(false), 2000);
                       }
                     }}
                     className="px-2.5 py-1 bg-muted hover:bg-muted-hover text-foreground rounded-lg text-[10px] font-bold transition-colors"
                   >
-                    Copy Schema
+                    {copiedSchema ? "Copied!" : "Copy Schema"}
                   </button>
                 </div>
                 <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
@@ -1983,7 +2136,7 @@ export default function ArticleEditor({
                     key={platform}
                     onClick={() => handleRepurpose(platform)}
                     disabled={isGeneratingSnippets}
-                    className="flex items-center justify-center gap-2 px-2 py-2 bg-pink-50 text-pink-700 rounded-lg text-xs font-bold hover:bg-pink-100 transition-all disabled:opacity-50"
+                    className="flex items-center justify-center gap-2 px-2 py-2 bg-pink-500/15 text-pink-700 dark:text-pink-300 rounded-lg text-xs font-bold hover:bg-pink-500/25 transition-all disabled:opacity-50"
                   >
                     {isGeneratingSnippets ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
                     {platform.charAt(0).toUpperCase() + platform.slice(1)}
@@ -2020,11 +2173,13 @@ export default function ArticleEditor({
               {isFetchingMedia ? (
                 <div className="col-span-4 text-center py-10 text-muted-foreground">Loading...</div>
               ) : (
-                mediaItems.map((item: any) => (
+                mediaItems.map((item: any) => {
+                  const mediaTitle = item.title?.rendered || (typeof item.title === "string" ? item.title : "Media");
+                  return (
                   <div key={item.id} className="relative group aspect-square">
                     <img
                       src={item.source_url}
-                      alt={item.title.rendered}
+                      alt={mediaTitle}
                       referrerPolicy="no-referrer"
                       className="w-full h-full object-cover rounded-xl border border-border"
                     />
@@ -2034,7 +2189,8 @@ export default function ArticleEditor({
                         onClick={() => {
                           const textarea = contentRef.current;
                           const text = activeVersion.content;
-                          const imgHtml = `<figure style="text-align: center;"><img src="${item.source_url}" alt="${item.title.rendered}" width="600" class="wp-image-gallery" referrerPolicy="no-referrer" /></figure>`;
+                          const safeAlt = String(mediaTitle).replace(/"/g, "&quot;");
+                          const imgHtml = `<figure style="text-align: center;"><img src="${item.source_url}" alt="${safeAlt}" width="600" class="wp-image-gallery" referrerPolicy="no-referrer" /></figure>`;
                           if (textarea) {
                             const start = textarea.selectionStart;
                             const end = textarea.selectionEnd;
@@ -2062,7 +2218,8 @@ export default function ArticleEditor({
                       </button>
                     </div>
                   </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>
@@ -2279,7 +2436,7 @@ export default function ArticleEditor({
                     }
                   }}
                   disabled={isGeneratingImageMetadata}
-                  className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-50 text-emerald-700 rounded-lg text-[10px] font-bold hover:bg-emerald-100 transition-all disabled:opacity-50 whitespace-nowrap"
+                  className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 rounded-lg text-[10px] font-bold hover:bg-emerald-500/25 transition-all disabled:opacity-50 whitespace-nowrap"
                 >
                   {isGeneratingImageMetadata ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
                   AI Refresh
@@ -2374,6 +2531,28 @@ export default function ArticleEditor({
           </div>
         </div>
       )}
+      <PublisherManagerModal
+        isOpen={isPublisherModalOpen}
+        onClose={() => setIsPublisherModalOpen(false)}
+        publishers={publishers}
+        selectedPublisherId={publisherId}
+        onSelectPublisher={(id) => {
+          const pub = resolvePublisherById(id, publishers);
+          setPublisherId(pub.id);
+          saveSelectedPublisherId(pub.id);
+          updateActiveVersion({
+            publisherId: pub.id,
+            publisherName: pub.display_name,
+          });
+        }}
+        onSavePublishers={(updated) => {
+          setPublishers(updated);
+          if (onSaveSettings) {
+            onSaveSettings({ ...settings, publishers: updated });
+          }
+        }}
+        sites={settings.sites}
+      />
     </div>
   );
 }

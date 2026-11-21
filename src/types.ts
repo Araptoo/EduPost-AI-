@@ -49,6 +49,15 @@ export interface FaqItem {
   answer: string;
 }
 
+export interface PublisherProfile {
+  id: string;
+  display_name: string;
+  expertise_summary: string;
+  wp_author_ids: Record<string, number>;
+  news_footer: string;
+  guide_footer: string;
+}
+
 export interface ArticleGenerationOptions {
   purpose: PostPurpose;
   lengthPreset: ArticleLengthPreset;
@@ -60,6 +69,7 @@ export interface ArticleGenerationOptions {
   targetKeyword?: string;
   rawFacts?: string;
   strictRawFacts?: boolean;
+  publisherId?: string;
 }
 
 export interface ArticleVersion {
@@ -98,6 +108,9 @@ export interface ArticleVersion {
   seoTitle?: string | null;
   urlSlug?: string | null;
   faqs?: FaqItem[];
+  publisherId?: string | null;
+  publisherName?: string | null;
+  articleMarkdown?: string | null;
 }
 
 export interface ResourceData {
@@ -146,6 +159,10 @@ export interface ArticleDraft {
   imageSuggestions: ImageSuggestion[];
   uploadedImages: UploadedImageMetadata[];
   createdAt: number;
+  bulkJobId?: string;
+  generationSource?: "single" | "bulk_background" | "bulk_foreground" | "gap_analysis" | "resource";
+  sourceGapReportId?: string;
+  sourceTopic?: string;
 }
 
 export interface ImageSuggestion {
@@ -208,9 +225,20 @@ export interface BulkJob {
   topics: string[];
   status: "pending" | "processing" | "completed" | "failed";
   progress: number;
-  results: { topic: string; draftId?: string; error?: string }[];
+  results: {
+    topic: string;
+    draftId?: string;
+    articleTitle?: string;
+    wordCount?: number;
+    siteName?: string;
+    publisherName?: string;
+    completedAt?: number;
+    error?: string;
+  }[];
   personaId?: string;
+  publisherId?: string;
   generationOptions?: ArticleGenerationOptions;
+  sourceGapReportId?: string;
   estimatedCost?: number;
   createdAt: number;
 }
@@ -304,6 +332,8 @@ export interface WPSettings {
   presets?: BrandingPreset[];
   competitors?: Competitor[];
   categories?: string[];
+  publishers?: PublisherProfile[];
+  defaultPublisherId?: string;
 }
 
 export interface Competitor {
@@ -341,3 +371,100 @@ export interface AppUser {
   allowedSiteIds?: string[];
   createdAt: number;
 }
+
+export type GapTopicStatus = "pending" | "queued" | "addressed";
+
+export interface GapTopicItem {
+  id: string;
+  topic: string;
+  status: GapTopicStatus;
+  draftId?: string;
+  bulkJobId?: string;
+  updatedAt?: number;
+}
+
+export interface CompetitorGapReport {
+  id: string;
+  userId: string;
+  targetSiteUrl: string;
+  targetSiteName?: string;
+  competitorUrls: string[];
+  gaps: GapTopicItem[];
+  tokensEstimated?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface BulkPrefillPayload {
+  topics: string[];
+  siteName?: string;
+  sourceGapReportId?: string;
+  sourceGapIds?: string[];
+}
+
+export interface BackgroundBulkArticlePayload {
+  title: string;
+  seoTitle?: string;
+  urlSlug?: string;
+  excerpt: string;
+  content: string;
+  articleMarkdown?: string;
+  faqs?: FaqItem[];
+  siteName?: string;
+  publisherId?: string;
+  publisherName?: string;
+  seoKeywords: string[];
+  tags: string[];
+  categories: string[];
+  imageSuggestions: ImageSuggestion[];
+  scores: {
+    seo: number;
+    plagiarism: number;
+    aiSearch: number;
+  };
+  socialMediaSnippets?: SocialMediaSnippet[];
+  wordCount?: number;
+}
+
+export interface BackgroundBulkTopicResult {
+  index: number;
+  topic: string;
+  status: "pending" | "processing" | "done" | "error";
+  article?: BackgroundBulkArticlePayload;
+  syncedDraftId?: string;
+  articleTitle?: string;
+  wordCount?: number;
+  siteName?: string;
+  publisherName?: string;
+  seoScore?: number;
+  completedAt?: number;
+  error?: string;
+}
+
+export interface BackgroundBulkJob {
+  id: string;
+  userId: string;
+  topics: string[];
+  status: "pending" | "processing" | "completed" | "failed" | "cancelled";
+  progress: number;
+  currentTopicIndex: number;
+  results: BackgroundBulkTopicResult[];
+  personaId?: string;
+  publisherId?: string;
+  generationOptions: ArticleGenerationOptions;
+  sourceGapReportId?: string;
+  estimatedCost: number;
+  createdAt: number;
+  updatedAt: number;
+  completedAt?: number;
+  error?: string;
+}
+
+export interface SecurityPinStatus {
+  configured: boolean;
+  enabled: boolean;
+  requireForDelete: boolean;
+  requireForCriticalSettings: boolean;
+  updatedAt?: number;
+}
+

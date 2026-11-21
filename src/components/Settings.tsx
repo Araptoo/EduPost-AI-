@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useEffect, useRef } from "react";
 import { 
   Save, 
   KeyRound, 
@@ -25,27 +25,56 @@ import {
   X,
   Loader2,
   AlertCircle,
-  CheckCircle2
+  CheckCircle2,
+  UserCheck,
+  Lock,
+  SunMoon,
+  Smartphone,
+  ShieldAlert
 } from "lucide-react";
 import { GoogleAuthProvider, signInWithPopup } from "firebase/auth";
-import { WPSettings, WPSite, SocialMediaConfig, BackupSettings, BrandAssets, Competitor, ApiOptimizationSettings, ImageOptimizationSettings, AiProvider } from "../types";
+import { WPSettings, WPSite, SocialMediaConfig, BackupSettings, BrandAssets, Competitor, ApiOptimizationSettings, ImageOptimizationSettings, AiProvider, PublisherProfile } from "../types";
 import UsageBillingView from "./UsageBillingView";
+import PublisherManagerModal from "./PublisherManagerModal";
+import { DEFAULT_PUBLISHER_ID, loadPublishers } from "../lib/publishers";
 import { auth, db, handleFirestoreError, OperationType, sanitizeForFirestore } from "../lib/firebase";
 import { collection, query, where, getDocs, doc, setDoc, collectionGroup } from "firebase/firestore";
 import { handleExportDatabase } from "../lib/dbExport";
 import { loadDraftsLocally, saveDraftsLocally } from "../lib/storage";
 import { readFileAsDataURL } from "../lib/imageUtils";
+import { ThemeMode, loadThemeMode, applyThemeMode } from "../lib/theme";
+import ThemeSelector from "./ThemeSelector";
+import PWAInstallButton from "./PWAInstallButton";
+import { useSecurityPin } from "../context/SecurityPinContext";
+import { setupOrChangePinApi, updatePinPolicyApi, removePinApi } from "../lib/securityPin";
 
 export default function Settings({
   settings,
   onSave,
   isSuperAdmin = false,
+  themeMode,
+  onThemeChange,
 }: {
   settings: WPSettings;
   onSave: (s: WPSettings) => void;
   isSuperAdmin?: boolean;
+  themeMode?: ThemeMode;
+  onThemeChange?: (mode: ThemeMode) => void;
 }) {
+  const { pinStatus, setPinStatus, requirePinConfirmation } = useSecurityPin();
+  const [fallbackTheme, setFallbackTheme] = useState<ThemeMode>(() => loadThemeMode());
+  const effectiveThemeMode = themeMode ?? fallbackTheme;
+  const handleThemeSelect = (mode: ThemeMode) => {
+    if (onThemeChange) {
+      onThemeChange(mode);
+    } else {
+      setFallbackTheme(mode);
+      applyThemeMode(mode);
+    }
+  };
   const [sites, setSites] = useState<WPSite[]>(settings.sites || []);
+  const [removedSiteIds, setRemovedSiteIds] = useState<string[]>([]);
+  const sitesDirtyRef = useRef(false);
   const [brandVoice, setBrandVoice] = useState<string>(settings.brandVoice || "");
   const [apiOptimization, setApiOptimization] = useState<"quality" | "balanced" | "cost">(settings.apiOptimization || "balanced");
   const [optSettings, setOptSettings] = useState<ApiOptimizationSettings>(settings.apiOptimizationSettings || {
@@ -101,11 +130,17 @@ export default function Settings({
     }
   };
 
-  const handleRemoveProvider = (id: string) => {
+  const handleRemoveProvider = async (id: string) => {
     if (id === "gemini-default") {
       setStatusBanner({ type: "error", text: "Built-in Gemini provider cannot be removed." });
       return;
     }
+    const target = (optSettings.aiProviders || []).find(p => p.id === id);
+    const confirmed = await requirePinConfirmation({
+      actionLabel: `Remove AI provider "${target?.name || id}"`,
+      category: "settings",
+    });
+    if (!confirmed) return;
     setOptSettings({
       ...optSettings,
       aiProviders: (optSettings.aiProviders || []).filter(p => p.id !== id)
@@ -128,11 +163,143 @@ export default function Settings({
 
   const [categories, setCategories] = useState<string[]>(settings.categories || ['Assessments', 'Notes', 'Schemes of Work', 'Lesson Plans', 'Revision Materials']);
   const [newCategory, setNewCategory] = useState("");
+  const [publishers, setPublishers] = useState<PublisherProfile[]>(() => loadPublishers(settings.publishers));
+  const [defaultPublisherId, setDefaultPublisherId] = useState<string>(settings.defaultPublisherId || DEFAULT_PUBLISHER_ID);
+  const [isPublisherModalOpen, setIsPublisherModalOpen] = useState(false);
+
+  // Sync async Firestore sites when user hasn't modified local sites list
+  useEffect(() => {
+    if (!sitesDirtyRef.current && Array.isArray(settings.sites)) {
+      setSites(settings.sites);
+    }
+  }, [settings.sites]);
+
+  // Sync publishers if updated externally
+  useEffect(() => {
+    if (Array.isArray(settings.publishers) && settings.publishers.length > 0) {
+      setPublishers(loadPublishers(settings.publishers));
+    }
+    if (settings.defaultPublisherId) {
+      setDefaultPublisherId(settings.defaultPublisherId);
+    }
+  }, [settings.publishers, settings.defaultPublisherId]);
   const [isExportingDb, setIsExportingDb] = useState(false);
   const [exportDbStatus, setExportDbStatus] = useState("");
   const [statusBanner, setStatusBanner] = useState<{ type: "success" | "error" | "info"; text: string } | null>(null);
   const [pendingRestoreData, setPendingRestoreData] = useState<any | null>(null);
   const [isGeneratingIcon, setIsGeneratingIcon] = useState(false);
+
+  // Security PIN management UI state
+  const [pinFormMode, setPinFormMode] = useState<"idle" | "setup" | "change" | "remove" | "policy">("idle");
+  const [pinCurrentInput, setPinCurrentInput] = useState("");
+  const [pinNewInput, setPinNewInput] = useState("");
+  const [pinConfirmInput, setPinConfirmInput] = useState("");
+  const [pendingPolicyUpdates, setPendingPolicyUpdates] = useState<{
+    enabled?: boolean;
+    requireForDelete?: boolean;
+    requireForCriticalSettings?: boolean;
+    label?: string;
+  } | null>(null);
+  const [pinSubmitting, setPinSubmitting] = useState(false);
+  const [pinFeedback, setPinFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
+
+  const resetPinForm = () => {
+    setPinFormMode("idle");
+    setPinCurrentInput("");
+    setPinNewInput("");
+    setPinConfirmInput("");
+    setPendingPolicyUpdates(null);
+  };
+
+  const handleSavePinSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const uid = auth.currentUser?.uid;
+    if (!uid) return;
+    setPinFeedback(null);
+
+    const cleanNew = pinNewInput.trim();
+    if (cleanNew.length < 4 || cleanNew.length > 32) {
+      setPinFeedback({ type: "error", text: "Security PIN / Password must be 4 to 32 characters." });
+      return;
+    }
+    if (cleanNew !== pinConfirmInput.trim()) {
+      setPinFeedback({ type: "error", text: "New PIN / Password and confirmation do not match." });
+      return;
+    }
+    if (pinFormMode === "change" && !pinCurrentInput.trim()) {
+      setPinFeedback({ type: "error", text: "Enter your current PIN / Password to change it." });
+      return;
+    }
+
+    setPinSubmitting(true);
+    try {
+      const res = await setupOrChangePinApi({
+        userId: uid,
+        pin: cleanNew,
+        currentPin: pinFormMode === "change" ? pinCurrentInput.trim() : undefined,
+        requireForDelete: pinStatus.requireForDelete,
+        requireForCriticalSettings: pinStatus.requireForCriticalSettings,
+      });
+      if (!res.ok || !res.status) {
+        setPinFeedback({ type: "error", text: res.error || "Failed to save PIN." });
+        return;
+      }
+      setPinStatus(res.status);
+      setPinFeedback({
+        type: "success",
+        text: pinFormMode === "change" ? "Security PIN updated." : "Security PIN configured and active.",
+      });
+      resetPinForm();
+    } finally {
+      setPinSubmitting(false);
+    }
+  };
+
+  const handleApplyPinPolicy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const uid = auth.currentUser?.uid;
+    if (!uid || !pendingPolicyUpdates) return;
+    setPinFeedback(null);
+    setPinSubmitting(true);
+    try {
+      const res = await updatePinPolicyApi({
+        userId: uid,
+        currentPin: pinCurrentInput,
+        enabled: pendingPolicyUpdates.enabled,
+        requireForDelete: pendingPolicyUpdates.requireForDelete,
+        requireForCriticalSettings: pendingPolicyUpdates.requireForCriticalSettings,
+      });
+      if (!res.ok || !res.status) {
+        setPinFeedback({ type: "error", text: res.error || "Incorrect PIN." });
+        return;
+      }
+      setPinStatus(res.status);
+      setPinFeedback({ type: "success", text: "Security PIN policy updated." });
+      resetPinForm();
+    } finally {
+      setPinSubmitting(false);
+    }
+  };
+
+  const handleRemovePinSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const uid = auth.currentUser?.uid;
+    if (!uid) return;
+    setPinFeedback(null);
+    setPinSubmitting(true);
+    try {
+      const res = await removePinApi(uid, pinCurrentInput);
+      if (!res.ok || !res.status) {
+        setPinFeedback({ type: "error", text: res.error || "Incorrect PIN." });
+        return;
+      }
+      setPinStatus(res.status);
+      setPinFeedback({ type: "success", text: "Security PIN removed." });
+      resetPinForm();
+    } finally {
+      setPinSubmitting(false);
+    }
+  };
 
   const handleAddCategory = () => {
     if (newCategory.trim() && !categories.includes(newCategory.trim())) {
@@ -153,6 +320,7 @@ export default function Settings({
     if (selectedBrandSiteId === "global") {
       setBrandAssets({ ...brandAssets, ...updates });
     } else {
+      sitesDirtyRef.current = true;
       setSites(sites.map(s => s.id === selectedBrandSiteId ? { ...s, brandAssets: { ...(s.brandAssets || { primaryColor: "#10b981", fontFamily: "sans-serif", borderStyle: "none" }), ...updates } } : s));
     }
   };
@@ -227,6 +395,7 @@ export default function Settings({
   };
 
   const handleAddSite = () => {
+    sitesDirtyRef.current = true;
     const newSite: WPSite = {
       id: crypto.randomUUID(),
       name: "New Site",
@@ -238,11 +407,20 @@ export default function Settings({
     setSites([...sites, newSite]);
   };
 
-  const handleRemoveSite = (id: string) => {
+  const handleRemoveSite = async (id: string) => {
+    const target = sites.find((s) => s.id === id);
+    const confirmed = await requirePinConfirmation({
+      actionLabel: `Remove WordPress site "${target?.name || target?.wpUrl || id}"`,
+      category: "settings",
+    });
+    if (!confirmed) return;
+    sitesDirtyRef.current = true;
+    setRemovedSiteIds((prev) => (prev.includes(id) ? prev : [...prev, id]));
     setSites(sites.filter((s) => s.id !== id));
   };
 
   const handleUpdateSite = (id: string, updates: Partial<WPSite>) => {
+    sitesDirtyRef.current = true;
     setSites(sites.map((s) => (s.id === id ? { ...s, ...updates } : s)));
   };
 
@@ -272,6 +450,26 @@ export default function Settings({
   });
 
   const handleSave = async () => {
+    const sitesChanged = JSON.stringify(sites) !== JSON.stringify(settings.sites || []);
+    const providersChanged =
+      JSON.stringify(optSettings.aiProviders || []) !== JSON.stringify(settings.apiOptimizationSettings?.aiProviders || []) ||
+      optSettings.activeProviderId !== settings.apiOptimizationSettings?.activeProviderId;
+    const socialChanged = JSON.stringify(socialMedia) !== JSON.stringify(settings.socialMedia || {});
+    const publishersChanged =
+      JSON.stringify(publishers) !== JSON.stringify(loadPublishers(settings.publishers)) ||
+      defaultPublisherId !== (settings.defaultPublisherId || DEFAULT_PUBLISHER_ID);
+
+    if (sitesChanged || providersChanged || socialChanged || publishersChanged) {
+      const confirmed = await requirePinConfirmation({
+        actionLabel: "Save changes to WordPress sites, AI keys, publishers, or social integrations",
+        category: "settings",
+      });
+      if (!confirmed) {
+        setStatusBanner({ type: "error", text: "Security PIN confirmation cancelled. Critical changes were not saved." });
+        return;
+      }
+    }
+
     try {
       onSave({ 
         sites, 
@@ -283,10 +481,12 @@ export default function Settings({
         backup,
         brandAssets,
         competitors,
-        categories
+        categories,
+        publishers,
+        defaultPublisherId,
       });
 
-      if (isSuperAdmin) {
+      if (isSuperAdmin && (sitesDirtyRef.current || removedSiteIds.length > 0)) {
         const { setDoc, doc, deleteDoc, getDocs, collection } = await import("firebase/firestore");
         let existingSitesSnap;
         try {
@@ -296,11 +496,12 @@ export default function Settings({
           throw error;
         }
         
-        const existingIds = existingSitesSnap.docs.map(d => d.id);
-        const currentIds = sites.map(s => s.id);
+        const existingIds = new Set(existingSitesSnap.docs.map(d => d.id));
+        const currentIds = new Set(sites.map(s => s.id));
         
-        for (const id of existingIds) {
-          if (!currentIds.includes(id)) {
+        // Only delete sites that were explicitly removed by the user in this session
+        for (const id of removedSiteIds) {
+          if (existingIds.has(id) && !currentIds.has(id)) {
             try {
               await deleteDoc(doc(db, "sites", id));
             } catch (error) {
@@ -312,12 +513,14 @@ export default function Settings({
 
         for (const site of sites) {
           try {
-            await setDoc(doc(db, "sites", site.id), site);
+            await setDoc(doc(db, "sites", site.id), sanitizeForFirestore(site));
           } catch (error) {
             handleFirestoreError(error, OperationType.WRITE, `sites/${site.id}`);
             throw error;
           }
         }
+        setRemovedSiteIds([]);
+        sitesDirtyRef.current = false;
       }
 
       setSaved(true);
@@ -419,6 +622,14 @@ export default function Settings({
   };
 
   const executeCollectionRestore = async (data: any) => {
+    const confirmed = await requirePinConfirmation({
+      actionLabel: "Overwrite database collections from backup restore",
+      category: "settings",
+    });
+    if (!confirmed) {
+      setStatusBanner({ type: "error", text: "Security PIN confirmation required for full database restore." });
+      return;
+    }
     setPendingRestoreData(null);
     const isSuper = isSuperAdmin || auth.currentUser?.email === "fredaraptoo@gmail.com";
     try {
@@ -645,10 +856,42 @@ export default function Settings({
 
       {activeTab === "general" && (
         <div className="space-y-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
+          {/* Appearance & Eye Comfort */}
+          <div className="bg-card rounded-2xl shadow-sm border border-border p-6 space-y-4">
+            <div className="flex items-center gap-2">
+              <div className="w-8 h-8 rounded-lg bg-indigo-500/15 flex items-center justify-center">
+                <SunMoon className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+              </div>
+              <div>
+                <h3 className="font-bold text-foreground">Appearance &amp; Eye Comfort</h3>
+                <p className="text-xs text-muted-foreground">
+                  Choose Light, Dark, or Automatic theme for comfortable contrast in any lighting.
+                </p>
+              </div>
+            </div>
+            <ThemeSelector mode={effectiveThemeMode} onChange={handleThemeSelect} variant="card" />
+          </div>
+
+          {/* Installable PWA App */}
+          <div className="bg-card rounded-2xl shadow-sm border border-border p-6 space-y-4">
+            <div className="flex items-center gap-2">
+              <div className="w-8 h-8 rounded-lg bg-emerald-500/15 flex items-center justify-center">
+                <Smartphone className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+              </div>
+              <div>
+                <h3 className="font-bold text-foreground">Download &amp; Install App</h3>
+                <p className="text-xs text-muted-foreground">
+                  Install EduAuto Post as an app on Android, iPhone, iPad, Windows, or Mac.
+                </p>
+              </div>
+            </div>
+            <PWAInstallButton variant="settings" />
+          </div>
+
           <div className="bg-card rounded-2xl shadow-sm border border-border p-6">
             <div className="flex items-center gap-2 mb-6">
-              <div className="w-8 h-8 rounded-lg bg-emerald-100 flex items-center justify-center">
-                <Globe className="w-4 h-4 text-emerald-600" />
+              <div className="w-8 h-8 rounded-lg bg-emerald-500/15 flex items-center justify-center">
+                <Globe className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
               </div>
               <h3 className="font-bold text-foreground">General Configuration</h3>
             </div>
@@ -696,6 +939,51 @@ export default function Settings({
                     </div>
                   ))}
                 </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="bg-card p-6 rounded-2xl border border-border shadow-sm space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-center gap-3">
+                <div className="w-8 h-8 rounded-lg bg-primary/10 flex items-center justify-center">
+                  <UserCheck className="w-4 h-4 text-primary" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-foreground">Publishers &amp; WordPress Authors</h3>
+                  <p className="text-xs text-muted-foreground">
+                    Configure multi-publisher profiles, per-site WordPress Author IDs, and automatic Markdown footers.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsPublisherModalOpen(true)}
+                className="flex items-center gap-2 px-4 py-2 bg-primary hover:bg-primary-hover text-white rounded-xl text-xs font-bold transition-all shrink-0"
+              >
+                <UserCheck className="w-4 h-4" />
+                Manage Publishers ({publishers.length})
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
+              <div className="space-y-1.5">
+                <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">
+                  Default Publisher / Author
+                </label>
+                <select
+                  value={defaultPublisherId}
+                  onChange={(e) => setDefaultPublisherId(e.target.value)}
+                  className="w-full px-4 py-2.5 bg-background border border-border rounded-xl text-sm font-semibold text-foreground outline-none focus:ring-2 focus:ring-emerald-500/20"
+                >
+                  {publishers.map((pub) => (
+                    <option key={pub.id} value={pub.id}>
+                      {pub.display_name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="p-3 bg-background rounded-xl border border-border text-xs text-muted-foreground flex items-center">
+                Footers are appended deterministically after generation, saving Gemini output tokens and guaranteeing 100% link accuracy.
               </div>
             </div>
           </div>
@@ -752,20 +1040,294 @@ export default function Settings({
             )}
           </div>
 
-          <div className="bg-card p-6 rounded-2xl border border-border shadow-sm space-y-4">
-            <div className="flex items-center gap-2 mb-2">
-              <div className="w-8 h-8 rounded-lg bg-info/20 flex items-center justify-center">
-                <Shield className="w-4 h-4 text-info" />
+          <div className="bg-card p-6 rounded-2xl border border-border shadow-sm space-y-5">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <div className="w-8 h-8 rounded-lg bg-info/20 flex items-center justify-center">
+                  <Lock className="w-4 h-4 text-info" />
+                </div>
+                <div>
+                  <h3 className="font-bold text-foreground">Security PIN &amp; Action Confirmation</h3>
+                  <p className="text-xs text-muted-foreground">
+                    Require a numeric Security PIN before deleting posts/reports or changing critical site &amp; API settings.
+                  </p>
+                </div>
               </div>
-              <h3 className="font-bold text-foreground">Security & Roles</h3>
+              <span className={`px-2.5 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider shrink-0 ${
+                pinStatus.configured && pinStatus.enabled
+                  ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                  : "bg-muted text-muted-foreground"
+              }`}>
+                {pinStatus.configured
+                  ? pinStatus.enabled ? "PIN Active" : "PIN Paused"
+                  : "Not Set"}
+              </span>
             </div>
-            <p className="text-xs text-muted-foreground">
-              Manage who can access specific sites and features. Only Super Admins can add new sites.
-            </p>
-            <div className="p-4 bg-info/10 rounded-xl border border-info/20">
-              <p className="text-[10px] text-info font-medium">
+
+            {pinFeedback && (
+              <div className={`p-3 rounded-xl border text-xs font-medium flex items-center justify-between gap-2 ${
+                pinFeedback.type === "error"
+                  ? "bg-destructive/10 border-destructive/20 text-destructive"
+                  : "bg-emerald-500/10 border-emerald-500/20 text-emerald-700 dark:text-emerald-300"
+              }`}>
+                <span>{pinFeedback.text}</span>
+                <button type="button" onClick={() => setPinFeedback(null)} className="p-0.5 hover:opacity-70">
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {!pinStatus.configured ? (
+              pinFormMode === "setup" ? (
+                <form onSubmit={handleSavePinSetup} className="p-4 rounded-xl bg-background border border-border space-y-3">
+                  <p className="text-xs font-bold text-foreground">Create a Security PIN (4–12 digits) or Password (4–32 chars)</p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <input
+                      type="password"
+                      maxLength={32}
+                      placeholder="New PIN or Password (4-32 chars)"
+                      value={pinNewInput}
+                      onChange={(e) => setPinNewInput(e.target.value)}
+                      className="px-3 py-2 bg-card border border-border rounded-lg text-sm outline-none focus:ring-2 focus:ring-primary/30"
+                      required
+                    />
+                    <input
+                      type="password"
+                      maxLength={32}
+                      placeholder="Confirm PIN or Password"
+                      value={pinConfirmInput}
+                      onChange={(e) => setPinConfirmInput(e.target.value)}
+                      className="px-3 py-2 bg-card border border-border rounded-lg text-sm outline-none focus:ring-2 focus:ring-primary/30"
+                      required
+                    />
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="submit"
+                      disabled={pinSubmitting}
+                      className="px-4 py-2 bg-primary hover:bg-primary-hover text-white rounded-xl text-xs font-bold transition-colors disabled:opacity-50"
+                    >
+                      {pinSubmitting ? "Saving..." : "Enable Security PIN"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={resetPinForm}
+                      className="px-4 py-2 bg-muted text-muted-foreground hover:text-foreground rounded-xl text-xs font-bold transition-colors"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => { setPinFeedback(null); setPinFormMode("setup"); }}
+                  className="inline-flex items-center gap-2 px-4 py-2.5 bg-primary hover:bg-primary-hover text-white rounded-xl text-xs font-bold transition-colors shadow-sm"
+                >
+                  <Lock className="w-4 h-4" />
+                  Set Up Security PIN
+                </button>
+              )
+            ) : (
+              <div className="space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPinFeedback(null);
+                      setPinCurrentInput("");
+                      setPinFormMode("policy");
+                      setPendingPolicyUpdates({
+                        enabled: !pinStatus.enabled,
+                        label: pinStatus.enabled ? "Pause PIN confirmation" : "Activate PIN confirmation",
+                      });
+                    }}
+                    className="p-3 rounded-xl border border-border bg-background flex items-center justify-between text-left hover:border-primary/40 transition-colors"
+                  >
+                    <div>
+                      <p className="text-xs font-bold text-foreground">Protection Status</p>
+                      <p className="text-[10px] text-muted-foreground">{pinStatus.enabled ? "Enabled" : "Paused"}</p>
+                    </div>
+                    <span className={`w-9 h-5 rounded-full relative transition-all ${pinStatus.enabled ? "bg-emerald-500" : "bg-muted-foreground/30"}`}>
+                      <span className={`absolute top-1 w-3 h-3 bg-card rounded-full transition-all ${pinStatus.enabled ? "right-1" : "left-1"}`} />
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPinFeedback(null);
+                      setPinCurrentInput("");
+                      setPinFormMode("policy");
+                      setPendingPolicyUpdates({
+                        requireForDelete: !pinStatus.requireForDelete,
+                        label: pinStatus.requireForDelete ? "Disable PIN on delete" : "Require PIN on delete",
+                      });
+                    }}
+                    className="p-3 rounded-xl border border-border bg-background flex items-center justify-between text-left hover:border-primary/40 transition-colors"
+                  >
+                    <div>
+                      <p className="text-xs font-bold text-foreground">Confirm Deletions</p>
+                      <p className="text-[10px] text-muted-foreground">{pinStatus.requireForDelete ? "Required" : "Off"}</p>
+                    </div>
+                    <span className={`w-9 h-5 rounded-full relative transition-all ${pinStatus.requireForDelete ? "bg-emerald-500" : "bg-muted-foreground/30"}`}>
+                      <span className={`absolute top-1 w-3 h-3 bg-card rounded-full transition-all ${pinStatus.requireForDelete ? "right-1" : "left-1"}`} />
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPinFeedback(null);
+                      setPinCurrentInput("");
+                      setPinFormMode("policy");
+                      setPendingPolicyUpdates({
+                        requireForCriticalSettings: !pinStatus.requireForCriticalSettings,
+                        label: pinStatus.requireForCriticalSettings ? "Disable PIN on critical settings" : "Require PIN on critical settings",
+                      });
+                    }}
+                    className="p-3 rounded-xl border border-border bg-background flex items-center justify-between text-left hover:border-primary/40 transition-colors"
+                  >
+                    <div>
+                      <p className="text-xs font-bold text-foreground">Critical Settings</p>
+                      <p className="text-[10px] text-muted-foreground">{pinStatus.requireForCriticalSettings ? "Required" : "Off"}</p>
+                    </div>
+                    <span className={`w-9 h-5 rounded-full relative transition-all ${pinStatus.requireForCriticalSettings ? "bg-emerald-500" : "bg-muted-foreground/30"}`}>
+                      <span className={`absolute top-1 w-3 h-3 bg-card rounded-full transition-all ${pinStatus.requireForCriticalSettings ? "right-1" : "left-1"}`} />
+                    </span>
+                  </button>
+                </div>
+
+                {pinFormMode === "policy" && pendingPolicyUpdates && (
+                  <form onSubmit={handleApplyPinPolicy} className="p-4 rounded-xl bg-amber-500/10 border border-amber-500/30 flex flex-col sm:flex-row sm:items-center gap-3">
+                    <span className="text-xs font-bold text-foreground flex-1">
+                      Enter current PIN to confirm: {pendingPolicyUpdates.label}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="password"
+                        maxLength={32}
+                        placeholder="Current PIN / Password"
+                        value={pinCurrentInput}
+                        onChange={(e) => setPinCurrentInput(e.target.value)}
+                        className="w-40 px-3 py-1.5 bg-card border border-border rounded-lg text-xs outline-none"
+                        autoFocus
+                        required
+                      />
+                      <button
+                        type="submit"
+                        disabled={pinSubmitting}
+                        className="px-3 py-1.5 bg-primary text-white rounded-lg text-xs font-bold"
+                      >
+                        {pinSubmitting ? "..." : "Apply"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={resetPinForm}
+                        className="px-3 py-1.5 bg-card border border-border text-muted-foreground rounded-lg text-xs font-bold"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {pinFormMode === "change" && (
+                  <form onSubmit={handleSavePinSetup} className="p-4 rounded-xl bg-background border border-border space-y-3">
+                    <p className="text-xs font-bold text-foreground">Change Security PIN / Password</p>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                      <input
+                        type="password"
+                        maxLength={32}
+                        placeholder="Current PIN / Password"
+                        value={pinCurrentInput}
+                        onChange={(e) => setPinCurrentInput(e.target.value)}
+                        className="px-3 py-2 bg-card border border-border rounded-lg text-xs outline-none"
+                        required
+                      />
+                      <input
+                        type="password"
+                        maxLength={32}
+                        placeholder="New PIN / Password (4-32)"
+                        value={pinNewInput}
+                        onChange={(e) => setPinNewInput(e.target.value)}
+                        className="px-3 py-2 bg-card border border-border rounded-lg text-xs outline-none"
+                        required
+                      />
+                      <input
+                        type="password"
+                        maxLength={32}
+                        placeholder="Confirm New PIN / Password"
+                        value={pinConfirmInput}
+                        onChange={(e) => setPinConfirmInput(e.target.value)}
+                        className="px-3 py-2 bg-card border border-border rounded-lg text-xs outline-none"
+                        required
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button type="submit" disabled={pinSubmitting} className="px-4 py-2 bg-primary text-white rounded-xl text-xs font-bold">
+                        {pinSubmitting ? "Updating..." : "Update PIN"}
+                      </button>
+                      <button type="button" onClick={resetPinForm} className="px-4 py-2 bg-muted text-muted-foreground rounded-xl text-xs font-bold">
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {pinFormMode === "remove" && (
+                  <form onSubmit={handleRemovePinSubmit} className="p-4 rounded-xl bg-destructive/10 border border-destructive/20 flex flex-col sm:flex-row sm:items-center gap-3">
+                    <span className="text-xs font-bold text-destructive flex items-center gap-1.5 flex-1">
+                      <ShieldAlert className="w-4 h-4 shrink-0" />
+                      Enter current PIN / Password to permanently remove protection:
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="password"
+                        maxLength={32}
+                        placeholder="Current PIN / Password"
+                        value={pinCurrentInput}
+                        onChange={(e) => setPinCurrentInput(e.target.value)}
+                        className="w-40 px-3 py-1.5 bg-card border border-border rounded-lg text-xs outline-none"
+                        autoFocus
+                        required
+                      />
+                      <button type="submit" disabled={pinSubmitting} className="px-3 py-1.5 bg-destructive text-white rounded-lg text-xs font-bold">
+                        {pinSubmitting ? "..." : "Remove PIN"}
+                      </button>
+                      <button type="button" onClick={resetPinForm} className="px-3 py-1.5 bg-card border border-border text-muted-foreground rounded-lg text-xs font-bold">
+                        Cancel
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {pinFormMode === "idle" && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => { setPinFeedback(null); setPinFormMode("change"); }}
+                      className="px-3.5 py-2 bg-muted hover:bg-muted/80 text-foreground border border-border rounded-xl text-xs font-bold transition-colors"
+                    >
+                      Change PIN
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setPinFeedback(null); setPinFormMode("remove"); }}
+                      className="px-3.5 py-2 bg-destructive/10 hover:bg-destructive/20 text-destructive border border-destructive/20 rounded-xl text-xs font-bold transition-colors"
+                    >
+                      Remove PIN
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="p-4 bg-info/10 rounded-xl border border-info/20 flex items-center justify-between gap-3">
+              <p className="text-[11px] text-info font-medium">
                 Your current role: <span className="font-bold uppercase">{isSuperAdmin ? "Super Admin" : "Editor"}</span>
               </p>
+              <span className="text-[10px] text-muted-foreground">Only Super Admins can add/remove shared WordPress sites</span>
             </div>
           </div>
         </div>
@@ -787,7 +1349,7 @@ export default function Settings({
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                   <button
                     onClick={() => setOptSettings({ ...optSettings, level: "quality" })}
-                    className={`p-4 rounded-2xl border-2 transition-all text-left ${optSettings.level === "quality" ? "border-emerald-500 bg-emerald-50" : "border-border hover:border-border"}`}
+                    className={`p-4 rounded-2xl border-2 transition-all text-left ${optSettings.level === "quality" ? "border-emerald-500 bg-emerald-500/10" : "border-border hover:border-border"}`}
                   >
                     <div className="flex items-center gap-2 mb-2">
                       <ShieldCheck className={`w-5 h-5 ${optSettings.level === "quality" ? "text-emerald-500" : "text-muted-foreground"}`} />
@@ -924,8 +1486,8 @@ export default function Settings({
           <div className="bg-card rounded-2xl shadow-sm border border-border p-6">
             <div className="flex items-center justify-between mb-6">
               <div className="flex items-center gap-2">
-                <div className="w-8 h-8 rounded-lg bg-indigo-100 flex items-center justify-center">
-                  <KeyRound className="w-4 h-4 text-indigo-600" />
+                <div className="w-8 h-8 rounded-lg bg-indigo-500/15 flex items-center justify-center">
+                  <KeyRound className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
                 </div>
                 <h3 className="font-bold text-foreground">AI Providers & API Keys</h3>
               </div>
@@ -943,12 +1505,12 @@ export default function Settings({
             <div className="space-y-4">
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
                 {(optSettings.aiProviders || []).sort((a, b) => b.priority - a.priority).map((provider) => (
-                  <div key={provider.id} className={`p-4 rounded-xl border ${optSettings.activeProviderId === provider.id ? 'border-indigo-500 bg-indigo-50/30' : 'border-border bg-background'}`}>
+                  <div key={provider.id} className={`p-4 rounded-xl border ${optSettings.activeProviderId === provider.id ? 'border-indigo-500 bg-indigo-500/10' : 'border-border bg-background'}`}>
                     <div className="flex items-start justify-between mb-3">
                       <div className="flex items-center gap-2" onClick={() => setOptSettings({...optSettings, activeProviderId: provider.id})}>
                         <div className={`w-3 h-3 rounded-full ${provider.isEnabled ? 'bg-emerald-500' : 'bg-muted-foreground'}`} />
-                        <span className="font-bold text-sm cursor-pointer hover:text-indigo-600">{provider.name}</span>
-                        {provider.isFree && <span className="text-[10px] bg-emerald-100 text-emerald-700 px-1.5 py-0.5 rounded font-bold">FREE</span>}
+                        <span className="font-bold text-sm cursor-pointer hover:text-indigo-600 dark:hover:text-indigo-400">{provider.name}</span>
+                        {provider.isFree && <span className="text-[10px] bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 px-1.5 py-0.5 rounded font-bold">FREE</span>}
                       </div>
                       <div className="flex items-center gap-2">
                         <button 
@@ -1080,8 +1642,8 @@ export default function Settings({
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
           <div className="bg-card p-6 rounded-2xl border border-border shadow-sm space-y-4">
             <div className="flex items-center gap-2 mb-2">
-              <div className="w-8 h-8 rounded-lg bg-emerald-100 flex items-center justify-center">
-                <ImageIcon className="w-4 h-4 text-emerald-600" />
+              <div className="w-8 h-8 rounded-lg bg-emerald-500/15 flex items-center justify-center">
+                <ImageIcon className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
               </div>
               <h3 className="font-bold text-foreground">Brand Assets</h3>
             </div>
@@ -1540,8 +2102,8 @@ export default function Settings({
         <div className="bg-card rounded-2xl shadow-sm border border-border p-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
           <div className="flex items-center justify-between mb-8">
             <div className="flex items-center gap-2">
-              <div className="w-8 h-8 rounded-lg bg-emerald-100 flex items-center justify-center">
-                <Bell className="w-4 h-4 text-emerald-600" />
+              <div className="w-8 h-8 rounded-lg bg-emerald-500/15 flex items-center justify-center">
+                <Bell className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
               </div>
               <h3 className="font-bold text-foreground">Competitor Monitoring</h3>
             </div>
@@ -1628,6 +2190,40 @@ export default function Settings({
           </button>
         </div>
       </div>
+      <PublisherManagerModal
+        isOpen={isPublisherModalOpen}
+        onClose={() => setIsPublisherModalOpen(false)}
+        publishers={publishers}
+        selectedPublisherId={defaultPublisherId}
+        onSelectPublisher={(id) => setDefaultPublisherId(id)}
+        onSavePublishers={async (updated) => {
+          const confirmed = await requirePinConfirmation({
+            actionLabel: "Update publisher profiles and WordPress author mappings",
+            category: "settings",
+          });
+          if (!confirmed) {
+            setStatusBanner({ type: "error", text: "Security PIN confirmation cancelled. Publisher changes were not saved." });
+            return;
+          }
+          setPublishers(updated);
+          onSave({
+            sites,
+            brandVoice,
+            apiOptimization,
+            apiOptimizationSettings: optSettings,
+            imageOptimization: imageOpt,
+            socialMedia,
+            backup,
+            brandAssets,
+            competitors,
+            categories,
+            publishers: updated,
+            defaultPublisherId,
+          });
+          setStatusBanner({ type: "success", text: "Publisher profiles saved successfully." });
+        }}
+        sites={sites}
+      />
     </div>
   );
 }

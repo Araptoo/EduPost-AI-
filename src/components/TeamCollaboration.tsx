@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Users, Plus, X, Globe, Check, Edit2, Trash2, AlertCircle, CheckCircle2, Shield } from "lucide-react";
 import { TeamMember, WPSite } from "../types";
+import { useSecurityPin } from "../context/SecurityPinContext";
 
 type ActionResult = { ok: boolean; message?: string } | void;
 
@@ -21,6 +22,7 @@ export default function TeamCollaboration({
   isSuperAdmin?: boolean,
   currentUserId?: string,
 }) {
+  const { requirePinConfirmation } = useSecurityPin();
   const [isAdding, setIsAdding] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState("");
@@ -46,6 +48,14 @@ export default function TeamCollaboration({
     setIsSaving(true);
     try {
       if (editingId && onUpdateMember) {
+        const confirmed = await requirePinConfirmation({
+          actionLabel: `Update team role & site permissions for ${email.trim()}`,
+          category: "settings",
+        });
+        if (!confirmed) {
+          setFeedback({ type: "error", text: "Security PIN confirmation required to change team permissions." });
+          return;
+        }
         const res = await onUpdateMember({
           id: editingId,
           name: name.trim(),
@@ -93,6 +103,14 @@ export default function TeamCollaboration({
   const handleDelete = async (member: TeamMember) => {
     if (!onDeleteMember) return;
     setFeedback(null);
+    const confirmed = await requirePinConfirmation({
+      actionLabel: `Remove team member "${member.name || member.email}"`,
+      category: "delete",
+    });
+    if (!confirmed) {
+      setConfirmDeleteId(null);
+      return;
+    }
     const res = await onDeleteMember(member.id);
     setConfirmDeleteId(null);
     if (res && !res.ok) {
@@ -246,7 +264,7 @@ export default function TeamCollaboration({
                         onClick={() => toggleSite(site.id)}
                         className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition-all border ${
                           isSelected
-                            ? "bg-emerald-100 text-emerald-800 border-emerald-300"
+                            ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40"
                             : "bg-card text-muted-foreground border-border hover:text-foreground hover:border-border-dark"
                         }`}
                       >
@@ -297,7 +315,7 @@ export default function TeamCollaboration({
                   }`}
                 >
                   <div className="flex items-start sm:items-center gap-3 min-w-0 flex-1">
-                    <div className="w-9 h-9 rounded-full bg-orange-100 text-orange-700 flex items-center justify-center font-bold text-xs shrink-0">
+                    <div className="w-9 h-9 rounded-full bg-orange-500/15 text-orange-700 dark:text-orange-300 flex items-center justify-center font-bold text-xs shrink-0">
                       {(member.name || member.email || "?").charAt(0).toUpperCase()}
                     </div>
                     <div className="flex-1 min-w-0">
@@ -309,7 +327,7 @@ export default function TeamCollaboration({
                           member.role === "superadmin"
                             ? "bg-primary/10 text-primary"
                             : member.role === "admin"
-                              ? "bg-emerald-100 text-emerald-700"
+                              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
                               : member.role === "editor"
                                 ? "bg-info/15 text-info"
                                 : "bg-muted text-muted-foreground"
@@ -370,7 +388,7 @@ export default function TeamCollaboration({
                           <button 
                             type="button"
                             onClick={() => startEdit(member)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-foreground bg-card border border-border hover:text-emerald-700 hover:bg-emerald-50 hover:border-emerald-200 rounded-lg transition-all"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold text-foreground bg-card border border-border hover:text-emerald-700 dark:hover:text-emerald-300 hover:bg-emerald-500/10 hover:border-emerald-500/30 rounded-lg transition-all"
                             title="Edit Member"
                           >
                             <Edit2 className="w-3.5 h-3.5" />

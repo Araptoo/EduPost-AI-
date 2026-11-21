@@ -1,12 +1,14 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { BarChart3, Loader2, AlertCircle, Sparkles } from "lucide-react";
 import { getPerformanceInsights } from "../lib/gemini";
-import { ApiOptimizationSettings } from "../types";
+import { ApiOptimizationSettings, ArticleDraft, WPSite } from "../types";
 
 interface PerformanceAnalyticsProps {
   siteId: string;
   siteName?: string;
   siteUrl?: string;
+  sites?: WPSite[];
+  drafts?: ArticleDraft[];
   publishedCount?: number;
   optimization?: ApiOptimizationSettings;
 }
@@ -15,9 +17,42 @@ export default function PerformanceAnalytics({
   siteId,
   siteName,
   siteUrl,
+  sites = [],
+  drafts = [],
   publishedCount,
   optimization,
 }: PerformanceAnalyticsProps) {
+  const [selectedSiteId, setSelectedSiteId] = useState<string>(
+    () => siteId || sites[0]?.id || ""
+  );
+
+  useEffect(() => {
+    if (sites.length > 0 && !sites.some((s) => s.id === selectedSiteId)) {
+      setSelectedSiteId(sites[0].id);
+    }
+  }, [sites, selectedSiteId]);
+
+  const activeSite = useMemo(
+    () => sites.find((s) => s.id === selectedSiteId) || sites[0],
+    [sites, selectedSiteId]
+  );
+
+  const effectiveSiteId = activeSite?.id || siteId;
+  const effectiveSiteName = activeSite?.name || siteName;
+  const effectiveSiteUrl = activeSite?.wpUrl || siteUrl;
+
+  const effectivePublishedCount = useMemo(() => {
+    if (drafts.length > 0 && effectiveSiteId) {
+      return drafts.filter((d) => {
+        const activeV = d.versions?.find((v) => v.id === d.activeVersionId) || d.versions?.[0];
+        const status = activeV?.status || d.status;
+        const targetId = activeV?.targetSiteId || d.targetSiteId;
+        return status === "published" && targetId === effectiveSiteId;
+      }).length;
+    }
+    return publishedCount;
+  }, [drafts, effectiveSiteId, publishedCount]);
+
   const [insights, setInsights] = useState<{ insights: string[]; recommendations: string[] } | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
   const [error, setError] = useState("");
@@ -26,10 +61,10 @@ export default function PerformanceAnalytics({
     setIsGenerating(true);
     setError("");
     try {
-      const result = await getPerformanceInsights(siteId, optimization, {
-        name: siteName,
-        url: siteUrl,
-        postCount: publishedCount,
+      const result = await getPerformanceInsights(effectiveSiteId, optimization, {
+        name: effectiveSiteName,
+        url: effectiveSiteUrl,
+        postCount: effectivePublishedCount,
       });
       if (result.insights.length === 0 && result.recommendations.length === 0) {
         setError("No insights were returned. Please try again.");
@@ -67,11 +102,35 @@ export default function PerformanceAnalytics({
           <p className="text-xs text-muted-foreground mt-1">
             Generate traffic, CTR, and SEO growth recommendations for{" "}
             <span className="font-medium text-foreground">
-              {siteUrl || siteName || "your WordPress publication"}
+              {effectiveSiteUrl || effectiveSiteName || "your WordPress publication"}
             </span>
-            {typeof publishedCount === "number" ? ` (${publishedCount} published posts)` : ""}.
+            {typeof effectivePublishedCount === "number" ? ` (${effectivePublishedCount} published posts)` : ""}.
           </p>
         </div>
+
+        {sites.length > 0 && (
+          <div className="mb-4 space-y-1.5">
+            <label className="block text-xs font-semibold text-foreground">
+              Select Site
+            </label>
+            <select
+              value={effectiveSiteId}
+              onChange={(e) => {
+                setSelectedSiteId(e.target.value);
+                setInsights(null);
+                if (error) setError("");
+              }}
+              disabled={isGenerating}
+              className="w-full px-4 py-2.5 bg-background border border-border rounded-lg text-sm font-medium text-foreground focus:outline-none focus:ring-2 focus:ring-emerald-500/30 cursor-pointer"
+            >
+              {sites.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name ? `${s.name} (${s.wpUrl.replace(/^https?:\/\//i, "").replace(/\/$/, "")})` : s.wpUrl}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
 
         {error && (
           <div className="mb-4 p-3 rounded-lg bg-destructive/10 border border-destructive/20 flex items-start gap-2 text-xs text-destructive font-medium">
@@ -84,7 +143,7 @@ export default function PerformanceAnalytics({
           type="button"
           onClick={handleAnalyze}
           disabled={isGenerating}
-          className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-lg text-sm font-bold hover:bg-emerald-100 transition-all disabled:opacity-50"
+          className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 rounded-lg text-sm font-bold hover:bg-emerald-500/25 transition-all disabled:opacity-50"
         >
           {isGenerating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
           {isGenerating ? "Generating Performance Insights..." : "Get Insights"}
@@ -103,7 +162,7 @@ export default function PerformanceAnalytics({
                       key={index}
                       className="flex items-start gap-2.5 p-3 rounded-lg bg-background border border-border text-sm text-foreground"
                     >
-                      <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-emerald-500/15 text-emerald-700 text-xs font-bold shrink-0 mt-0.5">
+                      <span className="inline-flex items-center justify-center w-5 h-5 rounded-full bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-bold shrink-0 mt-0.5">
                         {index + 1}
                       </span>
                       <span>{item}</span>

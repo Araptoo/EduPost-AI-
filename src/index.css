@@ -1,46 +1,67 @@
 @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Lora:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500&display=swap');
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
 html, body {
   overscroll-behavior-y: contain;
 }
 
-:root {
-  /* Light Mode - Modern Indigo & Slate Palette */
+:root,
+:root.light {
+  /* Light Mode - Crisp High-Contrast Slate & Indigo Palette */
   --background: #f8fafc;
   --card: #ffffff;
   --foreground: #0f172a;
   --muted: #f1f5f9;
   --muted-hover: #e2e8f0;
-  --muted-foreground: #64748b;
+  --muted-foreground: #475569;
   --border: #e2e8f0;
   --border-dark: #cbd5e1;
-  
-  /* Primary is a vibrant Indigo */
+
   --primary: #4f46e5;
   --primary-hover: #4338ca;
   --primary-foreground: #ffffff;
 
-  --destructive: #ef4444;
-  --warning: #f59e0b;
-  --info: #0ea5e9;
+  --destructive: #dc2626;
+  --warning: #d97706;
+  --info: #0284c7;
+  --info-foreground: #f0f9ff;
+}
+
+:root.dark {
+  /* Dark Mode - Eye-Safe Deep Slate & Accessible Indigo */
+  --background: #0b1120;
+  --card: #111827;
+  --foreground: #f1f5f9;
+  --muted: #1e293b;
+  --muted-hover: #334155;
+  --muted-foreground: #94a3b8;
+  --border: #1f2937;
+  --border-dark: #334155;
+
+  --primary: #4f46e5;
+  --primary-hover: #6366f1;
+  --primary-foreground: #ffffff;
+
+  --destructive: #f87171;
+  --warning: #fbbf24;
+  --info: #38bdf8;
   --info-foreground: #f0f9ff;
 }
 
 @media (prefers-color-scheme: dark) {
-  :root {
-    /* Dark Mode - Deep Slate & Indigo */
-    --background: #020617;
-    --card: #0f172a;
-    --foreground: #f8fafc;
+  :root:not(.light) {
+    --background: #0b1120;
+    --card: #111827;
+    --foreground: #f1f5f9;
     --muted: #1e293b;
     --muted-hover: #334155;
     --muted-foreground: #94a3b8;
-    --border: #1e293b;
+    --border: #1f2937;
     --border-dark: #334155;
-    
-    --primary: #6366f1;
-    --primary-hover: #818cf8;
+
+    --primary: #4f46e5;
+    --primary-hover: #6366f1;
     --primary-foreground: #ffffff;
 
     --destructive: #f87171;

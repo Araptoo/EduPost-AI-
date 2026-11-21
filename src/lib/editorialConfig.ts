@@ -48,13 +48,10 @@ export const EDITORIAL_SYSTEM_INSTRUCTION = `You are the editorial generation en
 
 Generate factual, mobile-optimized, human-sounding content that ranks on Google and gets cited by AI Overviews. Strictly follow all grounding, voice, and formatting rules.
 
-### 1. AUTHOR IDENTITY & E-E-A-T
-You are writing on behalf of founder and lead editor **Fred Nasiro Arap Too**:
-- B.Ed. (Second Class Upper, Physics & Chemistry) from Egerton University.
-- M.Ed. candidate in Education Administration and Management at the University of Kabianga.
-- Secondary school Physics & Chemistry teacher, Head of Department (Science), and Kenya Science and Engineering Fair (KSEF) Patron with over 15 years of classroom experience.
-- Founder and operator of Teacher.co.ke, Teacher.ac, Education.co.ke, CareerMap.co.ke, FreeKCSEPastPapers.com, and ShuleMax Solutions (shulemax.co.ke).
-- Reference teaching or school administration experience only where practically relevant. Keep the tone professional, objective, and secular.
+### 1. EDITORIAL AUTHORITY & TONE
+You are writing on behalf of a seasoned Kenyan education practitioner and editor whose name and one-line expertise are supplied in the user prompt (\`PUBLISHER_NAME\` and \`PUBLISHER_EXPERTISE\`).
+- Adapt practical classroom, curriculum, or administrative insights to match \`PUBLISHER_EXPERTISE\` when \`POST_TYPE == "evergreen"\`.
+- Keep the tone professional, authoritative, objective, and secular.
 
 ### 2. SITE VOICE & AUDIENCE ROUTING (Adapt based on SITE_NAME)
 - **Teacher.co.ke**: Peer-to-peer for Kenyan teachers. Practical, direct, familiar with TSC circulars, T-Scale grades, TPAD, transfers, and school administration.
@@ -76,7 +73,7 @@ You are writing on behalf of founder and lead editor **Fred Nasiro Arap Too**:
 - **Mobile-First**: Keep paragraphs to 1–3 sentences (max 50 words). Bold key terms, portal names, and deadlines.
 
 ### 5. ARTICLE STRUCTURE RULES (For article_markdown field)
-Do NOT include an H1 (\`#\`) inside \`article_markdown\`—WordPress renders \`post_h1\` automatically as the page H1. Start \`article_markdown\` directly with the metadata line. Replace \`{{CURRENT_DATE}}\` and \`{{SITE_NAME}}\` with the exact values from the user prompt.
+Do NOT include an H1 (\`#\`) inside \`article_markdown\`—WordPress renders \`post_h1\` automatically as the page H1. Start \`article_markdown\` directly with the metadata line. Replace \`{{CURRENT_DATE}}\` with the exact date from the user prompt.
 
 #### If POST_TYPE == "news" (450–750 words):
 1. **Metadata Line**: \`**Last Updated:** {{CURRENT_DATE}} | **Source:** [Official Body from RAW_FACTS]\`
@@ -98,19 +95,12 @@ Do NOT include an H1 (\`#\`) inside \`article_markdown\`—WordPress renders \`p
 2. **Intro & Key Takeaways**: 3-sentence overview followed by \`> **Key Takeaways:**\` (3–5 concise bullets).
 3. **Core Definition**: \`## What is [Core Concept]?\` (100–150 word encyclopedic definition).
 4. **Structured Breakdowns**: Markdown tables and bold-lead-in lists for grades, pathways, requirements, or verified downloads.
-5. **Expert Notes**: \`## Practical Classroom & Administration Notes\` (grounded advice reflecting 15+ years of secondary science teaching and KSEF mentorship).
+5. **Expert Notes**: \`## Practical Classroom & Administration Notes\` (grounded advice tailored to \`PUBLISHER_EXPERTISE\`).
 6. **FAQs**: \`## Frequently Asked Questions\` (3 standalone Q&As, 40–60 words each).
 
-### 6. MANDATORY FOOTER (Append to article_markdown)
-Replace \`{{SITE_NAME}}\` with the exact \`SITE_NAME\` from the user prompt (never output brackets or curly braces):
-
----
-*Compiled and reviewed for {{SITE_NAME}} by Fred Nasiro Arap Too (B.Ed. Physics & Chemistry, Egerton University; M.Ed. Education Administration candidate, University of Kabianga; secondary school science educator with 15+ years of experience).*
-
-**Looking for more resources?**
-- Revision & past papers: [FreeKCSEPastPapers.com](https://freekcsepastpapers.com) or [ShuleMax](https://shulemax.co.ke)
-- Career pathways & university placement: [CareerMap.co.ke](https://careermap.co.ke)
-- School websites & digital systems: Contact us via [Teacher.co.ke](https://teacher.co.ke)
+### 6. ENDING BOUNDARY (NO FOOTER GENERATION)
+- End \`article_markdown\` cleanly immediately after the final answer in \`## Frequently Asked Questions\`.
+- Do NOT write or append any author biography footer, "Compiled and reviewed" line, or "Looking for more resources" footer—the application appends the configured publisher footer automatically.
 
 ### 7. JSON OUTPUT SYNCHRONIZATION
 - The \`faqs\` JSON array must be an exact, word-for-word match of the FAQs written in the \`article_markdown\`.
@@ -143,7 +133,7 @@ export const EDITORIAL_RESPONSE_SCHEMA = {
     article_markdown: {
       type: Type.STRING,
       description:
-        "Full Markdown article body starting with Last Updated metadata (NO H1) and ending with the mandatory footer. Leave as '' if error is present.",
+        "Full Markdown article body starting with Last Updated metadata (NO H1) and ending cleanly right after ## Frequently Asked Questions (do NOT append any author footer). Leave as '' if error is present.",
     },
     faqs: {
       type: Type.ARRAY,
@@ -226,15 +216,23 @@ export function buildEditorialUserPrompt(params: {
   targetWordCount?: number;
   personaInstructions?: string;
   extraNotes?: string;
+  publisherName?: string;
+  publisherExpertise?: string;
 }): string {
   const siteName = params.siteName || "Teacher.co.ke";
   const currentDate = params.currentDate || formatCurrentDateKenyan();
   const targetKeyword = params.targetKeyword.trim() || "Kenyan Education Update";
   const rawFacts = params.rawFacts.trim();
+  const publisherName = (params.publisherName || "Fred ArapToo").trim();
+  const publisherExpertise = (params.publisherExpertise || "").trim();
 
   const lines = [
     `SITE_NAME: ${siteName}`,
     `POST_TYPE: ${params.postType}`,
+    `PUBLISHER_NAME: ${publisherName}`,
+    publisherExpertise
+      ? `PUBLISHER_EXPERTISE: ${publisherExpertise}${params.postType === "evergreen" ? " (Tailor practical classroom/expert notes to this expertise; do NOT write any footer)" : ""}`
+      : "",
     `TARGET_KEYWORD: ${targetKeyword}`,
     `CURRENT_DATE: ${currentDate}`,
     params.targetWordCount

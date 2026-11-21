@@ -108,7 +108,7 @@ export default function ApiUsageView({ isSuperAdmin = false }: { isSuperAdmin?: 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
         <div className="bg-card p-6 rounded-3xl shadow-xl border border-border">
           <div className="flex items-center gap-3 mb-4">
-            <div className="w-10 h-10 bg-emerald-50 rounded-xl flex items-center justify-center text-emerald-500">
+            <div className="w-10 h-10 bg-emerald-500/15 rounded-xl flex items-center justify-center text-emerald-600 dark:text-emerald-400">
               <TrendingUp className="w-5 h-5" />
             </div>
             <span className="text-sm font-bold text-muted-foreground uppercase tracking-widest">Total Tokens</span>
@@ -218,7 +218,7 @@ export default function ApiUsageView({ isSuperAdmin = false }: { isSuperAdmin?: 
                 <th className="px-6 py-4 text-xs font-bold text-muted-foreground uppercase tracking-widest border-b border-border">User</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-100">
+            <tbody className="divide-y divide-border">
               {filteredUsage.map((u) => (
                 <tr key={u.id} className="hover:bg-background/50 transition-colors group">
                   <td className="px-6 py-4 whitespace-nowrap">

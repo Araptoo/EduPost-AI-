@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { FilePlus, Trash2, Sparkles, Globe, Save, FileText, CheckCircle, AlertCircle, Loader2, History, Clock, ArrowRight } from 'lucide-react';
 import { ResourceData, ResourceFile, ArticleDraft, ArticleVersion, WPSettings } from '../types';
 import { generateResourceContent } from '../lib/gemini';
@@ -8,6 +8,7 @@ import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import localforage from "localforage";
 import { saveDraftsLocally } from "../lib/storage";
 import { readFileAsDataURL } from "../lib/imageUtils";
+import { useSecurityPin } from "../context/SecurityPinContext";
 
 const sanitizeForFirestore = (obj: any): any => {
   if (obj === undefined) return null;
@@ -73,6 +74,7 @@ const DEFAULT_CATEGORIES = ['Assessments', 'Notes', 'Schemes of Work', 'Lesson P
 const YEARS = ['2024', '2025', '2026', '2027'];
 
 const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts, setDrafts, onComplete, onEdit }) => {
+  const { requirePinConfirmation } = useSecurityPin();
   const categories = settings.categories && settings.categories.length > 0 ? settings.categories : DEFAULT_CATEGORIES;
   const [loading, setLoading] = useState(false);
   const [isUploadingFiles, setIsUploadingFiles] = useState(false);
@@ -113,6 +115,12 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
   };
 
   const [selectedSiteId, setSelectedSiteId] = useState<string>(settings.sites[0]?.id || '');
+
+  useEffect(() => {
+    if ((!selectedSiteId || !settings.sites.some(s => s.id === selectedSiteId)) && settings.sites.length > 0) {
+      setSelectedSiteId(settings.sites[0].id);
+    }
+  }, [settings.sites, selectedSiteId]);
 
   const handleBulkUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
@@ -260,6 +268,7 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
       // Write draft document to localforage and Firestore
       try {
         const newDrafts = [...drafts, draft];
+        setDrafts(newDrafts);
         saveDraftsLocally(auth.currentUser.uid, newDrafts);
 
         // Sync to Firestore
@@ -450,7 +459,7 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
                 </label>
                 <button
                   onClick={addFile}
-                  className="flex items-center gap-2 px-4 py-2 bg-info/10 text-info rounded-xl font-bold hover:bg-indigo-100 transition-all"
+                  className="flex items-center gap-2 px-4 py-2 bg-info/10 text-info rounded-xl font-bold hover:bg-info/20 transition-all"
                 >
                   <FilePlus className="w-4 h-4" /> Add File
                 </button>
@@ -535,7 +544,7 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
             <button
               onClick={handleGenerate}
               disabled={loading}
-              className="w-full bg-info text-white py-4 rounded-2xl font-bold text-lg flex items-center justify-center gap-3 hover:bg-info disabled:opacity-50 disabled:cursor-not-allowed transition-all shadow-lg shadow-indigo-200"
+              className="w-full bg-info text-white py-4 rounded-2xl font-bold text-lg flex items-center justify-center gap-3 hover:bg-info/90 disabled:opacity-50 disabled:cursor-not-allowed transition-all shadow-lg shadow-primary/20"
             >
               {loading ? (
                 <>
@@ -589,7 +598,7 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
                   <div className="flex-1 pr-6">
                     <div className="flex flex-wrap items-center gap-3 mb-2">
                       {((activeVersion as any)?.status || (draft as any)?.status || "draft") === "published" ? (
-                        <span className="flex items-center gap-1 text-[10px] font-bold text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded uppercase tracking-wider">
+                        <span className="flex items-center gap-1 text-[10px] font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-500/15 px-2 py-0.5 rounded uppercase tracking-wider">
                           <CheckCircle className="w-3 h-3" /> Published
                         </span>
                       ) : ((activeVersion as any)?.status || (draft as any)?.status || "draft") === "scheduled" ? (
@@ -641,6 +650,14 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
                           type="button"
                           onClick={async (e) => {
                             e.stopPropagation();
+                            const confirmed = await requirePinConfirmation({
+                              actionLabel: `Delete resource draft "${activeVersion.title}"`,
+                              category: "delete",
+                            });
+                            if (!confirmed) {
+                              setConfirmDeleteId(null);
+                              return;
+                            }
                             try {
                               const newDrafts = drafts.filter(d => d.id !== draft.id);
                               setDrafts(newDrafts);

@@ -144,6 +144,23 @@
         "createdAt": { "type": "number" }
       },
       "required": ["id", "userId", "url", "createdAt"]
+    },
+    "GapReport": {
+      "title": "GapReport",
+      "description": "A dated Competitor Gap Analysis report with follow-up topic statuses.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "targetSiteUrl": { "type": "string" },
+        "targetSiteName": { "type": "string" },
+        "competitorUrls": { "type": "array", "items": { "type": "string" } },
+        "gaps": { "type": "array", "items": { "type": "object" } },
+        "tokensEstimated": { "type": "number" },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "userId", "targetSiteUrl", "competitorUrls", "gaps", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -182,6 +199,10 @@
     "/branded_images/{imageId}": {
       "schema": "BrandedImage",
       "description": "Collection of branded images."
+    },
+    "/gap_reports/{reportId}": {
+      "schema": "GapReport",
+      "description": "Dated competitor gap analysis reports and per-topic tracking."
     }
   }
 }

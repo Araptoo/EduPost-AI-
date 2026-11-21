@@ -1,10 +1,26 @@
 import express from "express";
 console.log("SERVER BOOTING...");
+import http from "http";
 import { createServer as createViteServer } from "vite";
 import path from "path";
 
 import { google } from "googleapis";
 import { GoogleGenAI } from "@google/genai";
+import {
+  getPinStatus,
+  removeUserPin,
+  setupOrUpdatePin,
+  updatePinPolicy,
+  verifyUserPin,
+} from "./server/securityPin";
+import {
+  cancelBackgroundBulkJob,
+  createBackgroundBulkJob,
+  deleteBackgroundBulkJob,
+  listBackgroundBulkJobs,
+  markBackgroundJobItemsSynced,
+  resumePendingBackgroundJobs,
+} from "./server/bulkWorker";
 
 async function startServer() {
   const app = express();
@@ -131,7 +147,7 @@ async function startServer() {
 
   app.post("/api/publish", async (req, res) => {
     console.log("POST /api/publish - Request received");
-    const { wpUrl, username, password, title, content, status, tags, categories, excerpt, wpPostId, featuredImageUrl, slug, seoTitle, faqs } = req.body;
+    const { wpUrl, username, password, title, content, status, tags, categories, excerpt, wpPostId, featuredImageUrl, slug, seoTitle, faqs, authorId } = req.body;
     
     if (!wpUrl || !username || !password) {
       console.warn("POST /api/publish - Missing credentials");
@@ -275,6 +291,7 @@ async function startServer() {
           }
           
           console.log(`Uploading to WP: ${fileName} (${mimeType}, ${buffer.length} bytes)`);
+          const safeFileName = path.basename(fileName).replace(/["\r\n]/g, "_");
           const controller = new AbortController();
           const timeoutId = setTimeout(() => controller.abort(), 120000); // 120s timeout for media
           const uploadRes = await fetch(`${cleanUrl}/wp-json/wp/v2/media`, {
@@ -282,7 +299,7 @@ async function startServer() {
             signal: controller.signal,
             headers: {
               "Authorization": `Basic ${auth}`,
-              "Content-Disposition": `attachment; filename=${fileName}`,
+              "Content-Disposition": `attachment; filename="${safeFileName}"`,
               "Content-Type": mimeType,
             },
             body: buffer,
@@ -599,6 +616,14 @@ async function startServer() {
         postData.featured_media = featuredMediaId;
       }
 
+      if (authorId !== undefined && authorId !== null && authorId !== "") {
+        const parsedAuthorId = Number(authorId);
+        if (Number.isInteger(parsedAuthorId) && parsedAuthorId > 0) {
+          postData.author = parsedAuthorId;
+          console.log(`[WP] Setting post author ID: ${parsedAuthorId}`);
+        }
+      }
+
       if (req.body.scheduledAt) {
         postData.date = new Date(req.body.scheduledAt).toISOString();
         postData.status = "future";
@@ -659,6 +684,27 @@ async function startServer() {
         data = await wpRes.json();
       }
 
+      // If WP rejects assigning another author (e.g. non-editor credentials or non-existent user ID), retry without explicit author
+      if (!wpRes.ok && postData.author && (
+        data?.code === "rest_cannot_edit_others" ||
+        data?.code === "rest_invalid_author" ||
+        String(data?.message || "").toLowerCase().includes("author")
+      )) {
+        console.warn(`[WP] Author assignment (${postData.author}) rejected (${data?.message}), retrying with authenticated WP user...`);
+        delete postData.author;
+
+        const retryAuthorController = new AbortController();
+        const retryAuthorTimeout = setTimeout(() => retryAuthorController.abort(), 120000);
+        wpRes = await fetch(url, {
+          method,
+          headers,
+          signal: retryAuthorController.signal,
+          body: JSON.stringify(postData),
+        });
+        clearTimeout(retryAuthorTimeout);
+        data = await wpRes.json();
+      }
+
       if (!wpRes.ok) {
         console.warn(`WP API Error (${wpRes.status}): ${data?.code || "unknown"} - ${data?.message || wpRes.statusText}`);
         let message = data?.message || `Failed to ${method === "PUT" ? "update" : "publish"} to WordPress`;
@@ -686,7 +732,14 @@ async function startServer() {
               chat_id: socialMedia.telegram.chatId,
               text: snippet,
             }),
-          }).catch(e => console.error("Telegram Share Error:", e));
+          })
+            .then(async (tgRes) => {
+              if (!tgRes.ok) {
+                const body = await tgRes.text().catch(() => "");
+                console.warn(`Telegram Share failed (${tgRes.status}):`, body.slice(0, 200));
+              }
+            })
+            .catch(e => console.error("Telegram Share Error:", e));
         }
 
         // Facebook
@@ -700,7 +753,14 @@ async function startServer() {
               link: postUrl,
               access_token: socialMedia.facebook.accessToken,
             }),
-          }).catch(e => console.error("Facebook Share Error:", e));
+          })
+            .then(async (fbRes) => {
+              if (!fbRes.ok) {
+                const body = await fbRes.text().catch(() => "");
+                console.warn(`Facebook Share failed (${fbRes.status}):`, body.slice(0, 200));
+              }
+            })
+            .catch(e => console.error("Facebook Share Error:", e));
         }
 
         // X (Twitter) - Requires more complex auth, placeholder for now
@@ -751,6 +811,7 @@ async function startServer() {
 
       const buffer = Buffer.from(base64Data, "base64");
 
+      const safeUploadFileName = path.basename(String(fileName || "file.bin")).replace(/["\r\n]/g, "_");
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 120000);
       
@@ -759,7 +820,7 @@ async function startServer() {
         signal: controller.signal,
         headers: {
           "Authorization": `Basic ${auth}`,
-          "Content-Disposition": `attachment; filename=${fileName || 'file.bin'}`,
+          "Content-Disposition": `attachment; filename="${safeUploadFileName}"`,
           "Content-Type": finalMimeType,
         },
         body: buffer,
@@ -846,9 +907,13 @@ async function startServer() {
         Authorization: `Basic ${auth}`,
       };
 
+      const postsController = new AbortController();
+      const postsTimeout = setTimeout(() => postsController.abort(), 30000);
       const wpRes = await fetch(`${cleanUrl}/wp-json/wp/v2/posts?per_page=${perPage}&_embed`, {
         headers,
+        signal: postsController.signal,
       });
+      clearTimeout(postsTimeout);
 
       const data = await wpRes.json();
       if (!wpRes.ok) {
@@ -893,9 +958,13 @@ async function startServer() {
         Authorization: `Basic ${auth}`,
       };
 
+      const syncController = new AbortController();
+      const syncTimeout = setTimeout(() => syncController.abort(), 30000);
       const wpRes = await fetch(`${cleanUrl}/wp-json/wp/v2/posts/${wpPostId}?_embed`, {
         headers,
+        signal: syncController.signal,
       });
+      clearTimeout(syncTimeout);
 
       const data = await wpRes.json();
       if (!wpRes.ok) {
@@ -938,11 +1007,15 @@ async function startServer() {
     try {
       const cleanUrl = String(wpUrl).trim().replace(/\/$/, "");
       const auth = Buffer.from(`${String(username).trim()}:${String(password).trim()}`).toString("base64");
+      const mediaController = new AbortController();
+      const mediaTimeout = setTimeout(() => mediaController.abort(), 30000);
       const response = await fetch(`${cleanUrl}/wp-json/wp/v2/media?per_page=50`, {
         headers: {
           "Authorization": `Basic ${auth}`,
         },
+        signal: mediaController.signal,
       });
+      clearTimeout(mediaTimeout);
       const data = await response.json().catch(() => ({}));
       if (!response.ok) {
         return res.status(response.status).json({ error: data?.message || `WordPress media fetch failed (HTTP ${response.status})` });
@@ -963,8 +1036,40 @@ async function startServer() {
       return res.status(400).json({ error: "Missing image URL" });
     }
 
+    let parsedUrl: URL;
     try {
-      const response = await fetch(url);
+      parsedUrl = new URL(url);
+    } catch {
+      return res.status(400).json({ error: "Invalid image URL" });
+    }
+
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+      return res.status(400).json({ error: "Only http and https URLs are supported" });
+    }
+
+    const host = parsedUrl.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    const isBlockedHost =
+      host === "localhost" ||
+      host === "0.0.0.0" ||
+      host === "::1" ||
+      host.startsWith("127.") ||
+      host.startsWith("10.") ||
+      host.startsWith("192.168.") ||
+      host.startsWith("169.254.") ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      host.startsWith("fc") ||
+      host.startsWith("fd") ||
+      host.startsWith("fe80");
+
+    if (isBlockedHost) {
+      return res.status(400).json({ error: "Private or local addresses are not permitted" });
+    }
+
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
+      const response = await fetch(parsedUrl.toString(), { signal: controller.signal });
+      clearTimeout(timeoutId);
       if (!response.ok) {
         throw new Error(`Failed to fetch image: ${response.statusText}`);
       }
@@ -1220,19 +1325,208 @@ async function startServer() {
     }
   });
 
+  // ===============================================================
+  // Security PIN / Password Confirmation Endpoints
+  // ===============================================================
+  app.get("/api/security/pin-status", (req, res) => {
+    const userId = typeof req.query.userId === "string" ? req.query.userId : "";
+    res.json(getPinStatus(userId));
+  });
+
+  app.post("/api/security/pin-setup", (req, res) => {
+    const { userId, pin, currentPin, requireForDelete, requireForCriticalSettings } = req.body || {};
+    const result = setupOrUpdatePin({
+      userId,
+      pin,
+      currentPin,
+      requireForDelete,
+      requireForCriticalSettings,
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode).json({ error: result.error });
+    }
+    res.json({ success: true, status: result.status });
+  });
+
+  app.post("/api/security/pin-verify", (req, res) => {
+    const { userId, pin } = req.body || {};
+    const result = verifyUserPin(userId, pin);
+    if (!result.ok) {
+      return res.status(result.statusCode).json({ verified: false, error: result.error });
+    }
+    res.json({ verified: true });
+  });
+
+  app.post("/api/security/pin-policy", (req, res) => {
+    const { userId, currentPin, enabled, requireForDelete, requireForCriticalSettings } = req.body || {};
+    const result = updatePinPolicy({
+      userId,
+      currentPin,
+      enabled,
+      requireForDelete,
+      requireForCriticalSettings,
+    });
+    if (!result.ok) {
+      return res.status(result.statusCode).json({ error: result.error });
+    }
+    res.json({ success: true, status: result.status });
+  });
+
+  app.post("/api/security/pin-remove", (req, res) => {
+    const { userId, currentPin } = req.body || {};
+    const result = removeUserPin(userId, currentPin);
+    if (!result.ok) {
+      return res.status(result.statusCode).json({ error: result.error });
+    }
+    res.json({ success: true, status: getPinStatus(userId) });
+  });
+
+  // ===============================================================
+  // Server-Side Background Bulk Generation Endpoints
+  // ===============================================================
+  app.get("/api/bulk-jobs", (req, res) => {
+    const userId = typeof req.query.userId === "string" ? req.query.userId : "";
+    const includeAll = req.query.all === "true";
+    if (!userId) {
+      return res.status(400).json({ error: "Missing userId query parameter." });
+    }
+    res.json({ jobs: listBackgroundBulkJobs(userId, includeAll) });
+  });
+
+  app.post("/api/bulk-jobs", (req, res) => {
+    try {
+      const {
+        userId,
+        topics,
+        generationOptions,
+        personaId,
+        personaInstructions,
+        publisherId,
+        publisherProfile,
+        optimization,
+        customGeminiApiKey,
+        sourceGapReportId,
+      } = req.body || {};
+      const job = createBackgroundBulkJob({
+        userId,
+        topics,
+        generationOptions,
+        personaId,
+        personaInstructions,
+        publisherId,
+        publisherProfile,
+        optimization,
+        customGeminiApiKey,
+        sourceGapReportId,
+      });
+      res.status(201).json({ job });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Failed to create background bulk job." });
+    }
+  });
+
+  app.post("/api/bulk-jobs/:jobId/mark-synced", (req, res) => {
+    try {
+      const { jobId } = req.params;
+      const { userId, syncedItems, isSuperAdmin } = req.body || {};
+      const job = markBackgroundJobItemsSynced(
+        jobId,
+        userId,
+        Array.isArray(syncedItems) ? syncedItems : [],
+        Boolean(isSuperAdmin)
+      );
+      if (!job) return res.status(404).json({ error: "Job not found." });
+      res.json({ job });
+    } catch (err: any) {
+      res.status(err?.message === "Forbidden" ? 403 : 400).json({ error: err?.message || "Sync mark failed" });
+    }
+  });
+
+  app.post("/api/bulk-jobs/:jobId/cancel", (req, res) => {
+    try {
+      const { jobId } = req.params;
+      const { userId, isSuperAdmin } = req.body || {};
+      const job = cancelBackgroundBulkJob(jobId, userId, Boolean(isSuperAdmin));
+      if (!job) return res.status(404).json({ error: "Job not found." });
+      res.json({ job });
+    } catch (err: any) {
+      res.status(err?.message === "Forbidden" ? 403 : 400).json({ error: err?.message || "Cancel failed" });
+    }
+  });
+
+  app.delete("/api/bulk-jobs/:jobId", (req, res) => {
+    try {
+      const { jobId } = req.params;
+      const userId = typeof req.query.userId === "string" ? req.query.userId : "";
+      const isSuperAdmin = req.query.isSuperAdmin === "true";
+      const ok = deleteBackgroundBulkJob(jobId, userId, isSuperAdmin);
+      if (!ok) return res.status(404).json({ error: "Job not found." });
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(err?.message === "Forbidden" ? 403 : 400).json({ error: err?.message || "Delete failed" });
+    }
+  });
+
   // Global Error Handler
   app.use((err: any, req: any, res: any, next: any) => {
     console.error("GLOBAL SERVER ERROR:", err);
     res.status(500).json({ error: err.message || "Internal server error" });
   });
 
+  const httpServer = http.createServer(app);
+  const disableHmr = process.env.DISABLE_HMR === "true";
+
   // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {
     try {
       const vite = await createViteServer({
-        server: { middlewareMode: true },
+        server: {
+          middlewareMode: true,
+          hmr: disableHmr ? false : { server: httpServer },
+          ...(disableHmr ? { ws: false } : {}),
+        },
         appType: "spa",
       });
+
+      if (disableHmr) {
+        // Vite 6's @vite/client still attempts a WebSocket connection to port 24678 in middlewareMode
+        // even when HMR is disabled, causing "WebSocket closed without opened." in proxied environments.
+        // Serve the transformed module with all exports intact (updateStyle, removeStyle, createHotContext)
+        // while suppressing the WebSocket connection.
+        app.get("/@vite/client", async (_req, res, next) => {
+          try {
+            const result = await vite.transformRequest("/@vite/client");
+            if (!result?.code) {
+              return next();
+            }
+            const patchedCode = result.code
+              .replaceAll(
+                "await wsTransport.connect(handlers);",
+                "return; /* HMR disabled: WebSocket suppressed */"
+              )
+              .replaceAll(
+                "await wsTransport.disconnect();",
+                "return; /* HMR disabled */"
+              )
+              .replaceAll(
+                "wsTransport.send(data);",
+                "return; /* HMR disabled */"
+              )
+              .replaceAll(
+                "ws.send(JSON.stringify(data));",
+                "ws?.readyState === 1 && ws.send(JSON.stringify(data));"
+              );
+
+            res.status(200);
+            res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+            res.setHeader("Cache-Control", "no-store");
+            return res.send(patchedCode);
+          } catch {
+            return next();
+          }
+        });
+      }
+
       app.use(vite.middlewares);
     } catch (viteError) {
       console.error("Vite server failed to start in middlewareMode. Falling back to static files:", viteError);
@@ -1251,7 +1545,7 @@ async function startServer() {
     app.use(
       express.static(distPath, {
         setHeaders: (res, filePath) => {
-          if (filePath.endsWith("index.html") || filePath.endsWith("sw.js")) {
+          if (filePath.endsWith("index.html") || filePath.endsWith("sw.js") || filePath.endsWith("manifest.webmanifest")) {
             res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
             res.setHeader("Pragma", "no-cache");
             res.setHeader("Expires", "0");
@@ -1266,7 +1560,7 @@ async function startServer() {
       if (
         req.path.startsWith("/assets/") ||
         req.path.startsWith("/api/") ||
-        /\.(js|mjs|css|map|png|jpg|jpeg|gif|svg|ico|webp|json|woff2?|ttf)$/i.test(req.path)
+        /\.(js|mjs|css|map|png|jpg|jpeg|gif|svg|ico|webp|json|webmanifest|woff2?|ttf)$/i.test(req.path)
       ) {
         return res.status(404).send("Not found");
       }
@@ -1277,8 +1571,9 @@ async function startServer() {
     });
   }
 
-  const server = app.listen(PORT, "0.0.0.0", () => {
+  const server = httpServer.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);
+    resumePendingBackgroundJobs();
   });
 
   server.on("error", (err: any) => {

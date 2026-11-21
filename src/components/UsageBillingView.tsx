@@ -8,7 +8,7 @@ import {
   Calendar,
   Filter
 } from "lucide-react";
-import { collection, query, where, orderBy, limit, getDocs } from "firebase/firestore";
+import { collection, query, where, limit, getDocs } from "firebase/firestore";
 import { db, auth } from "../lib/firebase";
 import { ApiUsage } from "../types";
 
@@ -34,13 +34,14 @@ export default function UsageBillingView() {
       const q = query(
         usageRef,
         where("userId", "==", auth.currentUser.uid),
-        where("timestamp", ">=", cutoff),
-        orderBy("timestamp", "desc"),
         limit(1000)
       );
 
       const snap = await getDocs(q);
-      const data = snap.docs.map(doc => ({ id: doc.id, ...doc.data() } as ApiUsage));
+      const data = snap.docs
+        .map(doc => ({ id: doc.id, ...doc.data() } as ApiUsage))
+        .filter((u) => (u.timestamp || 0) >= cutoff)
+        .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
       setUsage(data);
     } catch (err) {
       console.error("Failed to fetch usage data", err);
@@ -83,8 +84,8 @@ export default function UsageBillingView() {
       <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
         <div className="bg-card p-6 rounded-2xl border border-border shadow-sm">
           <div className="flex items-center gap-3 mb-4">
-            <div className="w-10 h-10 rounded-xl bg-emerald-50 flex items-center justify-center">
-              <Coins className="w-5 h-5 text-emerald-600" />
+            <div className="w-10 h-10 rounded-xl bg-emerald-500/15 flex items-center justify-center">
+              <Coins className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
             </div>
             <h3 className="font-bold text-foreground">Est. Cost</h3>
           </div>
@@ -158,7 +159,7 @@ export default function UsageBillingView() {
                 <th className="px-6 py-3 text-right">Tokens</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-50">
+            <tbody className="divide-y divide-border">
               {loading ? (
                 Array(5).fill(0).map((_, i) => (
                   <tr key={i} className="animate-pulse">
@@ -181,7 +182,7 @@ export default function UsageBillingView() {
                     </td>
                     <td className="px-6 py-4">
                       <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-                        u.model.includes("pro") ? "bg-info/10 text-info" : "bg-emerald-50 text-emerald-700"
+                        u.model.includes("pro") ? "bg-info/15 text-info" : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
                       }`}>
                         {u.model}
                       </span>

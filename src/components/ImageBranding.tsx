@@ -47,7 +47,9 @@ export default function ImageBranding({
 }: ImageBrandingProps) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const loadedUrlRef = useRef<string | null>(null);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [textOverlay, setTextOverlay] = useState("");
   const [position, setPosition] = useState<"bottom" | "top" | "center">("bottom");
   const [boxWidth, setBoxWidth] = useState(50); // percentage
@@ -104,36 +106,32 @@ export default function ImageBranding({
 
   const loadMainImage = async () => {
     if (!imageUrl) throw new Error("No image URL provided");
-    if (imgRef.current && imgRef.current.src.includes(encodeURIComponent(imageUrl))) return imgRef.current;
+    if (imgRef.current && loadedUrlRef.current === imageUrl && imgRef.current.complete && imgRef.current.naturalWidth > 0) {
+      return imgRef.current;
+    }
 
-    console.log("Loading image:", imageUrl);
     const img = new Image();
-    
-    // If it's a data URL, we don't need a proxy.
     const isRemote = imageUrl.startsWith("http");
     if (isRemote) {
-        img.crossOrigin = "anonymous";
+      img.crossOrigin = "anonymous";
     }
-    
+
     const proxyUrl = isRemote ? `/api/proxy-image?url=${encodeURIComponent(imageUrl)}` : imageUrl;
-    console.log("Proxy URL:", proxyUrl);
-    
     img.src = proxyUrl;
 
     await new Promise((resolve, reject) => {
       img.onload = resolve;
-      img.onerror = async (e) => {
+      img.onerror = () => {
         if (isRemote) {
-            console.log("Proxy failed, trying direct load for:", imageUrl);
-            img.onerror = () => reject(new Error(`Failed to load image from ${imageUrl}`));
-            img.src = imageUrl;
+          img.onerror = () => reject(new Error(`Failed to load image from ${imageUrl}`));
+          img.src = imageUrl;
         } else {
-            console.error("Image load error for URL:", proxyUrl, "Error:", e);
-            reject(new Error(`Failed to load image from ${proxyUrl}`));
+          reject(new Error("Failed to load local image data"));
         }
       };
     });
     imgRef.current = img;
+    loadedUrlRef.current = imageUrl;
     return img;
   };
 
@@ -161,6 +159,7 @@ export default function ImageBranding({
   const processImage = async () => {
     if (!canvasRef.current) return;
     setIsProcessing(true);
+    setLoadError(null);
 
     try {
       const img = await loadMainImage();
@@ -311,8 +310,9 @@ export default function ImageBranding({
 
       const brandedUrl = canvas.toDataURL("image/jpeg", 0.85);
       setBrandedResult(brandedUrl);
-    } catch (err) {
+    } catch (err: any) {
       console.error("Branding error:", err);
+      setLoadError(err?.message || "Failed to load image for branding.");
     } finally {
       setIsProcessing(false);
     }
@@ -341,12 +341,24 @@ export default function ImageBranding({
     <div className="space-y-6">
       <div className="bg-primary rounded-2xl overflow-hidden relative aspect-video max-h-[420px] flex items-center justify-center shadow-inner">
         <canvas ref={canvasRef} className="max-w-full max-h-full object-contain" />
+        {loadError && !isProcessing && (
+          <div className="absolute inset-0 bg-slate-900/90 flex flex-col items-center justify-center p-6 text-center gap-3">
+            <p className="text-xs font-semibold text-red-300 max-w-sm">{loadError}</p>
+            <button
+              type="button"
+              onClick={() => { loadedUrlRef.current = null; processImage(); }}
+              className="px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors"
+            >
+              Retry Load
+            </button>
+          </div>
+        )}
         {isProcessing && (
           <div className="absolute inset-0 bg-primary/50 flex items-center justify-center backdrop-blur-sm">
             <Loader2 className="w-8 h-8 text-emerald-500 animate-spin" />
           </div>
         )}
-        {brandedResult && !isProcessing && (
+        {brandedResult && !isProcessing && !loadError && (
           <button 
             onClick={handleDownload}
             className="absolute top-4 right-4 p-2 bg-white/20 hover:bg-white/40 text-white rounded-full backdrop-blur-md transition-all shadow-lg"
@@ -407,7 +419,7 @@ export default function ImageBranding({
               <button 
                 type="button"
                 onClick={() => setShowSpecificText(!showSpecificText)}
-                className={`text-[10px] font-bold uppercase px-2.5 py-1 rounded ${showSpecificText ? "bg-emerald-100 text-emerald-700" : "bg-muted text-muted-foreground"}`}
+                className={`text-[10px] font-bold uppercase px-2.5 py-1 rounded ${showSpecificText ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" : "bg-muted text-muted-foreground"}`}
               >
                 {showSpecificText ? "On" : "Off"}
               </button>
@@ -514,7 +526,7 @@ export default function ImageBranding({
             <button 
               type="button"
               onClick={() => setShowDate(!showDate)}
-              className={`text-[10px] font-bold uppercase px-2.5 py-1 rounded ${showDate ? "bg-emerald-100 text-emerald-700" : "bg-muted text-muted-foreground"}`}
+              className={`text-[10px] font-bold uppercase px-2.5 py-1 rounded ${showDate ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" : "bg-muted text-muted-foreground"}`}
             >
               {showDate ? "Date On" : "Date Off"}
             </button>
@@ -540,7 +552,7 @@ export default function ImageBranding({
                 <button 
                   type="button"
                   onClick={() => setShowDateBox(!showDateBox)}
-                  className={`text-[10px] font-bold uppercase px-2 py-1 rounded ${showDateBox ? "bg-emerald-100 text-emerald-700" : "bg-muted text-muted-foreground"}`}
+                  className={`text-[10px] font-bold uppercase px-2 py-1 rounded ${showDateBox ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" : "bg-muted text-muted-foreground"}`}
                 >
                   {showDateBox ? "Box On" : "Box Off"}
                 </button>
@@ -559,7 +571,7 @@ export default function ImageBranding({
             <button 
               type="button"
               onClick={() => setShowBox(!showBox)}
-              className={`text-[10px] font-bold uppercase px-2.5 py-1 rounded ${showBox ? "bg-emerald-100 text-emerald-700" : "bg-muted text-muted-foreground"}`}
+              className={`text-[10px] font-bold uppercase px-2.5 py-1 rounded ${showBox ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" : "bg-muted text-muted-foreground"}`}
             >
               {showBox ? "Box On" : "Box Off"}
             </button>
@@ -594,12 +606,12 @@ export default function ImageBranding({
       </div>
 
       {mode === "editor" ? (
-        <div className="flex flex-col sm:flex-row items-center justify-between p-4 bg-emerald-50 rounded-2xl border border-emerald-100 gap-4">
+        <div className="flex flex-col sm:flex-row items-center justify-between p-4 bg-emerald-500/10 rounded-2xl border border-emerald-500/25 gap-4">
           <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-full bg-emerald-100 flex items-center justify-center shrink-0">
-              <Check className="w-4 h-4 text-emerald-600" />
+            <div className="w-8 h-8 rounded-full bg-emerald-500/20 flex items-center justify-center shrink-0">
+              <Check className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
             </div>
-            <p className="text-xs text-emerald-700 font-medium">
+            <p className="text-xs text-emerald-700 dark:text-emerald-300 font-medium">
               Branding applied successfully. Choose how to save.
             </p>
           </div>
@@ -625,7 +637,7 @@ export default function ImageBranding({
                 }
               }}
               disabled={!brandedResult || isProcessing}
-              className="flex-1 sm:flex-none bg-white text-emerald-600 border border-emerald-200 px-4 py-2 rounded-xl text-xs font-bold hover:bg-emerald-50 disabled:opacity-50 transition-all shadow-sm flex items-center justify-center gap-2"
+              className="flex-1 sm:flex-none bg-card text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 px-4 py-2 rounded-xl text-xs font-bold hover:bg-emerald-500/10 disabled:opacity-50 transition-all shadow-sm flex items-center justify-center gap-2"
             >
               <Copy className="w-4 h-4" />
               Apply as New

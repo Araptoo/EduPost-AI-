@@ -9,6 +9,10 @@ import {
   mapPurposeToEditorialPostType,
   markdownToWpHtml,
 } from "./editorialConfig";
+import {
+  appendPublisherFooterToMarkdown,
+  resolvePublisherById,
+} from "./publishers";
 
 export { logApiUsage, withRetry, checkBudget };
 
@@ -158,14 +162,23 @@ function normalizeEditorialArticleResult(
     .slice(0, 75);
   const excerpt = (raw?.meta_description || raw?.excerpt || "").trim();
 
-  const markdownBody = typeof raw?.article_markdown === "string" ? raw.article_markdown.trim() : "";
-  const htmlContent = markdownBody
-    ? markdownToWpHtml(markdownBody)
-    : (typeof raw?.content === "string" ? raw.content.trim() : "");
-
-  if (!htmlContent) {
+  const rawMarkdownBody = typeof raw?.article_markdown === "string" ? raw.article_markdown.trim() : "";
+  const rawHtmlFallback = typeof raw?.content === "string" ? raw.content.trim() : "";
+  if (!rawMarkdownBody && !rawHtmlFallback) {
     throw new Error("Insufficient raw facts provided. Please supply specific dates, figures, or circular details.");
   }
+
+  const publisher = resolvePublisherById(opts.publisherId);
+  const postType = mapPurposeToEditorialPostType(opts.purpose, opts.targetWordCount);
+  const siteName = opts.siteName || "Teacher.co.ke";
+
+  const combinedMarkdown = rawMarkdownBody
+    ? appendPublisherFooterToMarkdown(rawMarkdownBody, publisher, postType, siteName)
+    : "";
+
+  const htmlContent = combinedMarkdown
+    ? markdownToWpHtml(combinedMarkdown)
+    : `${rawHtmlFallback}\n\n${markdownToWpHtml(appendPublisherFooterToMarkdown("", publisher, postType, siteName))}`.trim();
 
   const faqs: FaqItem[] = Array.isArray(raw?.faqs)
     ? raw.faqs
@@ -202,9 +215,11 @@ function normalizeEditorialArticleResult(
     urlSlug: rawSlug,
     excerpt,
     content: htmlContent,
-    articleMarkdown: markdownBody,
+    articleMarkdown: combinedMarkdown,
     faqs,
-    siteName: opts.siteName || "Teacher.co.ke",
+    siteName,
+    publisherId: publisher.id,
+    publisherName: publisher.display_name,
     seoKeywords,
     tags: Array.isArray(raw?.tags) && raw.tags.length > 0 ? raw.tags : seoKeywords.slice(0, 5),
     categories: Array.isArray(raw?.categories) && raw.categories.length > 0 ? raw.categories : ["Education News"],
@@ -228,8 +243,10 @@ export async function generateEducationArticle(
   const targetKeyword = (opts.targetKeyword || topic || "Kenyan education updates").trim();
   const providedRawFacts = (opts.rawFacts || "").trim();
 
-  // Optimization 1: Caching (keyed by length, purpose, siteName, targetKeyword, rawFacts)
-  const cacheKey = getCacheKey("generateEducationArticle_v2", {
+  const publisher = resolvePublisherById(opts.publisherId);
+
+  // Optimization 1: Caching (keyed by length, purpose, siteName, targetKeyword, rawFacts, publisherId)
+  const cacheKey = getCacheKey("generateEducationArticle_v3", {
     topic,
     personaInstructions,
     level: optimization.level,
@@ -240,6 +257,7 @@ export async function generateEducationArticle(
     targetKeyword,
     providedRawFacts,
     strictRawFacts: opts.strictRawFacts,
+    publisherId: publisher.id,
   });
   if (optimization.enableCaching) {
     const cached = getCachedResponse(cacheKey);
@@ -275,6 +293,8 @@ export async function generateEducationArticle(
     rawFacts: rawFactsPayload,
     targetWordCount: opts.targetWordCount,
     personaInstructions,
+    publisherName: publisher.display_name,
+    publisherExpertise: publisher.expertise_summary,
   });
 
   const response = await callGeminiApi({
@@ -679,6 +699,7 @@ export async function generateArticleFromUrl(
     .filter(Boolean)
     .join("\n\n");
 
+  const publisher = resolvePublisherById(opts.publisherId);
   const userPrompt = buildEditorialUserPrompt({
     siteName: opts.siteName || "Teacher.co.ke",
     postType,
@@ -688,6 +709,8 @@ export async function generateArticleFromUrl(
     targetWordCount: opts.targetWordCount,
     personaInstructions,
     extraNotes: `Synthesize strictly verified facts from these URLs: ${urlList}`,
+    publisherName: publisher.display_name,
+    publisherExpertise: publisher.expertise_summary,
   });
 
   const response = await callGeminiApi({
@@ -720,6 +743,7 @@ export async function generateArticleFromText(
 
   const combinedRawFacts = [textSnippet.trim(), opts.rawFacts?.trim(), researchDossier].filter(Boolean).join("\n\n");
 
+  const publisher = resolvePublisherById(opts.publisherId);
   const userPrompt = buildEditorialUserPrompt({
     siteName: opts.siteName || "Teacher.co.ke",
     postType,
@@ -728,6 +752,8 @@ export async function generateArticleFromText(
     rawFacts: combinedRawFacts,
     targetWordCount: opts.targetWordCount,
     personaInstructions,
+    publisherName: publisher.display_name,
+    publisherExpertise: publisher.expertise_summary,
   });
 
   const response = await callGeminiApi({
@@ -755,6 +781,7 @@ export async function generateArticleFromImage(
   const opts = resolveArticleOptions(options);
   const postType = mapPurposeToEditorialPostType(opts.purpose, opts.targetWordCount);
 
+  const publisher = resolvePublisherById(opts.publisherId);
   const userPrompt = buildEditorialUserPrompt({
     siteName: opts.siteName || "Teacher.co.ke",
     postType,
@@ -768,6 +795,8 @@ export async function generateArticleFromImage(
       .join("\n"),
     targetWordCount: opts.targetWordCount,
     personaInstructions,
+    publisherName: publisher.display_name,
+    publisherExpertise: publisher.expertise_summary,
   });
 
   const response = await callGeminiApi({
@@ -807,6 +836,7 @@ export async function generateArticleFromDocument(
   const opts = resolveArticleOptions(options);
   const postType = mapPurposeToEditorialPostType(opts.purpose, opts.targetWordCount);
 
+  const publisher = resolvePublisherById(opts.publisherId);
   const userPrompt = buildEditorialUserPrompt({
     siteName: opts.siteName || "Teacher.co.ke",
     postType,
@@ -820,6 +850,8 @@ export async function generateArticleFromDocument(
       .join("\n"),
     targetWordCount: opts.targetWordCount,
     personaInstructions,
+    publisherName: publisher.display_name,
+    publisherExpertise: publisher.expertise_summary,
   });
 
   const response = await callGeminiApi({
@@ -877,6 +909,7 @@ export async function expandAndOptimizeArticle(
     .filter(Boolean)
     .join("\n\n");
 
+  const publisher = resolvePublisherById(opts.publisherId);
   const userPrompt = buildEditorialUserPrompt({
     siteName: opts.siteName || "Teacher.co.ke",
     postType: mapPurposeToEditorialPostType(opts.purpose, opts.targetWordCount),
@@ -886,6 +919,8 @@ export async function expandAndOptimizeArticle(
     targetWordCount: opts.targetWordCount,
     personaInstructions,
     extraNotes: "Expand and deepen all verified sections for better Google and AI Overview ranking while strictly obeying anti-hallucination and anti-AI writing rules.",
+    publisherName: publisher.display_name,
+    publisherExpertise: publisher.expertise_summary,
   });
 
   const response = await callGeminiApi({

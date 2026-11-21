@@ -78,9 +78,9 @@ export default function Help() {
             <h3 className="font-bold text-foreground mb-2">Visuals & Branding</h3>
             <p className="text-sm text-muted-foreground">Master image generation and applying your brand identity.</p>
           </div>
-          <div className="p-6 bg-emerald-50 rounded-2xl border border-emerald-100">
-            <div className="w-12 h-12 bg-emerald-100 rounded-xl flex items-center justify-center mb-4">
-              <Settings className="w-6 h-6 text-emerald-600" />
+          <div className="p-6 bg-emerald-500/10 rounded-2xl border border-emerald-500/20">
+            <div className="w-12 h-12 bg-emerald-500/20 rounded-xl flex items-center justify-center mb-4">
+              <Settings className="w-6 h-6 text-emerald-600 dark:text-emerald-400" />
             </div>
             <h3 className="font-bold text-foreground mb-2">Configuration</h3>
             <p className="text-sm text-muted-foreground">Set up WordPress sites, personas, and API settings.</p>

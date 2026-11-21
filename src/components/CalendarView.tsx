@@ -86,7 +86,7 @@ export default function CalendarView({
       </div>
 
       {viewMode === "calendar" ? (
-        <div className="bg-card rounded-3xl shadow-xl shadow-slate-200/50 border border-border overflow-hidden">
+        <div className="bg-card rounded-3xl shadow-xl shadow-black/5 border border-border overflow-hidden">
           <div className="grid grid-cols-7 border-b border-border">
             {["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((day) => (
               <div key={day} className="py-4 text-center text-[10px] font-bold text-muted-foreground uppercase tracking-widest">
@@ -124,7 +124,7 @@ export default function CalendarView({
                           key={draft.id}
                           className={`px-2 py-1 rounded-lg text-[9px] font-bold truncate border ${
                             activeVersion?.status === "published" 
-                              ? "bg-emerald-50 text-emerald-700 border-emerald-100" 
+                              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30" 
                               : "bg-warning/10 text-warning border-warning/20"
                           }`}
                         >
@@ -168,7 +168,7 @@ export default function CalendarView({
                 <div className="flex-1">
                   <div className="flex items-center gap-2 mb-1">
                     {activeVersion?.status === "published" ? (
-                      <span className="text-[9px] font-bold text-emerald-600 bg-emerald-50 px-1.5 py-0.5 rounded uppercase">Published</span>
+                      <span className="text-[9px] font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-500/15 px-1.5 py-0.5 rounded uppercase">Published</span>
                     ) : (
                       <span className="text-[9px] font-bold text-info bg-info/10 px-1.5 py-0.5 rounded uppercase">Scheduled</span>
                     )}
@@ -233,7 +233,7 @@ export default function CalendarView({
                       <div className="flex-1 pr-4">
                         <div className="flex items-center gap-2 mb-1.5">
                           {activeVersion?.status === "published" ? (
-                            <span className="flex items-center gap-1 text-[9px] font-bold text-emerald-700 bg-emerald-100 px-1.5 py-0.5 rounded uppercase tracking-wider">
+                            <span className="flex items-center gap-1 text-[9px] font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-500/15 px-1.5 py-0.5 rounded uppercase tracking-wider">
                               <CheckCircle className="w-2.5 h-2.5" /> Published
                             </span>
                           ) : (
@@ -245,11 +245,11 @@ export default function CalendarView({
                             {format(getSafeDate(activeVersion?.scheduledAt || activeVersion?.createdAt || draft.createdAt) || new Date(), "h:mm a")}
                           </span>
                         </div>
-                        <h4 className="text-sm font-bold text-foreground group-hover:text-emerald-600 transition-colors line-clamp-2">
+                        <h4 className="text-sm font-bold text-foreground group-hover:text-emerald-600 dark:group-hover:text-emerald-400 transition-colors line-clamp-2">
                           {activeVersion?.title || "Untitled"}
                         </h4>
                       </div>
-                      <div className="w-8 h-8 rounded-full bg-background flex items-center justify-center text-muted-foreground group-hover:bg-emerald-50 group-hover:text-emerald-600 transition-all">
+                      <div className="w-8 h-8 rounded-full bg-background flex items-center justify-center text-muted-foreground group-hover:bg-emerald-500/15 group-hover:text-emerald-600 dark:group-hover:text-emerald-400 transition-all">
                         <ArrowRight className="w-4 h-4" />
                       </div>
                     </div>

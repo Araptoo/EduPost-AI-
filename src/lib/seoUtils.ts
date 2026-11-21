@@ -130,7 +130,7 @@ export const generateSchemaMarkup = (article: ArticleVersion) => {
     datePublished: new Date(article.createdAt).toISOString(),
     author: {
       "@type": "Person",
-      name: "Fred Nasiro Arap Too",
+      name: article.publisherName || "Fred ArapToo",
     },
     publisher: {
       "@type": "Organization",

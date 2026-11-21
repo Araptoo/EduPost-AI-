@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from "react";
-import { Upload, Image as ImageIcon, Sparkles, Download, Trash2, Loader2, AlertCircle, CheckCircle2, X } from "lucide-react";
+import { Upload, Image as ImageIcon, Sparkles, Download, Trash2, Loader2, AlertCircle, CheckCircle2, X, Copy, Check } from "lucide-react";
 import ImageBranding from "./ImageBranding";
 import { BrandingPreset, WPSettings } from "../types";
 import { optimizeBase64Image, readFileAsDataURL, slugifySeoFileName } from "../lib/imageUtils";
@@ -21,6 +21,13 @@ export default function StandaloneBranding({ settings, onSaveSettings }: Standal
   const [selectedSiteId, setSelectedSiteId] = useState<string>(settings.sites[0]?.id || '');
   const [isUploadingToWP, setIsUploadingToWP] = useState(false);
   const [feedback, setFeedback] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const [copiedHistoryId, setCopiedHistoryId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if ((!selectedSiteId || !settings.sites.some(s => s.id === selectedSiteId)) && settings.sites.length > 0) {
+      setSelectedSiteId(settings.sites[0].id);
+    }
+  }, [settings.sites, selectedSiteId]);
 
   useEffect(() => {
     if (!auth.currentUser || activeTab !== "history") return;
@@ -134,7 +141,7 @@ export default function StandaloneBranding({ settings, onSaveSettings }: Standal
         !isBranding ? (
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
             <div className="md:col-span-2 bg-card rounded-3xl border-2 border-dashed border-border p-20 flex flex-col items-center justify-center text-center space-y-6">
-              <div className="w-24 h-24 bg-emerald-50 rounded-3xl flex items-center justify-center shadow-inner">
+              <div className="w-24 h-24 bg-emerald-500/15 rounded-3xl flex items-center justify-center shadow-inner">
                 <ImageIcon className="w-12 h-12 text-emerald-500" />
               </div>
               <div className="max-w-xs">
@@ -326,9 +333,40 @@ export default function StandaloneBranding({ settings, onSaveSettings }: Standal
             <p className="text-muted-foreground mt-2">View your previously generated branded images here.</p>
           </div>
           {brandedImages.map(img => (
-            <div key={img.id} className="bg-card rounded-3xl border border-border p-4 shadow-sm">
-              <img src={img.url} alt="Branded" className="w-full h-48 object-cover rounded-2xl" referrerPolicy="no-referrer" />
-              <p className="text-xs text-muted-foreground mt-2">{new Date(img.createdAt).toLocaleDateString()}</p>
+            <div key={img.id} className="bg-card rounded-3xl border border-border p-4 shadow-sm flex flex-col gap-2.5">
+              <img src={img.url} alt={img.alt || "Branded"} className="w-full h-44 object-cover rounded-2xl border border-border" referrerPolicy="no-referrer" />
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-foreground truncate">{img.name || img.alt || "Branded Image"}</p>
+                <p className="text-[10px] text-muted-foreground mt-0.5 tabular-nums">
+                  {new Date(img.createdAt).toLocaleDateString()}
+                  {img.optimizedSizeKB ? ` · ${img.optimizedSizeKB} KB` : ""}
+                </p>
+              </div>
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard.writeText(img.url).catch(() => {});
+                    setCopiedHistoryId(img.id);
+                    setTimeout(() => setCopiedHistoryId(null), 2000);
+                  }}
+                  className="flex-1 flex items-center justify-center gap-1 px-2.5 py-1.5 rounded-xl bg-muted hover:bg-muted-hover text-foreground text-[11px] font-bold transition-colors"
+                >
+                  {copiedHistoryId === img.id ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedHistoryId === img.id ? "Copied" : "Copy URL"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedImage(img.url);
+                    setIsBranding(true);
+                    setActiveTab("studio");
+                  }}
+                  className="px-2.5 py-1.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold transition-colors"
+                >
+                  Re-brand
+                </button>
+              </div>
             </div>
           ))}
         </div>

@@ -24,18 +24,22 @@ import {
   AlertCircle,
   X,
   BookOpen,
-  SlidersHorizontal
+  SlidersHorizontal,
+  UserCheck
 } from "lucide-react";
-import { ArticleDraft, TrendingTopic, Competitor, ApiOptimizationSettings, Persona, WPSite, ArticleGenerationOptions, UploadedImageMetadata } from "../types";
+import { ArticleDraft, TrendingTopic, Competitor, ApiOptimizationSettings, Persona, WPSite, ArticleGenerationOptions, UploadedImageMetadata, PublisherProfile, WPSettings } from "../types";
 import { generateEducationArticle, getTrendingTopics, generateArticleFromUrl, getCompetitorAlerts, generateArticleFromImage, generateArticleFromText, generateArticleFromDocument, generateAutoImageMetadata } from "../lib/gemini";
 import { DEFAULT_GENERATION_OPTIONS, POST_PURPOSE_PRESETS, WORD_LENGTH_PRESETS, countWordsFromHtml, estimateReadingMinutes, getPurposeLabel } from "../lib/articlePresets";
 import { PUBLICATION_SITES } from "../lib/editorialConfig";
+import { DEFAULT_PUBLISHER_ID, getSelectedPublisherId, loadPublishers, resolvePublisherById, saveSelectedPublisherId } from "../lib/publishers";
+import PublisherManagerModal from "./PublisherManagerModal";
 import { doc, setDoc, getDoc, deleteDoc } from "firebase/firestore";
 import { ref, uploadBytes, getDownloadURL } from "firebase/storage";
 import { auth, db, storage, handleFirestoreError, OperationType, sanitizeForFirestore } from "../lib/firebase";
 import localforage from "localforage";
 import { optimizeImage, readFileAsDataURL, slugifySeoFileName } from "../lib/imageUtils";
 import { saveDraftsLocally } from "../lib/storage";
+import { useSecurityPin } from "../context/SecurityPinContext";
 
 export default function Dashboard({
   drafts,
@@ -47,6 +51,7 @@ export default function Dashboard({
   personas = [],
   sites = [],
   settings,
+  onSaveSettings,
 }: {
   drafts: ArticleDraft[];
   setDrafts: (d: ArticleDraft[]) => void;
@@ -56,8 +61,10 @@ export default function Dashboard({
   optimization?: ApiOptimizationSettings;
   personas?: Persona[];
   sites?: WPSite[];
-  settings?: any;
+  settings?: WPSettings;
+  onSaveSettings?: (s: WPSettings) => void;
 }) {
+  const { requirePinConfirmation } = useSecurityPin();
   const [topic, setTopic] = useState("");
   const [urls, setUrls] = useState<string[]>([""]);
   const [textSnippet, setTextSnippet] = useState("");
@@ -88,11 +95,29 @@ export default function Dashboard({
     return (estInputTokens * inputRate) + (estOutputTokens * outputRate);
   };
   const [selectedPersonaId, setSelectedPersonaId] = useState<string>("");
+  const [publishers, setPublishers] = useState<PublisherProfile[]>(() => loadPublishers(settings?.publishers));
+  const [selectedPublisherId, setSelectedPublisherId] = useState<string>(() =>
+    getSelectedPublisherId(settings?.defaultPublisherId || DEFAULT_PUBLISHER_ID)
+  );
+  const [isPublisherModalOpen, setIsPublisherModalOpen] = useState(false);
+
+  useEffect(() => {
+    const synced = loadPublishers(settings?.publishers);
+    setPublishers(synced);
+    if (!synced.some((p) => p.id === selectedPublisherId)) {
+      const nextId = synced[0]?.id || DEFAULT_PUBLISHER_ID;
+      setSelectedPublisherId(nextId);
+      saveSelectedPublisherId(nextId);
+    }
+  }, [settings?.publishers]);
+
   const [genMode, setGenMode] = useState<"topic" | "url" | "text" | "image" | "document">("topic");
   const [isGenerating, setIsGenerating] = useState(false);
   const [generationStatus, setGenerationStatus] = useState("");
   const [error, setError] = useState("");
   const [syncNotice, setSyncNotice] = useState("");
+  const [draftSearch, setDraftSearch] = useState("");
+  const [draftStatusFilter, setDraftStatusFilter] = useState<"all" | "published" | "draft" | "scheduled">("all");
   const [trending, setTrending] = useState<TrendingTopic[]>([]);
   const [isLoadingTrending, setIsLoadingTrending] = useState(false);
   const [trendingFilters, setTrendingFilters] = useState({
@@ -300,20 +325,25 @@ export default function Dashboard({
     try {
       const selectedPersona = personas.find(p => p.id === selectedPersonaId);
       const personaInstructions = selectedPersona ? selectedPersona.instructions : undefined;
+      const resolvedPublisher = resolvePublisherById(selectedPublisherId, publishers);
+      const effectiveGenOptions: ArticleGenerationOptions = {
+        ...generationOptions,
+        publisherId: resolvedPublisher.id,
+      };
 
       let result;
       let uploadedImages: UploadedImageMetadata[] = [];
 
       if (genMode === "topic") {
         if (!topic) throw new Error("Please enter a topic");
-        result = await generateEducationArticle(topic, personaInstructions, optimization, generationOptions);
+        result = await generateEducationArticle(topic, personaInstructions, optimization, effectiveGenOptions);
       } else if (genMode === "url") {
         const validUrls = urls.filter(u => u.trim() !== "");
         if (validUrls.length === 0) throw new Error("Please enter at least one valid URL");
-        result = await generateArticleFromUrl(validUrls, personaInstructions, optimization, generationOptions);
+        result = await generateArticleFromUrl(validUrls, personaInstructions, optimization, effectiveGenOptions);
       } else if (genMode === "text") {
         if (!textSnippet) throw new Error("Please enter some text");
-        result = await generateArticleFromText(textSnippet, personaInstructions, optimization, generationOptions);
+        result = await generateArticleFromText(textSnippet, personaInstructions, optimization, effectiveGenOptions);
       } else if (genMode === "image") {
         if (imageFiles.length === 0) throw new Error("Please select at least one image");
         
@@ -323,7 +353,7 @@ export default function Dashboard({
           return { base64, mimeType: file.type || "image/jpeg" };
         }));
         
-        result = await generateArticleFromImage(imagesData, personaInstructions, optimization, generationOptions);
+        result = await generateArticleFromImage(imagesData, personaInstructions, optimization, effectiveGenOptions);
 
         // Auto-optimize and auto-tag uploaded images before uploading
         if (auth.currentUser) {
@@ -438,7 +468,7 @@ export default function Dashboard({
           return { base64, mimeType: file.type };
         }));
         
-        result = await generateArticleFromDocument(docsData, personaInstructions, optimization, generationOptions);
+        result = await generateArticleFromDocument(docsData, personaInstructions, optimization, effectiveGenOptions);
       }
 
       const versionId = crypto.randomUUID();
@@ -463,6 +493,9 @@ export default function Dashboard({
             siteName: result.siteName || generationOptions.siteName || "Teacher.co.ke",
             faqs: result.faqs || [],
             content: result.content,
+            articleMarkdown: result.articleMarkdown || null,
+            publisherId: result.publisherId || resolvedPublisher.id,
+            publisherName: result.publisherName || resolvedPublisher.display_name,
             excerpt: result.excerpt,
             seoKeywords: result.seoKeywords,
             tags: result.tags || [],
@@ -615,9 +648,45 @@ export default function Dashboard({
                         onChange={(e) => setSelectedPersonaId(e.target.value)}
                         className="w-full px-4 py-4 bg-muted/50 border border-border rounded-2xl focus:ring-4 focus:ring-primary/10 focus:border-primary outline-none transition-all font-bold text-sm appearance-none cursor-pointer hover:bg-muted/70 text-foreground"
                       >
-                        <option value="">Fred Too (EduAuto E-E-A-T)</option>
+                        <option value="">Default Editorial Tone</option>
                         {personas.map((p) => (
                           <option key={p.id} value={p.id}>{p.name}</option>
+                        ))}
+                      </select>
+                      <div className="absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none text-primary">
+                        <ArrowRight className="w-4 h-4 rotate-90" />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="w-full xl:w-64 shrink-0">
+                    <div className="flex items-center justify-between gap-2 mb-2 ml-1">
+                      <label className="block text-[10px] font-black text-foreground uppercase tracking-widest">
+                        Select Publisher / Author
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => setIsPublisherModalOpen(true)}
+                        className="text-[10px] font-black text-primary hover:underline uppercase tracking-wider flex items-center gap-1"
+                      >
+                        <UserCheck className="w-3 h-3" />
+                        Manage Publishers
+                      </button>
+                    </div>
+                    <div className="relative">
+                      <select
+                        value={selectedPublisherId}
+                        onChange={(e) => {
+                          setSelectedPublisherId(e.target.value);
+                          saveSelectedPublisherId(e.target.value);
+                        }}
+                        disabled={isGenerating}
+                        className="w-full px-4 py-4 bg-muted/50 border border-border rounded-2xl focus:ring-4 focus:ring-primary/10 focus:border-primary outline-none transition-all font-bold text-sm appearance-none cursor-pointer hover:bg-muted/70 text-foreground"
+                      >
+                        {publishers.map((pub) => (
+                          <option key={pub.id} value={pub.id}>
+                            {pub.display_name}
+                          </option>
                         ))}
                       </select>
                       <div className="absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none text-primary">
@@ -1183,7 +1252,7 @@ export default function Dashboard({
             )}
 
             <section>
-              <div className="flex items-center justify-between mb-8">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6">
                 <div className="flex items-center gap-4">
                   <div className="w-12 h-12 rounded-2xl bg-primary/10 flex items-center justify-center shadow-inner">
                     <History className="w-6 h-6 text-primary" />
@@ -1193,19 +1262,82 @@ export default function Dashboard({
                     <p className="text-xs font-bold text-muted-foreground uppercase tracking-widest">Live Content Stream</p>
                   </div>
                 </div>
+
+                {drafts.filter(d => d.type !== "resource").length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={draftSearch}
+                        onChange={(e) => setDraftSearch(e.target.value)}
+                        placeholder="Search drafts..."
+                        className="pl-8 pr-3 py-2 bg-card border border-border rounded-xl text-xs font-medium text-foreground outline-none focus:ring-2 focus:ring-primary/20 w-44 sm:w-52"
+                      />
+                    </div>
+                    <div className="flex items-center gap-1 bg-muted p-1 rounded-xl border border-border">
+                      {(["all", "published", "draft", "scheduled"] as const).map((statusKey) => (
+                        <button
+                          key={statusKey}
+                          type="button"
+                          onClick={() => setDraftStatusFilter(statusKey)}
+                          className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase tracking-wider transition-all ${
+                            draftStatusFilter === statusKey
+                              ? "bg-card text-foreground shadow-sm"
+                              : "text-muted-foreground hover:text-foreground"
+                          }`}
+                        >
+                          {statusKey === "all" ? "All" : statusKey === "published" ? "Live" : statusKey === "scheduled" ? "Queued" : "Drafts"}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="space-y-6">
-                {drafts.filter(d => d.type !== "resource").length === 0 ? (
-                  <div className="text-center py-24 bg-card rounded-3xl border-2 border-dashed border-border">
-                    <div className="w-20 h-20 rounded-full bg-muted flex items-center justify-center mx-auto mb-6">
-                      <FileText className="w-10 h-10 text-muted-foreground/30" />
-                    </div>
-                    <p className="text-lg font-black text-muted-foreground uppercase tracking-widest">Pipeline Empty</p>
-                    <p className="text-sm text-muted-foreground font-medium mt-2">Initiate research above to start your content stream.</p>
-                  </div>
-                ) : (
-                  [...drafts].filter(d => d.type !== "resource").sort((a, b) => b.createdAt - a.createdAt).map((draft) => {
+                {(() => {
+                  const articleDrafts = drafts.filter(d => d.type !== "resource");
+                  if (articleDrafts.length === 0) {
+                    return (
+                      <div className="text-center py-24 bg-card rounded-3xl border-2 border-dashed border-border">
+                        <div className="w-20 h-20 rounded-full bg-muted flex items-center justify-center mx-auto mb-6">
+                          <FileText className="w-10 h-10 text-muted-foreground/30" />
+                        </div>
+                        <p className="text-lg font-black text-muted-foreground uppercase tracking-widest">Pipeline Empty</p>
+                        <p className="text-sm text-muted-foreground font-medium mt-2">Initiate research above to start your content stream.</p>
+                      </div>
+                    );
+                  }
+                  const queryText = draftSearch.trim().toLowerCase();
+                  const filteredDrafts = [...articleDrafts]
+                    .sort((a, b) => b.createdAt - a.createdAt)
+                    .filter((draft) => {
+                      const activeVersion = (draft.versions || []).find(v => v.id === draft.activeVersionId) || (draft.versions || [])[0];
+                      if (!activeVersion) return false;
+                      const effStatus = (activeVersion as any)?.status || (draft as any)?.status || "draft";
+                      if (draftStatusFilter !== "all" && effStatus !== draftStatusFilter) return false;
+                      if (queryText) {
+                        const haystack = `${activeVersion.title || ""} ${activeVersion.excerpt || ""} ${activeVersion.siteName || ""}`.toLowerCase();
+                        if (!haystack.includes(queryText)) return false;
+                      }
+                      return true;
+                    });
+                  if (filteredDrafts.length === 0) {
+                    return (
+                      <div className="text-center py-16 bg-card rounded-3xl border border-border">
+                        <p className="text-sm font-bold text-foreground">No matching articles</p>
+                        <button
+                          type="button"
+                          onClick={() => { setDraftSearch(""); setDraftStatusFilter("all"); }}
+                          className="mt-3 px-4 py-1.5 rounded-xl bg-primary/10 text-primary text-xs font-bold hover:bg-primary/20 transition-colors"
+                        >
+                          Clear Filters
+                        </button>
+                      </div>
+                    );
+                  }
+                  return filteredDrafts.map((draft) => {
                     const activeVersion = (draft.versions || []).find(v => v.id === draft.activeVersionId) || (draft.versions || [])[0];
                     if (!activeVersion) return null;
                     
@@ -1227,7 +1359,7 @@ export default function Dashboard({
                         <div className="flex-1 min-w-0">
                           <div className="flex flex-wrap items-center gap-2.5 mb-3">
                             {((activeVersion as any)?.status || (draft as any)?.status || "draft") === "published" ? (
-                              <div className="flex items-center gap-1.5 text-[10px] font-black text-emerald-600 bg-emerald-50 px-3 py-1 rounded-lg uppercase tracking-widest border border-emerald-200">
+                              <div className="flex items-center gap-1.5 text-[10px] font-black text-emerald-700 dark:text-emerald-300 bg-emerald-500/15 px-3 py-1 rounded-lg uppercase tracking-widest border border-emerald-500/30">
                                 <CheckCircle className="w-3 h-3" /> Live
                               </div>
                             ) : ((activeVersion as any)?.status || (draft as any)?.status || "draft") === "scheduled" ? (
@@ -1286,7 +1418,7 @@ export default function Dashboard({
                                 target="_blank"
                                 rel="noreferrer"
                                 onClick={(e) => e.stopPropagation()}
-                                className="flex items-center gap-1.5 px-3 py-2 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 rounded-xl text-xs font-bold transition-all border border-emerald-200/70"
+                                className="flex items-center gap-1.5 px-3 py-2 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25 rounded-xl text-xs font-bold transition-all border border-emerald-500/30"
                               >
                                 <ExternalLink className="w-3.5 h-3.5" /> View
                               </a>
@@ -1301,6 +1433,14 @@ export default function Dashboard({
                                   type="button"
                                   onClick={async (e) => {
                                     e.stopPropagation();
+                                    const confirmed = await requirePinConfirmation({
+                                      actionLabel: `Delete article "${activeVersion.title}"`,
+                                      category: "delete",
+                                    });
+                                    if (!confirmed) {
+                                      setConfirmDeleteId(null);
+                                      return;
+                                    }
                                     try {
                                       const newDrafts = drafts.filter(d => d.id !== draft.id);
                                       setDrafts(newDrafts);
@@ -1346,8 +1486,8 @@ export default function Dashboard({
                         </div>
                       </div>
                     );
-                  })
-                )}
+                  });
+                })()}
               </div>
             </section>
           </div>
@@ -1397,7 +1537,7 @@ export default function Dashboard({
                     <select 
                       value={trendingFilters.period}
                       onChange={(e) => setTrendingFilters({...trendingFilters, period: e.target.value})}
-                      className="w-full bg-white border border-border rounded-xl px-3 py-2.5 text-xs font-bold outline-none focus:ring-2 focus:ring-primary/10"
+                      className="w-full bg-card text-foreground border border-border rounded-xl px-3 py-2.5 text-xs font-bold outline-none focus:ring-2 focus:ring-primary/10"
                     >
                       <option value="24h">24 Hours</option>
                       <option value="7d">7 Days</option>
@@ -1413,7 +1553,7 @@ export default function Dashboard({
                       placeholder="Kenya"
                       value={trendingFilters.location}
                       onChange={(e) => setTrendingFilters({...trendingFilters, location: e.target.value})}
-                      className="w-full bg-white border border-border rounded-xl px-3 py-2.5 text-xs font-bold outline-none focus:ring-2 focus:ring-primary/10"
+                      className="w-full bg-card text-foreground border border-border rounded-xl px-3 py-2.5 text-xs font-bold outline-none focus:ring-2 focus:ring-primary/10"
                     />
                   </div>
                 </div>
@@ -1483,6 +1623,24 @@ export default function Dashboard({
           </div>
         </aside>
       </div>
+
+      <PublisherManagerModal
+        isOpen={isPublisherModalOpen}
+        onClose={() => setIsPublisherModalOpen(false)}
+        publishers={publishers}
+        selectedPublisherId={selectedPublisherId}
+        onSelectPublisher={(id) => {
+          setSelectedPublisherId(id);
+          saveSelectedPublisherId(id);
+        }}
+        onSavePublishers={(updated) => {
+          setPublishers(updated);
+          if (settings && onSaveSettings) {
+            onSaveSettings({ ...settings, publishers: updated });
+          }
+        }}
+        sites={sites}
+      />
     </div>
   );
 }
