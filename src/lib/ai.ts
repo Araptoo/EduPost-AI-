@@ -101,7 +101,7 @@ export async function callAiApi(params: {
   model?: string;
   config?: any;
   provider?: AiProvider;
-}): Promise<{ text: string; usage: any; candidates?: any[] }> {
+}): Promise<{ text: string; usage: any; candidates?: any[]; groundingMetadata?: any }> {
   const { provider, contents, model: requestedModel, config } = params;
 
   if (!provider) throw new Error("No AI provider specified.");
@@ -165,36 +165,56 @@ export async function unifiedAiCall(params: {
   model?: string;
   config?: any;
   optimization: ApiOptimizationSettings;
-}): Promise<{ text: string; usage: any; candidates?: any[] }> {
+}): Promise<{ text: string; usage: any; candidates?: any[]; groundingMetadata?: any }> {
   const { contents, model: requestedModel, config, optimization } = params;
 
   if (!(await checkBudget(optimization.dailyTokenBudget))) {
     throw new Error("Daily AI budget exceeded. Please increase your limit in Settings.");
   }
-  
+
+  const needsGoogleSearch =
+    Array.isArray(config?.tools) &&
+    config.tools.some((t: any) => t && ("googleSearch" in t || "google_search" in t));
+
   const providers = (optimization.aiProviders || [])
     .filter(p => p.isEnabled)
     .sort((a, b) => b.priority - a.priority);
 
+  const builtInGemini: AiProvider = {
+    id: "gemini-default",
+    name: "Google Gemini (Built-in)",
+    type: "gemini",
+    isEnabled: true,
+    priority: 10,
+    models: ["gemini-4-hydrogen", "gemini-3.1-flash-lite"],
+    isFree: true
+  };
+
   // If no providers are configured yet, fallback to built-in Gemini logic
   if (providers.length === 0) {
-    providers.push({
-      id: "gemini-default",
-      name: "Google Gemini (Built-in)",
-      type: "gemini",
-      isEnabled: true,
-      priority: 10,
-      models: ["gemini-4-hydrogen", "gemini-3.1-flash-lite"],
-      isFree: true
-    });
+    providers.push(builtInGemini);
+  } else if (needsGoogleSearch && !providers.some(p => p.type === "gemini")) {
+    // Google Search grounding requires a Gemini provider; ensure built-in Gemini is available first
+    providers.unshift(builtInGemini);
   }
 
   let activeProvider = providers.find(p => p.id === optimization.activeProviderId);
   if (!activeProvider || !activeProvider.isEnabled) activeProvider = providers[0];
-  
-  const providersToTry = optimization.fallbackToNextProvider 
+
+  let providersToTry = optimization.fallbackToNextProvider
     ? [activeProvider, ...providers.filter(p => p.id !== activeProvider.id)]
     : [activeProvider];
+
+  // If this call requires live Google Search grounding, prioritize Gemini providers first
+  if (needsGoogleSearch) {
+    const geminiProviders = providers.filter(p => p.type === "gemini");
+    const nonGeminiProviders = providersToTry.filter(p => p.type !== "gemini");
+    providersToTry = optimization.fallbackToNextProvider
+      ? [...geminiProviders, ...nonGeminiProviders]
+      : geminiProviders.length > 0
+        ? [geminiProviders[0]]
+        : providersToTry;
+  }
 
   let lastError: any = null;
 
@@ -214,10 +234,17 @@ export async function unifiedAiCall(params: {
           ? requestedModel
           : provider.models[modelIndex] || provider.models[0];
 
+      // Non-Gemini providers do not support Gemini's tools:[{googleSearch:{}}] parameter
+      let callConfig = config;
+      if (provider.type !== "gemini" && config?.tools) {
+        const { tools: _ignoredTools, ...restConfig } = config;
+        callConfig = Object.keys(restConfig).length > 0 ? restConfig : undefined;
+      }
+
       const result = await withRetry(() => callAiApi({
         contents,
         model: modelName,
-        config,
+        config: callConfig,
         provider
       }));
 

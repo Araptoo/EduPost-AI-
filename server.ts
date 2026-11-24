@@ -13,6 +13,7 @@ import {
   updatePinPolicy,
   verifyUserPin,
 } from "./server/securityPin";
+import multer from "multer";
 import {
   cancelBackgroundBulkJob,
   createBackgroundBulkJob,
@@ -21,6 +22,31 @@ import {
   markBackgroundJobItemsSynced,
   resumePendingBackgroundJobs,
 } from "./server/bulkWorker";
+import {
+  extractDocumentSession,
+  listStoredSessions,
+  resolveSafeMediaPath,
+  updateSessionUnitsConfig,
+} from "./server/notesExtractor";
+import {
+  cancelNotesGenerationJob,
+  createNotesGenerationJob,
+  deleteNotesGenerationJob,
+  listNotesGenerationJobs,
+  markNotesUnitsSynced,
+  publishNotesJobSeriesToWp,
+  resumePendingNotesJobs,
+} from "./server/notesJobWorker";
+import {
+  ensureWpSeriesParentPage,
+  resolveWpFlatTerms,
+  resolveWpHierarchyChain,
+} from "./server/wpPublishHelper";
+import {
+  normalizeDestinationConfig,
+  resolveWpEndpointsForDestination,
+  slugifyCurriculumText,
+} from "./src/lib/curriculumHierarchy";
 
 async function startServer() {
   const app = express();
@@ -147,7 +173,26 @@ async function startServer() {
 
   app.post("/api/publish", async (req, res) => {
     console.log("POST /api/publish - Request received");
-    const { wpUrl, username, password, title, content, status, tags, categories, excerpt, wpPostId, featuredImageUrl, slug, seoTitle, faqs, authorId } = req.body;
+    const {
+      wpUrl,
+      username,
+      password,
+      title,
+      content,
+      status,
+      tags,
+      categories,
+      excerpt,
+      wpPostId,
+      featuredImageUrl,
+      slug,
+      seoTitle,
+      faqs,
+      authorId,
+      destination,
+      hierarchy,
+      menuOrder,
+    } = req.body;
     
     if (!wpUrl || !username || !password) {
       console.warn("POST /api/publish - Missing credentials");
@@ -220,10 +265,13 @@ async function startServer() {
         console.log("WP preflight check skipped:", preflightErr?.message || preflightErr);
       }
 
-      // Helper to upload media
-      const uploadMedia = async (imageUrl: string, postTitle?: string) => {
+      // Helper to upload media (returns both WP media ID and uploaded source URL)
+      const uploadMediaAsset = async (
+        imageUrl: string,
+        postTitle?: string
+      ): Promise<{ id: number; url: string } | null> => {
         if (!canUploadFiles) {
-          console.log(`Skipping featured media upload: WP user "${cleanUser}" (role: ${detectedRoles.join(", ") || "restricted"}) lacks upload_files capability.`);
+          console.log(`Skipping media upload: WP user "${cleanUser}" (role: ${detectedRoles.join(", ") || "restricted"}) lacks upload_files capability.`);
           return null;
         }
         try {
@@ -249,7 +297,10 @@ async function startServer() {
                 });
                 if (exactMatch) {
                   console.log("Found exact existing media ID:", exactMatch.id);
-                  return exactMatch.id;
+                  return {
+                    id: Number(exactMatch.id),
+                    url: String(exactMatch.source_url || exactMatch.guid?.rendered || imageUrl),
+                  };
                 } else {
                   console.log("wp/v2/media query returned results but none matched imageUrl exactly. Uploading image to prevent incorrect matching.");
                 }
@@ -262,7 +313,21 @@ async function startServer() {
           let fileName = "featured-image.png";
           let mimeType = "image/png";
 
-          if (imageUrl.startsWith("data:")) {
+          if (imageUrl.startsWith("/api/notes-media/")) {
+            const relParts = imageUrl.slice("/api/notes-media/".length).split("/").filter(Boolean);
+            if (relParts.length !== 2) throw new Error("Invalid local notes media path");
+            const localSessionId = decodeURIComponent(relParts[0]);
+            const localFileName = decodeURIComponent(relParts[1].split("?")[0]);
+            const localDiskPath = resolveSafeMediaPath(localSessionId, localFileName);
+            const fsMod = await import("fs");
+            if (!localDiskPath || !fsMod.existsSync(localDiskPath)) {
+              throw new Error(`Local diagram not found on disk: ${localFileName}`);
+            }
+            buffer = fsMod.readFileSync(localDiskPath);
+            fileName = localFileName;
+            const ext = path.extname(localFileName).toLowerCase();
+            mimeType = ext === ".png" ? "image/png" : ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : "image/webp";
+          } else if (imageUrl.startsWith("data:")) {
             const matches = imageUrl.match(/^data:([^;]+);base64,(.+)$/);
             if (!matches) throw new Error("Invalid data URL");
             mimeType = matches[1];
@@ -323,7 +388,10 @@ async function startServer() {
               }).catch(e => console.error("Error updating media metadata:", e));
             }
             
-            return mediaData.id;
+            return {
+              id: Number(mediaData.id),
+              url: String(mediaData.source_url || mediaData.guid?.rendered || ""),
+            };
           }
           console.warn(`WP Media Upload skipped (${uploadRes.status}): ${mediaData?.message || uploadRes.statusText}`);
           return null;
@@ -530,24 +598,94 @@ async function startServer() {
         }
       };
 
-      // Map category and tag names to IDs
-      const categoryIds = categories && Array.isArray(categories) 
-        ? (await Promise.all(categories.map((c: any) => getOrCreateTerm("categories", String(c))))).filter(id => id !== null) 
-        : [];
-      const tagIds = tags && Array.isArray(tags) 
-        ? (await Promise.all(tags.map((t: any) => getOrCreateTerm("tags", String(t))))).filter(id => id !== null) 
-        : [];
+      const hasCustomDestination = Boolean(destination && typeof destination === "object" && destination.type);
+      const normDestination = hasCustomDestination ? normalizeDestinationConfig(destination) : null;
+      const wpEndpoints = hasCustomDestination
+        ? resolveWpEndpointsForDestination(normDestination)
+        : {
+            type: "posts" as const,
+            restBase: "posts",
+            categoryTaxonomy: "categories" as string | null,
+            tagTaxonomy: "tags" as string | null,
+            supportsMenuOrder: false,
+            supportsParentPage: false,
+            docsBaseSlug: "study-notes",
+          };
+
+      const wpTermCache = new Map<string, number>();
+
+      // Map category and tag names to IDs (strict hierarchical parent->child chain when destination/hierarchy is provided)
+      let categoryIds: number[] = [];
+      if (wpEndpoints.categoryTaxonomy && categories && Array.isArray(categories)) {
+        const cleanCategories = categories
+          .map((c: any) => String(c || "").trim())
+          .filter((c: string) => {
+            if (!c) return false;
+            if (wpEndpoints.type === "docs" && c.toLowerCase() === "study notes") return false;
+            return true;
+          });
+
+        if (hasCustomDestination && wpEndpoints.type !== "posts") {
+          categoryIds = await resolveWpHierarchyChain({
+            cleanWpUrl: cleanUrl,
+            headers,
+            taxonomy: wpEndpoints.categoryTaxonomy,
+            chain: cleanCategories.map((name: string) => ({ name })),
+            termCache: wpTermCache,
+          });
+        } else if (wpEndpoints.categoryTaxonomy === "categories") {
+          categoryIds = (
+            await Promise.all(cleanCategories.map((c: string) => getOrCreateTerm("categories", c)))
+          ).filter((id): id is number => id !== null);
+        } else {
+          categoryIds = await resolveWpHierarchyChain({
+            cleanWpUrl: cleanUrl,
+            headers,
+            taxonomy: wpEndpoints.categoryTaxonomy,
+            chain: cleanCategories.map((name: string) => ({ name })),
+            termCache: wpTermCache,
+          });
+        }
+      }
+
+      let tagIds: number[] = [];
+      if (wpEndpoints.tagTaxonomy && tags && Array.isArray(tags)) {
+        const cleanTags = tags.map((t: any) => String(t || "").trim()).filter(Boolean);
+        if (wpEndpoints.tagTaxonomy === "tags") {
+          tagIds = (
+            await Promise.all(cleanTags.map((t: string) => getOrCreateTerm("tags", t)))
+          ).filter((id): id is number => id !== null);
+        } else {
+          tagIds = await resolveWpFlatTerms({
+            cleanWpUrl: cleanUrl,
+            headers,
+            taxonomy: wpEndpoints.tagTaxonomy,
+            names: cleanTags,
+            termCache: wpTermCache,
+          });
+        }
+      }
+
+      console.log(`Prepared terms (${wpEndpoints.restBase}) - Categories: ${JSON.stringify(categoryIds)}, Tags: ${JSON.stringify(tagIds)}`);
       
-      console.log(`Prepared terms - Categories: ${JSON.stringify(categoryIds)}, Tags: ${JSON.stringify(tagIds)}`);
-      
-      // Handle featured image
+      // Handle featured image & cache local notes media uploads
+      const uploadedLocalMediaCache = new Map<string, { id: number; url: string }>();
       let featuredMediaId = null;
       if (featuredImageUrl) {
-        featuredMediaId = await uploadMedia(featuredImageUrl, title);
+        const uploadedFeat = await uploadMediaAsset(featuredImageUrl, title);
+        if (uploadedFeat) {
+          featuredMediaId = uploadedFeat.id;
+          if (featuredImageUrl.startsWith("/api/notes-media/") && uploadedFeat.url) {
+            uploadedLocalMediaCache.set(featuredImageUrl, uploadedFeat);
+          }
+        }
       }
 
       const method = wpPostId ? "PUT" : "POST";
-      const url = wpPostId ? `${cleanUrl}/wp-json/wp/v2/posts/${wpPostId}` : `${cleanUrl}/wp-json/wp/v2/posts`;
+      const restBasePath = encodeURIComponent(wpEndpoints.restBase);
+      const url = wpPostId
+        ? `${cleanUrl}/wp-json/wp/v2/${restBasePath}/${wpPostId}`
+        : `${cleanUrl}/wp-json/wp/v2/${restBasePath}`;
 
       let cleanContent = content;
       if (cleanContent) {
@@ -560,6 +698,24 @@ async function startServer() {
         cleanContent = cleanContent.replace(/<head>[\s\S]*?<\/head>/gi, "");
         cleanContent = cleanContent.replace(/<body[^>]*>/gi, "");
         cleanContent = cleanContent.replace(/<\/body>/gi, "");
+
+        // Upload any inline /api/notes-media/... diagrams referenced in single-post content
+        const inlineLocalMatches = Array.from(
+          new Set(String(cleanContent).match(/\/api\/notes-media\/[a-zA-Z0-9_%-]+\/[a-zA-Z0-9_.%-]+/g) || [])
+        );
+        for (const localRelUrl of inlineLocalMatches) {
+          let uploaded = uploadedLocalMediaCache.get(localRelUrl);
+          if (!uploaded) {
+            const resMedia = await uploadMediaAsset(localRelUrl, title);
+            if (resMedia) {
+              uploaded = resMedia;
+              uploadedLocalMediaCache.set(localRelUrl, resMedia);
+            }
+          }
+          if (uploaded?.url) {
+            cleanContent = cleanContent.split(localRelUrl).join(uploaded.url);
+          }
+        }
       }
 
       // Append FAQPage JSON-LD script if valid FAQs were provided and not already present
@@ -587,9 +743,42 @@ async function startServer() {
         content: cleanContent,
         excerpt,
         status: status || "draft",
-        categories: categoryIds,
-        tags: tagIds,
       };
+
+      if (wpEndpoints.categoryTaxonomy && categoryIds.length > 0) {
+        postData[wpEndpoints.categoryTaxonomy] = categoryIds;
+      }
+      if (wpEndpoints.tagTaxonomy && tagIds.length > 0) {
+        postData[wpEndpoints.tagTaxonomy] = tagIds;
+      }
+      if (
+        wpEndpoints.supportsMenuOrder &&
+        normDestination?.sequentialMenuOrder !== false &&
+        typeof menuOrder === "number" &&
+        Number.isFinite(menuOrder)
+      ) {
+        postData.menu_order = Math.max(0, Math.round(menuOrder));
+      }
+      if (wpEndpoints.supportsParentPage && normDestination) {
+        let resolvedParentId = normDestination.parentPageId || null;
+        if (!resolvedParentId && normDestination.createParentPagePerSeries !== false && hierarchy?.subject) {
+          const parentTitle = `${hierarchy.grade || ""} ${hierarchy.subject} — ${hierarchy.resourceType || "Study Notes"}`.trim();
+          const parentSlug =
+            normDestination.parentPageSlug ||
+            slugifyCurriculumText(parentTitle, 65);
+          const parentPage = await ensureWpSeriesParentPage({
+            cleanWpUrl: cleanUrl,
+            headers,
+            title: parentTitle,
+            slug: parentSlug,
+            status: status === "publish" ? "publish" : "draft",
+          });
+          if (parentPage) resolvedParentId = parentPage.id;
+        }
+        if (resolvedParentId) {
+          postData.parent = resolvedParentId;
+        }
+      }
 
       if (slug && typeof slug === "string" && slug.trim()) {
         postData.slug = slug
@@ -667,10 +856,10 @@ async function startServer() {
         data.code === "rest_cannot_assign_term" ||
         data.code === "rest_forbidden_term"
       )) {
-        console.warn(`[WP] Permission error assigning terms. Retrying without categories/tags... Original Error: ${data.message}`);
+        console.warn(`[WP] Permission error assigning terms. Retrying without taxonomy terms... Original Error: ${data.message}`);
         const postDataWithoutTerms = { ...postData };
-        delete postDataWithoutTerms.categories;
-        delete postDataWithoutTerms.tags;
+        if (wpEndpoints.categoryTaxonomy) delete postDataWithoutTerms[wpEndpoints.categoryTaxonomy];
+        if (wpEndpoints.tagTaxonomy) delete postDataWithoutTerms[wpEndpoints.tagTaxonomy];
         
         const retryController = new AbortController();
         const retryTimeout = setTimeout(() => retryController.abort(), 120000);
@@ -1195,6 +1384,7 @@ async function startServer() {
         return res.json({
           text: responseText,
           candidates: hasInlineData ? (response.candidates || []) : [],
+          groundingMetadata: response.candidates?.[0]?.groundingMetadata || null,
           usage: {
             promptTokens: response.usageMetadata?.promptTokenCount || 0,
             candidatesTokens: response.usageMetadata?.candidatesTokenCount || 0,
@@ -1467,6 +1657,224 @@ async function startServer() {
     }
   });
 
+  // ===============================================================
+  // Curriculum Notes-to-Posts Pipeline Endpoints (PDF, DOCX, XLSX, PPTX)
+  // ===============================================================
+  const notesUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: 60 * 1024 * 1024 },
+  });
+
+  app.post("/api/notes/extract", notesUpload.single("file"), async (req: any, res) => {
+    try {
+      const file = req.file;
+      const userId = typeof req.body?.userId === "string" ? req.body.userId.trim() : "";
+      if (!userId) {
+        return res.status(400).json({ error: "Missing userId." });
+      }
+      if (!file || !file.buffer) {
+        return res.status(400).json({ error: "No curriculum file uploaded." });
+      }
+      const session = await extractDocumentSession({
+        userId,
+        fileName: file.originalname || "curriculum-notes.pdf",
+        fileBuffer: file.buffer,
+        levelOverride: typeof req.body?.level === "string" ? req.body.level : undefined,
+        subjectOverride: typeof req.body?.subject === "string" ? req.body.subject : undefined,
+        resourceTypeOverride: typeof req.body?.resourceType === "string" ? req.body.resourceType : undefined,
+        schoolLevelOverride: typeof req.body?.schoolLevel === "string" ? req.body.schoolLevel : undefined,
+        splitMode:
+          req.body?.splitMode === "strands" || req.body?.splitMode === "compact_sections"
+            ? req.body.splitMode
+            : "sub_strands",
+        autoMergeShortUnits:
+          req.body?.autoMergeShortUnits === "true" || req.body?.autoMergeShortUnits === true,
+        autoMergeMinWords: req.body?.autoMergeMinWords ? Number(req.body.autoMergeMinWords) : undefined,
+      });
+      res.status(201).json({ session });
+    } catch (err: any) {
+      console.error("[Notes Extract] Error:", err);
+      res.status(400).json({ error: err?.message || "Failed to extract document." });
+    }
+  });
+
+  app.get("/api/notes/sessions", (req, res) => {
+    const userId = typeof req.query.userId === "string" ? req.query.userId : "";
+    const includeAll = req.query.all === "true";
+    if (!userId) return res.status(400).json({ error: "Missing userId query parameter." });
+    res.json({ sessions: listStoredSessions(userId, includeAll) });
+  });
+
+  app.patch("/api/notes/sessions/:sessionId", (req, res) => {
+    try {
+      const { sessionId } = req.params;
+      const {
+        userId,
+        isSuperAdmin,
+        level,
+        subject,
+        hierarchy,
+        units,
+        mergeUnitIdWithPrevious,
+        autoMergeMinWords,
+      } = req.body || {};
+      const session = updateSessionUnitsConfig(
+        sessionId,
+        userId,
+        {
+          level,
+          subject,
+          hierarchy,
+          units,
+          mergeUnitIdWithPrevious,
+          autoMergeMinWords:
+            typeof autoMergeMinWords === "number" && Number.isFinite(autoMergeMinWords)
+              ? autoMergeMinWords
+              : undefined,
+        },
+        Boolean(isSuperAdmin)
+      );
+      if (!session) return res.status(404).json({ error: "Extraction session not found." });
+      res.json({ session });
+    } catch (err: any) {
+      res.status(err?.message === "Forbidden" ? 403 : 400).json({ error: err?.message || "Failed to update session." });
+    }
+  });
+
+  app.get("/api/notes-media/:sessionId/:fileName", (req, res) => {
+    const { sessionId, fileName } = req.params;
+    const safePath = resolveSafeMediaPath(sessionId, fileName);
+    if (!safePath) return res.status(400).send("Invalid media path");
+    res.setHeader("Cache-Control", "public, max-age=86400");
+    res.sendFile(safePath, (err) => {
+      if (err && !res.headersSent) {
+        res.status(404).send("Media not found");
+      }
+    });
+  });
+
+  app.get("/api/notes-jobs", (req, res) => {
+    const userId = typeof req.query.userId === "string" ? req.query.userId : "";
+    const includeAll = req.query.all === "true";
+    if (!userId) return res.status(400).json({ error: "Missing userId query parameter." });
+    res.json({ jobs: listNotesGenerationJobs(userId, includeAll) });
+  });
+
+  app.post("/api/notes-jobs", (req, res) => {
+    try {
+      const {
+        userId,
+        sessionId,
+        siteName,
+        targetSiteId,
+        urlBasePrefix,
+        destination,
+        hierarchy,
+        publishMode,
+        publisherId,
+        publisherProfile,
+        personaId,
+        personaInstructions,
+        modelMode,
+        optimization,
+        customGeminiApiKey,
+      } = req.body || {};
+      const job = createNotesGenerationJob({
+        userId,
+        sessionId,
+        siteName,
+        targetSiteId,
+        urlBasePrefix,
+        destination,
+        hierarchy,
+        publishMode,
+        publisherId,
+        publisherProfile,
+        personaId,
+        personaInstructions,
+        modelMode,
+        optimization,
+        customGeminiApiKey,
+      });
+      res.status(201).json({ job });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Failed to start Notes-to-Posts job." });
+    }
+  });
+
+  app.post("/api/notes-jobs/:jobId/mark-synced", (req, res) => {
+    try {
+      const { jobId } = req.params;
+      const { userId, syncedItems, isSuperAdmin } = req.body || {};
+      const job = markNotesUnitsSynced(
+        jobId,
+        userId,
+        Array.isArray(syncedItems) ? syncedItems : [],
+        Boolean(isSuperAdmin)
+      );
+      if (!job) return res.status(404).json({ error: "Notes job not found." });
+      res.json({ job });
+    } catch (err: any) {
+      res.status(err?.message === "Forbidden" ? 403 : 400).json({ error: err?.message || "Failed to mark synced." });
+    }
+  });
+
+  app.post("/api/notes-jobs/:jobId/cancel", (req, res) => {
+    try {
+      const { jobId } = req.params;
+      const { userId, isSuperAdmin } = req.body || {};
+      const job = cancelNotesGenerationJob(jobId, userId, Boolean(isSuperAdmin));
+      if (!job) return res.status(404).json({ error: "Notes job not found." });
+      res.json({ job });
+    } catch (err: any) {
+      res.status(err?.message === "Forbidden" ? 403 : 400).json({ error: err?.message || "Failed to cancel job." });
+    }
+  });
+
+  app.delete("/api/notes-jobs/:jobId", (req, res) => {
+    try {
+      const { jobId } = req.params;
+      const userId = typeof req.query.userId === "string" ? req.query.userId : "";
+      const isSuperAdmin = req.query.isSuperAdmin === "true";
+      const ok = deleteNotesGenerationJob(jobId, userId, isSuperAdmin);
+      if (!ok) return res.status(404).json({ error: "Notes job not found." });
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(err?.message === "Forbidden" ? 403 : 400).json({ error: err?.message || "Failed to delete job." });
+    }
+  });
+
+  app.post("/api/notes-jobs/:jobId/publish-wp", async (req, res) => {
+    try {
+      const { jobId } = req.params;
+      const {
+        userId,
+        wpSite,
+        publishStatus,
+        unitIds,
+        destinationOverride,
+        hierarchyOverride,
+        isSuperAdmin,
+      } = req.body || {};
+      if (!userId || !wpSite) {
+        return res.status(400).json({ error: "Missing userId or WordPress site configuration." });
+      }
+      const result = await publishNotesJobSeriesToWp({
+        jobId,
+        userId,
+        wpSite,
+        publishStatus: publishStatus === "publish" ? "publish" : "draft",
+        unitIds: Array.isArray(unitIds) ? unitIds : undefined,
+        destinationOverride,
+        hierarchyOverride,
+        isSuperAdmin: Boolean(isSuperAdmin),
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(err?.message === "Forbidden" ? 403 : 400).json({ error: err?.message || "Failed to publish series." });
+    }
+  });
+
   // Global Error Handler
   app.use((err: any, req: any, res: any, next: any) => {
     console.error("GLOBAL SERVER ERROR:", err);
@@ -1574,6 +1982,7 @@ async function startServer() {
   const server = httpServer.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);
     resumePendingBackgroundJobs();
+    resumePendingNotesJobs();
   });
 
   server.on("error", (err: any) => {

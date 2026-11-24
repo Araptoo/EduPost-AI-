@@ -1,6 +1,14 @@
 import { initializeApp } from "firebase/app";
 import { getAuth, GoogleAuthProvider } from "firebase/auth";
-import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, doc, getDocFromServer } from "firebase/firestore";
+import {
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  doc,
+  getDocFromServer,
+  disableNetwork,
+  enableNetwork,
+} from "firebase/firestore";
 import { getStorage } from "firebase/storage";
 import firebaseConfig from "../../firebase-applet-config.json";
 
@@ -15,11 +23,32 @@ export const db = initializeFirestore(app, {
 export const storage = getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
 
+// Pause Firestore network retries cleanly when browser goes offline to prevent auth/network-request-failed spam
+if (typeof window !== "undefined") {
+  if (!navigator.onLine) {
+    disableNetwork(db).catch(() => {});
+  }
+  window.addEventListener("offline", () => {
+    disableNetwork(db).catch(() => {});
+  });
+  window.addEventListener("online", () => {
+    enableNetwork(db).catch(() => {});
+  });
+}
+
 async function testConnection() {
   try {
+    await auth.authStateReady();
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      return;
+    }
     await getDocFromServer(doc(db, "test", "connection"));
   } catch (error) {
-    if (error instanceof Error && error.message.includes("the client is offline")) {
+    if (
+      error instanceof Error &&
+      (error.message.includes("the client is offline") ||
+        error.message.includes("auth/network-request-failed"))
+    ) {
       console.warn("Firestore connection check: client appears offline or unreachable.");
     }
   }
@@ -71,11 +100,14 @@ export const sanitizeForFirestore = (obj: any): any => {
 };
 
 export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
-  const isOffline = !navigator.onLine;
   const message = error instanceof Error ? error.message : String(error);
-  
+  const isOffline =
+    (typeof navigator !== "undefined" && !navigator.onLine) ||
+    message.includes("auth/network-request-failed") ||
+    message.includes("the client is offline");
+
   const errInfo: FirestoreErrorInfo = {
-    error: isOffline ? "Your device appears to be offline. Firestore will sync when you reconnect." : message,
+    error: isOffline ? "Your device appears to be offline or network was interrupted. Firestore will sync when you reconnect." : message,
     authInfo: {
       userId: auth.currentUser?.uid,
       email: auth.currentUser?.email,
@@ -92,9 +124,14 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
     operationType,
     path
   }
-  
+
   if (message.toLowerCase().includes("quota") || message.toLowerCase().includes("limit exceeded")) {
     errInfo.error = "Firebase Quota exceeded. This usually means the free tier limits for your project have been reached for today. Please enable billing or wait for the quota to reset tomorrow.";
+  }
+
+  if (isOffline) {
+    console.warn('Firestore Offline Notice: ', JSON.stringify(errInfo));
+    return;
   }
 
   console.error('Firestore Error: ', JSON.stringify(errInfo));

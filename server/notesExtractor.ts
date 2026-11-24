@@ -1,0 +1,1764 @@
+import crypto from "crypto";
+import fs from "fs";
+import path from "path";
+import JSZip from "jszip";
+import * as pdfjsLib from "pdfjs-dist/legacy/build/pdf.mjs";
+import sharp from "sharp";
+import * as XLSX from "xlsx";
+import {
+  NotesCurriculumHierarchy,
+  NotesExtractionSession,
+  NotesFileType,
+  NotesLessonUnit,
+  NotesMediaItem,
+  NotesSplitMode,
+} from "../src/types";
+import {
+  buildCurriculumUnitSlug,
+  buildDefaultHierarchy,
+  computeSequentialMenuOrder,
+  inferSchoolLevelFromGrade,
+  normalizeCanonicalStrand,
+  normalizeGradeLabel,
+  normalizeSubStrandTitle,
+  slugifyCurriculumText,
+} from "../src/lib/curriculumHierarchy";
+
+const DATA_ROOT = path.resolve(process.cwd(), "data");
+const SESSIONS_DIR = path.resolve(DATA_ROOT, "notes-sessions");
+const MEDIA_ROOT = path.resolve(DATA_ROOT, "notes-media");
+
+export interface StoredLessonUnit extends NotesLessonUnit {
+  rawText: string;
+}
+
+export interface StoredNotesSession extends Omit<NotesExtractionSession, "units"> {
+  units: StoredLessonUnit[];
+}
+
+function ensureDirs(): void {
+  for (const dir of [DATA_ROOT, SESSIONS_DIR, MEDIA_ROOT]) {
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+  }
+}
+
+export function isValidSafeId(id: string): boolean {
+  return typeof id === "string" && /^[a-zA-Z0-9_-]{4,80}$/.test(id);
+}
+
+export function isValidMediaFileName(name: string): boolean {
+  return (
+    typeof name === "string" &&
+    /^[a-zA-Z0-9._-]{3,140}\.(webp|png|jpg|jpeg|gif)$/i.test(name) &&
+    !name.includes("..")
+  );
+}
+
+export function resolveSafeMediaPath(sessionId: string, fileName: string): string | null {
+  if (!isValidSafeId(sessionId) || !isValidMediaFileName(fileName)) return null;
+  const dir = path.resolve(MEDIA_ROOT, sessionId);
+  const full = path.resolve(dir, path.basename(fileName));
+  if (!full.startsWith(MEDIA_ROOT + path.sep)) return null;
+  return full;
+}
+
+function resolveSessionPath(sessionId: string): string {
+  if (!isValidSafeId(sessionId)) {
+    throw new Error("Invalid session ID.");
+  }
+  ensureDirs();
+  const full = path.resolve(SESSIONS_DIR, `${sessionId}.json`);
+  if (!full.startsWith(SESSIONS_DIR + path.sep)) {
+    throw new Error("Invalid session storage path.");
+  }
+  return full;
+}
+
+export function saveStoredSession(session: StoredNotesSession): void {
+  const file = resolveSessionPath(session.id);
+  const tmp = file + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(session, null, 2), "utf8");
+  fs.renameSync(tmp, file);
+}
+
+export function loadStoredSession(sessionId: string): StoredNotesSession | null {
+  try {
+    const file = resolveSessionPath(sessionId);
+    if (!fs.existsSync(file)) return null;
+    return JSON.parse(fs.readFileSync(file, "utf8")) as StoredNotesSession;
+  } catch {
+    return null;
+  }
+}
+
+export function listStoredSessions(userId: string, includeAll = false): NotesExtractionSession[] {
+  ensureDirs();
+  try {
+    const files = fs.readdirSync(SESSIONS_DIR).filter((f) => f.endsWith(".json"));
+    const list: NotesExtractionSession[] = [];
+    for (const file of files) {
+      try {
+        const raw = fs.readFileSync(path.join(SESSIONS_DIR, file), "utf8");
+        const parsed = JSON.parse(raw) as StoredNotesSession;
+        if (!includeAll && parsed.userId !== userId) continue;
+        list.push(toPublicSession(parsed));
+      } catch {
+        // skip corrupted session file
+      }
+    }
+    return list.sort((a, b) => b.createdAt - a.createdAt).slice(0, 30);
+  } catch {
+    return [];
+  }
+}
+
+export function toPublicSession(session: StoredNotesSession): NotesExtractionSession {
+  return {
+    ...session,
+    units: session.units.map(({ rawText, ...rest }) => ({
+      ...rest,
+      rawTextPreview: rawText.slice(0, 420),
+    })),
+  };
+}
+
+export function slugifyText(input: string, maxLen = 78): string {
+  return slugifyCurriculumText(input, maxLen);
+}
+
+function countWords(text: string): number {
+  const cleaned = text.replace(/\s+/g, " ").trim();
+  return cleaned ? cleaned.split(" ").length : 0;
+}
+
+function estimateTokens(text: string): number {
+  return Math.max(50, Math.ceil(text.length / 4));
+}
+
+function decodeXmlEntities(str: string): string {
+  return str
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_m, n) => String.fromCharCode(Number(n)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, h) => String.fromCharCode(parseInt(h, 16)));
+}
+
+function detectFileType(fileName: string): NotesFileType {
+  const ext = path.extname(fileName).toLowerCase();
+  if (ext === ".pdf") return "pdf";
+  if (ext === ".docx") return "docx";
+  if (ext === ".pptx") return "pptx";
+  if (ext === ".csv") return "csv";
+  if (ext === ".xlsx" || ext === ".xls") return "xlsx";
+  throw new Error(`Unsupported file format "${ext || "unknown"}". Supported: PDF, Word (.docx), Excel (.xlsx/.xls/.csv), PowerPoint (.pptx).`);
+}
+
+function inferLevelAndSubject(fileName: string, openingText: string): { level: string; subject: string } {
+  const combined = `${fileName.replace(/[_-]+/g, " ")}\n${openingText.slice(0, 1800)}`;
+
+  let level = "Grade 11";
+  const levelMatch =
+    combined.match(/\b(Grade\s+\d{1,2}|Form\s+[1-4]|PP\s*[12]|Senior\s+School|Junior\s+School)\b/i);
+  if (levelMatch) {
+    level = levelMatch[1].replace(/\s+/g, " ").trim();
+    level = level.charAt(0).toUpperCase() + level.slice(1);
+  }
+
+  const knownSubjects = [
+    "Community Service Learning",
+    "Sports and Recreation",
+    "Physical Education",
+    "Business Studies",
+    "Computer Science",
+    "Home Science",
+    "Christian Religious Education",
+    "Islamic Religious Education",
+    "Hindu Religious Education",
+    "Social Studies",
+    "Integrated Science",
+    "Pre-Technical Studies",
+    "Creative Arts",
+    "Music and Dance",
+    "Theatre and Film",
+    "Fine Arts",
+    "Aviation Technology",
+    "Power Mechanics",
+    "Building Construction",
+    "Drawing and Design",
+    "Kenyan Sign Language",
+    "Agriculture",
+    "Mathematics",
+    "Chemistry",
+    "Biology",
+    "Physics",
+    "Geography",
+    "History",
+    "Kiswahili",
+    "English",
+    "French",
+    "German",
+    "Arabic",
+  ];
+  let subject = "Curriculum Notes";
+  for (const s of knownSubjects) {
+    if (new RegExp(`\\b${s.replace(/[-/]/g, "\\$&")}\\b`, "i").test(combined)) {
+      subject = s;
+      break;
+    }
+  }
+  if (subject === "Curriculum Notes") {
+    const cleanBase = path.basename(fileName, path.extname(fileName))
+      .replace(/[_-]+/g, " ")
+      .replace(/\b(complete|notes|term|grade|form|\d+|[a-f0-9]{8})\b/gi, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (cleanBase.length >= 3) {
+      subject = cleanBase.slice(0, 50);
+    }
+  }
+
+  return { level, subject };
+}
+
+function stripPageArtifacts(pagesText: string[]): { cleanedPages: string[]; strippedCount: number } {
+  let strippedCount = 0;
+  const lineFreq = new Map<string, number>();
+
+  for (const pageText of pagesText) {
+    const seenOnPage = new Set<string>();
+    const lines = pageText.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const edgeLines = [...lines.slice(0, 3), ...lines.slice(-3)];
+    for (const line of edgeLines) {
+      const normalized = line.replace(/\d+/g, "#").toLowerCase();
+      if (normalized.length >= 4 && normalized.length <= 120 && !seenOnPage.has(normalized)) {
+        seenOnPage.add(normalized);
+        lineFreq.set(normalized, (lineFreq.get(normalized) || 0) + 1);
+      }
+    }
+  }
+
+  const minRepeat = Math.max(4, Math.floor(pagesText.length * 0.35));
+
+  const cleanedPages = pagesText.map((pageText) => {
+    const outLines: string[] = [];
+    for (const rawLine of pageText.split(/\r?\n/)) {
+      let line = rawLine.trim();
+      if (!line) continue;
+
+      const beforeLen = line.length;
+      line = line
+        .replace(/Download this and other FREE materials from https?:\/\/\S+/gi, "")
+        .replace(/\|\s*Page\s+\d+\s+of\s+\d+/gi, "")
+        .replace(/^(?:P?age)\s+\d+\s+of\s+\d+\s*$/gi, "")
+        .replace(/^\d{1,3}$/, "")
+        .trim();
+
+      if (line.length !== beforeLen) {
+        strippedCount++;
+      }
+      if (!line) continue;
+
+      const norm = line.replace(/\d+/g, "#").toLowerCase();
+      if (
+        pagesText.length >= 6 &&
+        (lineFreq.get(norm) || 0) >= minRepeat &&
+        !/^(STRAND|SUB-STRAND|CHAPTER|UNIT)\b/i.test(line)
+      ) {
+        strippedCount++;
+        continue;
+      }
+
+      outLines.push(line);
+    }
+    return outLines.join("\n");
+  });
+
+  return { cleanedPages, strippedCount };
+}
+
+interface RawExtractedPage {
+  locationLabel: string;
+  pageNumber: number;
+  text: string;
+  mediaIds: string[];
+}
+
+function pdfImageToRawBuffer(obj: any): { buffer: Buffer; channels: 1 | 3 | 4; width: number; height: number } | null {
+  if (!obj || !obj.width || !obj.height || !obj.data) return null;
+  const width = Number(obj.width);
+  const height = Number(obj.height);
+  const data = obj.data as Uint8Array | Uint8ClampedArray;
+  const pixelCount = width * height;
+
+  if (obj.kind === 3 && data.length >= pixelCount * 4) {
+    return { buffer: Buffer.from(data.subarray(0, pixelCount * 4)), channels: 4, width, height };
+  }
+  if (obj.kind === 2 && data.length >= pixelCount * 3) {
+    return { buffer: Buffer.from(data.subarray(0, pixelCount * 3)), channels: 3, width, height };
+  }
+  if (obj.kind === 1) {
+    // 1-bit grayscale packed MSB first
+    const gray = Buffer.alloc(pixelCount);
+    const rowBytes = Math.ceil(width / 8);
+    if (data.length >= rowBytes * height) {
+      for (let y = 0; y < height; y++) {
+        for (let x = 0; x < width; x++) {
+          const byteVal = data[y * rowBytes + (x >> 3)];
+          const bit = (byteVal >> (7 - (x & 7))) & 1;
+          gray[y * width + x] = bit ? 255 : 0;
+        }
+      }
+      return { buffer: gray, channels: 1, width, height };
+    }
+    if (data.length >= pixelCount) {
+      return { buffer: Buffer.from(data.subarray(0, pixelCount)), channels: 1, width, height };
+    }
+  }
+  return null;
+}
+
+async function extractPdfDocument(
+  fileBuffer: Buffer,
+  sessionId: string
+): Promise<{
+  pages: RawExtractedPage[];
+  media: NotesMediaItem[];
+  strippedWatermarksCount: number;
+  filteredWatermarkImagesCount: number;
+}> {
+  const data = new Uint8Array(fileBuffer);
+  const pdfDoc = await pdfjsLib.getDocument({ data, verbosity: 0 }).promise;
+  const numPages = pdfDoc.numPages;
+
+  const rawPageTexts: string[] = [];
+  const candidateImages: {
+    pageNumber: number;
+    sig: string;
+    width: number;
+    height: number;
+    channels: 1 | 3 | 4;
+    rawBuffer: Buffer;
+    contextSnippet: string;
+  }[] = [];
+
+  for (let p = 1; p <= numPages; p++) {
+    const page = await pdfDoc.getPage(p);
+    const tc = await page.getTextContent();
+    const text = tc.items
+      .map((item: any) => ("str" in item ? item.str + (item.hasEOL ? "\n" : " ") : ""))
+      .join("");
+    rawPageTexts.push(text);
+
+    try {
+      const opList = await page.getOperatorList();
+      const seenOnPage = new Set<string>();
+      for (let i = 0; i < opList.fnArray.length; i++) {
+        const fn = opList.fnArray[i];
+        if (fn !== pdfjsLib.OPS.paintImageXObject && fn !== pdfjsLib.OPS.paintInlineImageXObject) continue;
+        let obj: any = null;
+        if (fn === pdfjsLib.OPS.paintInlineImageXObject) {
+          obj = opList.argsArray[i]?.[0];
+        } else {
+          const name = opList.argsArray[i]?.[0];
+          if (!name || seenOnPage.has(name)) continue;
+          seenOnPage.add(name);
+          obj = await new Promise((resolve) => {
+            const timer = setTimeout(() => resolve(null), 1200);
+            const done = (val: any) => {
+              clearTimeout(timer);
+              resolve(val ?? null);
+            };
+            try {
+              if (page.objs.has(name)) {
+                page.objs.get(name, done);
+                return;
+              }
+              if (page.commonObjs.has(name)) {
+                page.commonObjs.get(name, done);
+                return;
+              }
+              page.objs.get(name, done);
+            } catch {
+              done(null);
+            }
+          });
+        }
+        const converted = pdfImageToRawBuffer(obj);
+        if (!converted) continue;
+        if (converted.width < 110 || converted.height < 80) continue;
+
+        const digest = crypto
+          .createHash("sha1")
+          .update(converted.buffer.subarray(0, Math.min(8192, converted.buffer.length)))
+          .digest("hex")
+          .slice(0, 12);
+        const sig = `${converted.width}x${converted.height}:${converted.buffer.length}:${digest}`;
+
+        candidateImages.push({
+          pageNumber: p,
+          sig,
+          width: converted.width,
+          height: converted.height,
+          channels: converted.channels,
+          rawBuffer: converted.buffer,
+          contextSnippet: text
+            .replace(/Download this and other FREE materials from https?:\/\/\S+/gi, "")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 260),
+        });
+      }
+    } catch (opErr) {
+      console.warn(`[NotesExtractor] Page ${p} operatorList skipped:`, (opErr as any)?.message || opErr);
+    }
+  }
+
+  const { cleanedPages, strippedCount } = stripPageArtifacts(rawPageTexts);
+
+  // Detect repeating watermark/logo images across pages
+  const sigCounts = new Map<string, number>();
+  for (const img of candidateImages) {
+    sigCounts.set(img.sig, (sigCounts.get(img.sig) || 0) + 1);
+  }
+
+  const mediaDir = path.resolve(MEDIA_ROOT, sessionId);
+  if (!fs.existsSync(mediaDir)) {
+    fs.mkdirSync(mediaDir, { recursive: true });
+  }
+
+  const media: NotesMediaItem[] = [];
+  const pageMediaMap = new Map<number, string[]>();
+  let filteredWatermarkImagesCount = 0;
+
+  let imgSeq = 0;
+  for (const cand of candidateImages) {
+    const repeats = sigCounts.get(cand.sig) || 1;
+    const isRepeatingLogo =
+      (numPages >= 4 && repeats >= 3 && repeats >= numPages * 0.2) ||
+      (repeats >= 2 && cand.width <= 420 && cand.height <= 125);
+
+    if (isRepeatingLogo) {
+      filteredWatermarkImagesCount++;
+      continue;
+    }
+
+    imgSeq++;
+    const mediaId = `img_p${cand.pageNumber}_${imgSeq}`;
+    const originalFileName = `${mediaId}.webp`;
+    const destPath = path.resolve(mediaDir, originalFileName);
+
+    try {
+      await sharp(cand.rawBuffer, {
+        raw: { width: cand.width, height: cand.height, channels: cand.channels },
+      })
+        .resize({ width: 1280, withoutEnlargement: true })
+        .webp({ quality: 88 })
+        .toFile(destPath);
+
+      const url = `/api/notes-media/${encodeURIComponent(sessionId)}/${encodeURIComponent(originalFileName)}`;
+      media.push({
+        mediaId,
+        originalFileName,
+        seoFileName: originalFileName,
+        url,
+        sourceLocation: `Page ${cand.pageNumber}`,
+        sourcePage: cand.pageNumber,
+        width: cand.width,
+        height: cand.height,
+        contextSnippet: cand.contextSnippet,
+      });
+
+      const list = pageMediaMap.get(cand.pageNumber) || [];
+      list.push(mediaId);
+      pageMediaMap.set(cand.pageNumber, list);
+    } catch (sharpErr) {
+      console.warn(`[NotesExtractor] Sharp save failed for ${mediaId}:`, (sharpErr as any)?.message || sharpErr);
+    }
+  }
+
+  const pages: RawExtractedPage[] = cleanedPages.map((text, idx) => ({
+    locationLabel: `Page ${idx + 1}`,
+    pageNumber: idx + 1,
+    text,
+    mediaIds: pageMediaMap.get(idx + 1) || [],
+  }));
+
+  return {
+    pages,
+    media,
+    strippedWatermarksCount: strippedCount,
+    filteredWatermarkImagesCount,
+  };
+}
+
+async function saveUploadedImageAsset(
+  buffer: Buffer,
+  sessionId: string,
+  mediaId: string,
+  sourceLocation: string,
+  contextSnippet: string,
+  sourcePage?: number
+): Promise<NotesMediaItem | null> {
+  try {
+    const meta = await sharp(buffer).metadata();
+    const width = meta.width || 0;
+    const height = meta.height || 0;
+    if (width < 100 || height < 75) return null;
+
+    const mediaDir = path.resolve(MEDIA_ROOT, sessionId);
+    if (!fs.existsSync(mediaDir)) fs.mkdirSync(mediaDir, { recursive: true });
+    const originalFileName = `${mediaId}.webp`;
+    const destPath = path.resolve(mediaDir, originalFileName);
+
+    await sharp(buffer)
+      .resize({ width: 1280, withoutEnlargement: true })
+      .webp({ quality: 88 })
+      .toFile(destPath);
+
+    return {
+      mediaId,
+      originalFileName,
+      seoFileName: originalFileName,
+      url: `/api/notes-media/${encodeURIComponent(sessionId)}/${encodeURIComponent(originalFileName)}`,
+      sourceLocation,
+      sourcePage,
+      width,
+      height,
+      contextSnippet,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function extractDocxDocument(
+  fileBuffer: Buffer,
+  sessionId: string
+): Promise<{
+  pages: RawExtractedPage[];
+  media: NotesMediaItem[];
+  strippedWatermarksCount: number;
+  filteredWatermarkImagesCount: number;
+}> {
+  const zip = await JSZip.loadAsync(fileBuffer);
+  const docXmlFile = zip.file("word/document.xml");
+  if (!docXmlFile) {
+    throw new Error("Invalid Word (.docx) archive: word/document.xml missing.");
+  }
+  const docXml = await docXmlFile.async("string");
+  const relsXml = await zip.file("word/_rels/document.xml.rels")?.async("string");
+
+  const rIdToTarget = new Map<string, string>();
+  if (relsXml) {
+    const relRegex = /<Relationship\b[^>]*Id="([^"]+)"[^>]*Target="([^"]+)"/g;
+    let m: RegExpExecArray | null;
+    while ((m = relRegex.exec(relsXml))) {
+      rIdToTarget.set(m[1], m[2]);
+    }
+  }
+
+  const media: NotesMediaItem[] = [];
+  const extractedByTarget = new Map<string, NotesMediaItem>();
+  let filteredWatermarkImagesCount = 0;
+  let imgCounter = 0;
+
+  // Walk body blocks (<w:p> or <w:tbl>)
+  const bodyMatch = docXml.match(/<w:body>([\s\S]*)<\/w:body>/);
+  const bodyXml = bodyMatch ? bodyMatch[1] : docXml;
+
+  const blockTokens = bodyXml.match(/<w:tbl\b[\s\S]*?<\/w:tbl>|<w:p\b[\s\S]*?<\/w:p>/g) || [];
+  const lines: string[] = [];
+  const docMediaIds: string[] = [];
+
+  for (const block of blockTokens) {
+    if (block.startsWith("<w:tbl")) {
+      const rows = block.match(/<w:tr\b[\s\S]*?<\/w:tr>/g) || [];
+      const tableRows: string[][] = [];
+      for (const row of rows) {
+        const cells = row.match(/<w:tc\b[\s\S]*?<\/w:tc>/g) || [];
+        const cellTexts = cells.map((cell) => {
+          const texts = Array.from(cell.matchAll(/<w:t[^>]*>([\s\S]*?)<\/w:t>/g)).map((t) =>
+            decodeXmlEntities(t[1])
+          );
+          return texts.join("").replace(/\|/g, "/").replace(/\s+/g, " ").trim();
+        });
+        if (cellTexts.some(Boolean)) tableRows.push(cellTexts);
+      }
+      if (tableRows.length > 0) {
+        const colCount = Math.max(...tableRows.map((r) => r.length));
+        const padRow = (r: string[]) => Array.from({ length: colCount }, (_, i) => r[i] || "");
+        const header = padRow(tableRows[0]);
+        lines.push(`| ${header.join(" | ")} |`);
+        lines.push(`| ${header.map(() => "---").join(" | ")} |`);
+        for (const r of tableRows.slice(1)) {
+          lines.push(`| ${padRow(r).join(" | ")} |`);
+        }
+        lines.push("");
+      }
+      continue;
+    }
+
+    // Paragraph
+    const styleMatch = block.match(/<w:pStyle\s+w:val="([^"]+)"/);
+    const style = styleMatch ? styleMatch[1] : "";
+    const textParts = Array.from(block.matchAll(/<w:t[^>]*>([\s\S]*?)<\/w:t>/g)).map((t) =>
+      decodeXmlEntities(t[1])
+    );
+    const paraText = textParts.join("").replace(/\s+/g, " ").trim();
+
+    // Check inline images in paragraph
+    const embedMatches = Array.from(block.matchAll(/r:embed="([^"]+)"/g)).map((m) => m[1]);
+    for (const rId of embedMatches) {
+      const target = rIdToTarget.get(rId);
+      if (!target) continue;
+      const zipPath = target.startsWith("word/") ? target : `word/${target.replace(/^\/+/, "")}`;
+      if (extractedByTarget.has(zipPath)) {
+        filteredWatermarkImagesCount++;
+        continue;
+      }
+      const imgEntry = zip.file(zipPath);
+      if (!imgEntry) continue;
+      const imgBuf = await imgEntry.async("nodebuffer");
+      imgCounter++;
+      const mediaId = `docx_img_${imgCounter}`;
+      const saved = await saveUploadedImageAsset(
+        imgBuf,
+        sessionId,
+        mediaId,
+        "Word Document",
+        paraText || lines.slice(-3).join(" ").slice(0, 220)
+      );
+      if (saved) {
+        extractedByTarget.set(zipPath, saved);
+        media.push(saved);
+        docMediaIds.push(saved.mediaId);
+        lines.push(`[EXTRACTED_DIAGRAM: ${saved.mediaId}]`);
+      } else {
+        filteredWatermarkImagesCount++;
+      }
+    }
+
+    if (!paraText) continue;
+    if (/^Heading1$/i.test(style)) {
+      lines.push(`## ${paraText}`);
+    } else if (/^Heading2$/i.test(style)) {
+      lines.push(`### ${paraText}`);
+    } else if (/^Heading[3-6]$/i.test(style)) {
+      lines.push(`#### ${paraText}`);
+    } else {
+      lines.push(paraText);
+    }
+  }
+
+  return {
+    pages: [
+      {
+        locationLabel: "Document",
+        pageNumber: 1,
+        text: lines.join("\n"),
+        mediaIds: docMediaIds,
+      },
+    ],
+    media,
+    strippedWatermarksCount: 0,
+    filteredWatermarkImagesCount,
+  };
+}
+
+async function extractPptxDocument(
+  fileBuffer: Buffer,
+  sessionId: string
+): Promise<{
+  pages: RawExtractedPage[];
+  media: NotesMediaItem[];
+  strippedWatermarksCount: number;
+  filteredWatermarkImagesCount: number;
+}> {
+  const zip = await JSZip.loadAsync(fileBuffer);
+  const slidePaths = Object.keys(zip.files)
+    .filter((k) => /^ppt\/slides\/slide\d+\.xml$/i.test(k))
+    .sort((a, b) => {
+      const na = Number(a.match(/slide(\d+)/i)?.[1] || 0);
+      const nb = Number(b.match(/slide(\d+)/i)?.[1] || 0);
+      return na - nb;
+    });
+
+  if (slidePaths.length === 0) {
+    throw new Error("No slides found in PowerPoint (.pptx) file.");
+  }
+
+  const pages: RawExtractedPage[] = [];
+  const media: NotesMediaItem[] = [];
+  const seenMediaSig = new Map<string, number>();
+  const pendingSlidesMedia: {
+    slideNum: number;
+    zipPath: string;
+    buf: Buffer;
+    sig: string;
+    contextSnippet: string;
+  }[] = [];
+  let filteredWatermarkImagesCount = 0;
+
+  for (const slidePath of slidePaths) {
+    const slideNum = Number(slidePath.match(/slide(\d+)/i)?.[1] || 1);
+    const slideXml = await zip.file(slidePath)!.async("string");
+    const paragraphs = Array.from(slideXml.matchAll(/<a:p\b[\s\S]*?<\/a:p>/g)).map((m) => {
+      const texts = Array.from(m[0].matchAll(/<a:t>([\s\S]*?)<\/a:t>/g)).map((t) =>
+        decodeXmlEntities(t[1])
+      );
+      return texts.join("").replace(/\s+/g, " ").trim();
+    }).filter(Boolean);
+
+    // Notes slide
+    const notesPath = `ppt/notesSlides/notesSlide${slideNum}.xml`;
+    let notesText = "";
+    if (zip.file(notesPath)) {
+      const notesXml = await zip.file(notesPath)!.async("string");
+      const noteTexts = Array.from(notesXml.matchAll(/<a:t>([\s\S]*?)<\/a:t>/g))
+        .map((t) => decodeXmlEntities(t[1]).trim())
+        .filter((t) => t && !/^\d+$/.test(t));
+      if (noteTexts.length > 0) {
+        notesText = `Speaker Notes: ${noteTexts.join(" ")}`;
+      }
+    }
+
+    const hasExplicitHeading =
+      Boolean(paragraphs[0]) &&
+      /^(STRAND|SUB-?STRAND|CHAPTER|UNIT|TOPIC|MODULE|\d+\.\d+)/i.test(paragraphs[0]);
+    const slideText = [
+      hasExplicitHeading
+        ? paragraphs[0]
+        : `Slide ${slideNum}: ${paragraphs[0] || `Slide ${slideNum}`}`,
+      ...paragraphs.slice(1),
+      notesText,
+    ]
+      .filter(Boolean)
+      .join("\n");
+
+    pages.push({
+      locationLabel: `Slide ${slideNum}`,
+      pageNumber: slideNum,
+      text: slideText,
+      mediaIds: [],
+    });
+
+    // Slide rels for images
+    const relsPath = `ppt/slides/_rels/slide${slideNum}.xml.rels`;
+    if (zip.file(relsPath)) {
+      const relsXml = await zip.file(relsPath)!.async("string");
+      const targets = Array.from(relsXml.matchAll(/Target="([^"]*media\/[^"]+)"/gi)).map((m) => m[1]);
+      for (const t of targets) {
+        const normalizedZipPath = path.posix.normalize(path.posix.join("ppt/slides", t));
+        const entry = zip.file(normalizedZipPath);
+        if (!entry) continue;
+        const buf = await entry.async("nodebuffer");
+        const sig = crypto.createHash("sha1").update(buf).digest("hex").slice(0, 16);
+        seenMediaSig.set(sig, (seenMediaSig.get(sig) || 0) + 1);
+        pendingSlidesMedia.push({
+          slideNum,
+          zipPath: normalizedZipPath,
+          buf,
+          sig,
+          contextSnippet: paragraphs.join(" ").slice(0, 240),
+        });
+      }
+    }
+  }
+
+  let imgIdx = 0;
+  for (const item of pendingSlidesMedia) {
+    const repeats = seenMediaSig.get(item.sig) || 1;
+    if (slidePaths.length >= 4 && repeats >= 3 && repeats >= slidePaths.length * 0.25) {
+      filteredWatermarkImagesCount++;
+      continue;
+    }
+    imgIdx++;
+    const mediaId = `ppt_s${item.slideNum}_${imgIdx}`;
+    const saved = await saveUploadedImageAsset(
+      item.buf,
+      sessionId,
+      mediaId,
+      `Slide ${item.slideNum}`,
+      item.contextSnippet,
+      item.slideNum
+    );
+    if (saved) {
+      media.push(saved);
+      const targetPage = pages.find((p) => p.pageNumber === item.slideNum);
+      targetPage?.mediaIds.push(saved.mediaId);
+    } else {
+      filteredWatermarkImagesCount++;
+    }
+  }
+
+  return {
+    pages,
+    media,
+    strippedWatermarksCount: 0,
+    filteredWatermarkImagesCount,
+  };
+}
+
+async function extractSpreadsheetDocument(
+  fileBuffer: Buffer,
+  sessionId: string,
+  fileType: "xlsx" | "csv"
+): Promise<{
+  pages: RawExtractedPage[];
+  media: NotesMediaItem[];
+  strippedWatermarksCount: number;
+  filteredWatermarkImagesCount: number;
+}> {
+  const wb = XLSX.read(fileBuffer, { type: "buffer" });
+  const pages: RawExtractedPage[] = [];
+
+  wb.SheetNames.forEach((sheetName, idx) => {
+    const ws = wb.Sheets[sheetName];
+    const rows = XLSX.utils.sheet_to_json<any[]>(ws, { header: 1, blankrows: false });
+    const nonEmptyRows = rows
+      .map((r) => (Array.isArray(r) ? r.map((c) => String(c ?? "").replace(/\|/g, "/").replace(/\s+/g, " ").trim()) : []))
+      .filter((r) => r.some(Boolean));
+    if (nonEmptyRows.length === 0) return;
+
+    const maxCols = Math.min(18, Math.max(...nonEmptyRows.map((r) => r.length)));
+    const lines: string[] = [`SUB-STRAND ${idx + 1}.0: ${sheetName}`];
+    const pad = (r: string[]) => Array.from({ length: maxCols }, (_, i) => r[i] || "");
+
+    const header = pad(nonEmptyRows[0]);
+    lines.push(`| ${header.join(" | ")} |`);
+    lines.push(`| ${header.map(() => "---").join(" | ")} |`);
+    for (const r of nonEmptyRows.slice(1)) {
+      lines.push(`| ${pad(r).join(" | ")} |`);
+    }
+
+    pages.push({
+      locationLabel: `Sheet: ${sheetName}`,
+      pageNumber: idx + 1,
+      text: lines.join("\n"),
+      mediaIds: [],
+    });
+  });
+
+  const media: NotesMediaItem[] = [];
+  let filteredWatermarkImagesCount = 0;
+
+  if (fileType === "xlsx") {
+    try {
+      const zip = await JSZip.loadAsync(fileBuffer);
+      const mediaKeys = Object.keys(zip.files).filter((k) => /^xl\/media\//i.test(k));
+      let idx = 0;
+      for (const mk of mediaKeys) {
+        const buf = await zip.file(mk)!.async("nodebuffer");
+        idx++;
+        const saved = await saveUploadedImageAsset(
+          buf,
+          sessionId,
+          `xls_img_${idx}`,
+          "Workbook Media",
+          `Embedded spreadsheet diagram (${path.basename(mk)})`,
+          1
+        );
+        if (saved) {
+          media.push(saved);
+          pages[0]?.mediaIds.push(saved.mediaId);
+        } else {
+          filteredWatermarkImagesCount++;
+        }
+      }
+    } catch {
+      // CSV or non-zip spreadsheet
+    }
+  }
+
+  return {
+    pages,
+    media,
+    strippedWatermarksCount: 0,
+    filteredWatermarkImagesCount,
+  };
+}
+
+interface RawSegment {
+  strandCode: string;
+  strandTitle: string;
+  subStrandCode: string;
+  title: string;
+  startPage: number;
+  endPage: number;
+  text: string;
+  mediaIds: string[];
+  isFrontMatter?: boolean;
+}
+
+function buildSegmentedUnits(params: {
+  pages: RawExtractedPage[];
+  level: string;
+  subject: string;
+  splitMode: NotesSplitMode;
+}): StoredLessonUnit[] {
+  const { pages, level, subject, splitMode } = params;
+
+  type LineItem = {
+    pageNumber: number;
+    line: string;
+    pageMediaIds: string[];
+  };
+
+  const allLines: LineItem[] = [];
+  for (const p of pages) {
+    const pageLines = p.text.split(/\r?\n/);
+    for (const l of pageLines) {
+      const trimmed = l.trim();
+      if (trimmed) {
+        allLines.push({
+          pageNumber: p.pageNumber,
+          line: trimmed,
+          pageMediaIds: p.mediaIds,
+        });
+      }
+    }
+  }
+
+  const isCompactMode = splitMode === "compact_sections";
+  // Match uppercase/title-case STRAND X or STRAND X.0 headers only (never wrapped lowercase "Sub-\nstrand 1.2:")
+  const strandRegex = /^(?:#{1,3}\s*)?(?:STRAND|Strand)\s+(\d+(?:\.0)?)(?!\.\d)[:.\s-]*(.*)$/;
+  const subStrandExplicitRegex = isCompactMode
+    ? /^(?:#{1,3}\s*)?SUB-?STRAND\s+(\d+(?:\.\d+){1,2})(?!\.\d)[:.\s-]*(.+)$/i
+    : /^(?:#{1,3}\s*)?SUB-?STRAND\s+(\d+\.\d+)(?!\.\d)[:.\s-]*(.+)$/i;
+  const subStrandNumericRegex = isCompactMode
+    ? /^(?:#{1,3}\s*)?(\d+(?:\.\d+){1,2})(?!\.\d)\s+([A-Z][A-Za-z0-9\s,&()'/-]{3,90})$/
+    : /^(?:#{1,3}\s*)?(\d+\.\d+)(?!\.\d)\s+([A-Z][A-Za-z0-9\s,&()'/-]{3,90})$/;
+  const chapterUnitRegex = isCompactMode
+    ? /^(?:#{1,3}\s*)?(?:CHAPTER|UNIT|TOPIC|MODULE)\s+(\d+(?:\.\d+){0,2})(?!\.\d)[:.\s-]*(.+)$/i
+    : /^(?:#{1,3}\s*)?(?:CHAPTER|UNIT|TOPIC|MODULE)\s+(\d+(?:\.\d+)?)(?!\.\d)[:.\s-]*(.+)$/i;
+  const slideHeadingRegex = /^Slide\s+(\d+):\s+(.+)$/i;
+
+  const isTocCluster = (lineIdx: number): boolean => {
+    // Check if inside a Strand Map / Contents / Table of Contents block on the SAME page
+    const curPage = allLines[lineIdx].pageNumber;
+    for (let k = Math.max(0, lineIdx - 10); k < lineIdx; k++) {
+      if (allLines[k].pageNumber !== curPage) continue;
+      const prev = allLines[k].line;
+      if (/^(?:Strand Map|Strand at a Glance|Table of Contents|Contents|Sub-strand\s+Main\s+)/i.test(prev)) {
+        // Explicit SUB-STRAND X.Y: headings mark actual lesson start, not TOC rows
+        if (!subStrandExplicitRegex.test(allLines[lineIdx].line)) {
+          return true;
+        }
+      }
+      if (subStrandExplicitRegex.test(prev)) break;
+    }
+
+    // Check if the next 1..9 lines contain another sub-strand header with no prose/tables (true TOC listing)
+    let charsBetween = 0;
+    for (let j = lineIdx + 1; j < Math.min(allLines.length, lineIdx + 10); j++) {
+      const next = allLines[j].line;
+      if (
+        subStrandExplicitRegex.test(next) ||
+        subStrandNumericRegex.test(next) ||
+        chapterUnitRegex.test(next)
+      ) {
+        return charsBetween < 160 || allLines[lineIdx].pageNumber <= 4;
+      }
+      if (
+        next.startsWith("|") ||
+        (next.length > 28 && /[.!?]$/.test(next) && !/\.\.\.\s*\d+$/.test(next))
+      ) {
+        return false;
+      }
+      charsBetween += next.length;
+      if (charsBetween >= 260) return false;
+    }
+    return false;
+  };
+
+  const segments: RawSegment[] = [];
+  const strandTitleByMajor = new Map<string, string>();
+  let currentStrandCode = "1.0";
+  let currentStrandTitle = subject;
+
+  let cur: RawSegment = {
+    strandCode: "0.0",
+    strandTitle: "Introduction & Overview",
+    subStrandCode: "0.0",
+    title: `${level} ${subject} Overview`,
+    startPage: pages[0]?.pageNumber || 1,
+    endPage: pages[0]?.pageNumber || 1,
+    text: "",
+    mediaIds: [],
+    isFrontMatter: true,
+  };
+
+  const flushCur = () => {
+    if (cur.text.trim().length > 0) {
+      segments.push({
+        ...cur,
+        mediaIds: Array.from(new Set(cur.mediaIds)),
+      });
+    }
+  };
+
+  for (let i = 0; i < allLines.length; i++) {
+    const item = allLines[i];
+    const line = item.line;
+
+    // 1. Strand header tracking
+    const sm = line.match(strandRegex);
+    if (sm) {
+      const matchedMajor = sm[1].trim().split(".")[0];
+      let candidateTitle = (sm[2] || "").trim().replace(/^[:.\-\s]+/, "").trim();
+      if (!candidateTitle && i + 1 < allLines.length) {
+        const nextLine = allLines[i + 1].line;
+        if (!/^(STRAND|SUB-STRAND|COMPREHENSIVE|CURRICULUM|\d+\.\d+)/i.test(nextLine) && nextLine.length <= 95) {
+          candidateTitle = nextLine;
+        }
+      }
+      const looksLikeProseSentence =
+        candidateTitle.length > 85 || /,\s+with\b|[.!?]\s+[A-Z]/i.test(candidateTitle);
+      if (
+        candidateTitle &&
+        !looksLikeProseSentence &&
+        !/^(REVISION|WHOLE-STRAND|CONSOLIDATION)/i.test(candidateTitle)
+      ) {
+        const cleanStrandTitle = candidateTitle;
+        if (!strandTitleByMajor.has(matchedMajor) || item.pageNumber > 3) {
+          strandTitleByMajor.set(matchedMajor, cleanStrandTitle);
+        }
+        currentStrandCode = sm[1].includes(".") ? sm[1].trim() : `${matchedMajor}.0`;
+        currentStrandTitle = cleanStrandTitle;
+      } else {
+        currentStrandCode = sm[1].includes(".") ? sm[1].trim() : `${matchedMajor}.0`;
+        if (strandTitleByMajor.has(matchedMajor)) {
+          currentStrandTitle = strandTitleByMajor.get(matchedMajor)!;
+        }
+      }
+
+      if (splitMode === "strands") {
+        flushCur();
+        cur = {
+          strandCode: currentStrandCode,
+          strandTitle: currentStrandTitle || `Strand ${currentStrandCode}`,
+          subStrandCode: currentStrandCode,
+          title: currentStrandTitle || `Strand ${currentStrandCode}`,
+          startPage: item.pageNumber,
+          endPage: item.pageNumber,
+          text: line + "\n",
+          mediaIds: [...item.pageMediaIds],
+          isFrontMatter: false,
+        };
+        continue;
+      }
+
+      // If transitioning to a new major Strand (e.g. Strand 2.x -> Strand 3.0 Organic Chemistry)
+      // and the previous sub-strand already has substantial content, flush so sections don't bleed across strands.
+      const prevMajor = cur.strandCode.split(".")[0];
+      const nextMajor = currentStrandCode.split(".")[0];
+      if (
+        !cur.isFrontMatter &&
+        nextMajor !== prevMajor &&
+        countWords(cur.text) >= 180 &&
+        !/^(REVISION|WHOLE-STRAND|CONSOLIDATION)/i.test(candidateTitle)
+      ) {
+        flushCur();
+        cur = {
+          strandCode: currentStrandCode,
+          strandTitle: currentStrandTitle || `Strand ${currentStrandCode}`,
+          subStrandCode: currentStrandCode,
+          title: currentStrandTitle || `Strand ${currentStrandCode}`,
+          startPage: item.pageNumber,
+          endPage: item.pageNumber,
+          text: line + "\n",
+          mediaIds: [...item.pageMediaIds],
+          isFrontMatter: false,
+        };
+        continue;
+      }
+    }
+
+    // 1b. Multi-booklet PDFs: detect mid-document "How to Use These Notes" / "About These Notes" starting the next known major Strand
+    if (
+      splitMode !== "strands" &&
+      !cur.isFrontMatter &&
+      item.pageNumber > 10 &&
+      countWords(cur.text) >= 400 &&
+      /^(?:.*•\s*)?(?:How to Use These Notes|About These Notes)\b/i.test(line)
+    ) {
+      const curMajorNum = Number(cur.strandCode.split(".")[0] || "1");
+      const nextMajorStr = String(curMajorNum + 1);
+      if (strandTitleByMajor.has(nextMajorStr)) {
+        currentStrandCode = `${nextMajorStr}.0`;
+        currentStrandTitle = strandTitleByMajor.get(nextMajorStr)!;
+        flushCur();
+        cur = {
+          strandCode: currentStrandCode,
+          strandTitle: currentStrandTitle,
+          subStrandCode: currentStrandCode,
+          title: currentStrandTitle,
+          startPage: item.pageNumber,
+          endPage: item.pageNumber,
+          text: line + "\n",
+          mediaIds: [...item.pageMediaIds],
+          isFrontMatter: false,
+        };
+        continue;
+      }
+    }
+
+    // 2. Explicit SUB-STRAND or numeric X.Y section boundary (skip TOC overview clusters)
+    if (splitMode !== "strands") {
+      const ssm = line.match(subStrandExplicitRegex);
+      const snm = !ssm ? line.match(subStrandNumericRegex) : null;
+      const cm = !ssm && !snm ? line.match(chapterUnitRegex) : null;
+
+      const match = ssm || snm || cm;
+      if (match && !isTocCluster(i)) {
+        const code = match[1].trim();
+        let title = match[2].trim();
+        // Clean trailing syllabus summary descriptions if pasted on same line
+        if (title.includes("   ")) {
+          title = title.split(/\s{3,}/)[0].trim();
+        }
+        // Skip duplicate same-code headings occurring within 300 chars (e.g., repeated page banner)
+        if (
+          cur.subStrandCode === code &&
+          cur.text.length < 300
+        ) {
+          cur.endPage = item.pageNumber;
+          cur.text += line + "\n";
+          cur.mediaIds.push(...item.pageMediaIds);
+          continue;
+        }
+
+        const strandMajor = code.split(".")[0];
+        if (strandMajor && strandMajor !== currentStrandCode.split(".")[0]) {
+          currentStrandCode = `${strandMajor}.0`;
+          if (strandTitleByMajor.has(strandMajor)) {
+            currentStrandTitle = strandTitleByMajor.get(strandMajor)!;
+          }
+        }
+
+        // If current segment is just the Strand header/overview with < 160 words and same strand code, merge cleanly into first sub-strand
+        if (!cur.isFrontMatter && cur.subStrandCode === currentStrandCode && countWords(cur.text) < 160) {
+          cur.strandCode = currentStrandCode;
+          cur.strandTitle = currentStrandTitle || `Strand ${currentStrandCode}`;
+          cur.subStrandCode = code;
+          cur.title = title.replace(/^[:.\-\s]+/, "").trim() || `Sub-Strand ${code}`;
+          cur.endPage = item.pageNumber;
+          cur.text += line + "\n";
+          cur.mediaIds.push(...item.pageMediaIds);
+          continue;
+        }
+
+        flushCur();
+        cur = {
+          strandCode: currentStrandCode,
+          strandTitle: currentStrandTitle || `Strand ${currentStrandCode}`,
+          subStrandCode: code,
+          title: title.replace(/^[:.\-\s]+/, "").trim() || `Sub-Strand ${code}`,
+          startPage: item.pageNumber,
+          endPage: item.pageNumber,
+          text: line + "\n",
+          mediaIds: [...item.pageMediaIds],
+          isFrontMatter: false,
+        };
+        continue;
+      }
+
+      // Slide grouping for PPTX if no STRAND/SUB-STRAND headings detected
+      const slm = line.match(slideHeadingRegex);
+      if (slm && cur.isFrontMatter && Number(slm[1]) > 1 && cur.text.length > 250) {
+        flushCur();
+        cur = {
+          strandCode: currentStrandCode,
+          strandTitle: currentStrandTitle,
+          subStrandCode: `S${slm[1]}`,
+          title: slm[2].trim(),
+          startPage: item.pageNumber,
+          endPage: item.pageNumber,
+          text: line + "\n",
+          mediaIds: [...item.pageMediaIds],
+          isFrontMatter: false,
+        };
+        continue;
+      }
+    }
+
+    cur.endPage = item.pageNumber;
+    cur.text += line + "\n";
+    cur.mediaIds.push(...item.pageMediaIds);
+  }
+  flushCur();
+
+  const pageMediaByNumber = new Map<number, string[]>();
+  for (const p of pages) {
+    pageMediaByNumber.set(p.pageNumber, p.mediaIds);
+  }
+
+  // Filter out empty/tiny TOC-only artifacts and subdivide oversized segments without SUB-STRAND markers
+  const refinedSegments: RawSegment[] = [];
+  for (let sIdx = 0; sIdx < segments.length; sIdx++) {
+    const seg = segments[sIdx];
+    const words = countWords(seg.text);
+    const isSmallTocTail =
+      words < 140 &&
+      seg.subStrandCode === seg.strandCode &&
+      seg.startPage <= 5 &&
+      segments.slice(sIdx + 1).some((later) => later.subStrandCode.startsWith("1.1"));
+    const isDuplicateTocStub =
+      !seg.isFrontMatter &&
+      words < 140 &&
+      segments
+        .slice(sIdx + 1)
+        .some(
+          (later) =>
+            later.subStrandCode === seg.subStrandCode &&
+            countWords(later.text) >= 150
+        );
+    if ((seg.isFrontMatter && words < 120 && segments.length > 1) || isSmallTocTail || isDuplicateTocStub) {
+      continue;
+    }
+
+    const isStrandLevelCode = /^\d+(?:\.0)?$/.test(seg.subStrandCode);
+    const isGenericStrandBucket = isStrandLevelCode && seg.subStrandCode === seg.strandCode;
+    const shouldSubdivideOversized =
+      (splitMode === "compact_sections" && words > 3600) ||
+      (splitMode === "sub_strands" && isGenericStrandBucket && words > 4200);
+
+    if (shouldSubdivideOversized) {
+      // Find original lines with page numbers belonging to [seg.startPage..seg.endPage] matching this segment's text lines
+      const segLineItems = allLines.filter(
+        (li) => li.pageNumber >= seg.startPage && li.pageNumber <= seg.endPage
+      );
+      const linePageLookup = new Map<string, number[]>();
+      for (const li of segLineItems) {
+        const arr = linePageLookup.get(li.line) || [];
+        arr.push(li.pageNumber);
+        linePageLookup.set(li.line, arr);
+      }
+
+      const segLines = seg.text.split("\n");
+      const subChunks: RawSegment[] = [];
+      let bucketLines: { text: string; page: number }[] = [];
+      let bucketTitle = seg.title;
+      let partIdx = 1;
+      let lastPage = seg.startPage;
+
+      const pushBucket = () => {
+        if (bucketLines.length === 0) return;
+        const startP = bucketLines[0].page;
+        const endP = bucketLines[bucketLines.length - 1].page;
+        const bucketMedia = Array.from(
+          new Set(
+            Array.from({ length: Math.max(1, endP - startP + 1) }, (_, offset) => startP + offset)
+              .flatMap((pNum) => pageMediaByNumber.get(pNum) || [])
+          )
+        );
+        const isGenericParent = isGenericStrandBucket || seg.title === seg.strandTitle;
+        const chunkTitle =
+          partIdx === 1
+            ? bucketTitle
+            : bucketTitle.length >= 10
+            ? bucketTitle
+            : isGenericParent
+            ? bucketTitle
+            : `${seg.title}: ${bucketTitle}`;
+        subChunks.push({
+          ...seg,
+          subStrandCode: partIdx === 1 && !isGenericParent ? `${seg.subStrandCode}.1` : `${seg.strandCode.split(".")[0]}.${partIdx}`,
+          title: chunkTitle,
+          startPage: startP,
+          endPage: endP,
+          text: bucketLines.map((b) => b.text).join("\n").trim(),
+          mediaIds: bucketMedia.length > 0 ? bucketMedia : seg.mediaIds,
+        });
+      };
+
+      for (const l of segLines) {
+        const trimmed = l.trim();
+        const pagesForLine = linePageLookup.get(trimmed);
+        if (pagesForLine && pagesForLine.length > 0) {
+          const candidatePage = pagesForLine.find((p) => p >= lastPage) ?? pagesForLine[0];
+          lastPage = candidatePage;
+        }
+        const numHeading = trimmed.match(/^(?:#{2,3}\s*)?(\d{1,2})\.\s+([A-Z][A-Za-z0-9\s,&()'/-]{3,80})$/);
+        const currentBucketText = bucketLines.map((b) => b.text).join("\n");
+        if (numHeading && countWords(currentBucketText) >= 1500) {
+          pushBucket();
+          partIdx++;
+          bucketTitle = numHeading[2].trim();
+          bucketLines = [{ text: l, page: lastPage }];
+        } else {
+          bucketLines.push({ text: l, page: lastPage });
+        }
+      }
+      pushBucket();
+      refinedSegments.push(...subChunks);
+    } else {
+      refinedSegments.push(seg);
+    }
+  }
+
+  // Fallback if entire file produced zero lessons
+  const finalSegments =
+    refinedSegments.length > 0
+      ? refinedSegments
+      : [
+          {
+            strandCode: "1.0",
+            strandTitle: subject,
+            subStrandCode: "1.1",
+            title: `${level} ${subject} Complete Notes`,
+            startPage: pages[0]?.pageNumber || 1,
+            endPage: pages[pages.length - 1]?.pageNumber || 1,
+            text: pages.map((p) => p.text).join("\n\n"),
+            mediaIds: Array.from(new Set(pages.flatMap((p) => p.mediaIds))),
+            isFrontMatter: false,
+          },
+        ];
+
+  const usedSlugs = new Set<string>();
+
+  const preliminaryUnits: StoredLessonUnit[] = finalSegments.map((seg, idx) => {
+    const isFront = Boolean(
+      seg.isFrontMatter || /^(Introduction & Overview|Table of Contents|How to Use)/i.test(seg.title)
+    );
+    const canonicalStrand = normalizeCanonicalStrand(seg.strandCode, seg.strandTitle);
+    const cleanUnitTitle = isFront
+      ? seg.title
+      : normalizeSubStrandTitle(seg.subStrandCode, seg.title);
+
+    let slug = buildCurriculumUnitSlug({
+      grade: level,
+      subject,
+      subStrandCode: seg.subStrandCode,
+      title: cleanUnitTitle,
+      isFrontMatter: isFront,
+    });
+    if (usedSlugs.has(slug)) {
+      slug = `${slug}-${idx + 1}`;
+    }
+    usedSlugs.add(slug);
+
+    const rangePrefix = pages[0]?.locationLabel.startsWith("Slide")
+      ? "Slides"
+      : pages[0]?.locationLabel.startsWith("Sheet")
+      ? "Sheet"
+      : "Pages";
+
+    return {
+      id: `unit_${idx + 1}_${crypto.randomBytes(3).toString("hex")}`,
+      index: idx,
+      strandCode: canonicalStrand.strandCode,
+      strandTitle: canonicalStrand.strandTitle,
+      canonicalStrandTitle: canonicalStrand.canonicalLabel,
+      subStrandCode: seg.subStrandCode,
+      title: cleanUnitTitle,
+      slug,
+      menuOrder: computeSequentialMenuOrder(seg.subStrandCode, idx, isFront),
+      sourceRange:
+        seg.startPage === seg.endPage
+          ? `${rangePrefix === "Pages" ? "Page" : rangePrefix} ${seg.startPage}`
+          : `${rangePrefix} ${seg.startPage}–${seg.endPage}`,
+      sourceCharCount: seg.text.length,
+      sourceWordCount: countWords(seg.text),
+      estimatedInputTokens: estimateTokens(seg.text),
+      rawText: seg.text.trim(),
+      mediaIds: seg.mediaIds,
+      selected: !isFront,
+      isFrontMatter: isFront,
+    };
+  });
+
+  return recomputeUnitChain(preliminaryUnits);
+}
+
+export function recomputeUnitChain(units: StoredLessonUnit[]): StoredLessonUnit[] {
+  const activeIndices = units
+    .map((u, idx) => (u.selected ? idx : -1))
+    .filter((idx) => idx !== -1);
+
+  return units.map((u, idx) => {
+    const activePos = activeIndices.indexOf(idx);
+    if (activePos === -1) {
+      return { ...u, index: idx, prevUnit: null, nextUnit: null };
+    }
+    const prevIdx = activePos > 0 ? activeIndices[activePos - 1] : -1;
+    const nextIdx = activePos < activeIndices.length - 1 ? activeIndices[activePos + 1] : -1;
+
+    return {
+      ...u,
+      index: idx,
+      prevUnit:
+        prevIdx !== -1
+          ? {
+              code: units[prevIdx].subStrandCode,
+              title: units[prevIdx].title,
+              slug: units[prevIdx].slug,
+            }
+          : null,
+      nextUnit:
+        nextIdx !== -1
+          ? {
+              code: units[nextIdx].subStrandCode,
+              title: units[nextIdx].title,
+              slug: units[nextIdx].slug,
+            }
+          : null,
+    };
+  });
+}
+
+export function combineSourceRanges(firstRange: string, secondRange: string): string {
+  const r1 = String(firstRange || "").trim();
+  const r2 = String(secondRange || "").trim();
+  if (!r1) return r2;
+  if (!r2) return r1;
+
+  const isSlides = /\bSlide/i.test(r1) || /\bSlide/i.test(r2);
+  const isSheets = /\bSheet/i.test(r1) || /\bSheet/i.test(r2);
+  const pluralPrefix = isSlides ? "Slides" : isSheets ? "Sheets" : "Pages";
+  const singularPrefix = isSlides ? "Slide" : isSheets ? "Sheet" : "Page";
+
+  const startMatch = r1.match(/(\d+)/);
+  const endMatch = r2.match(/(\d+)\s*$/);
+  if (startMatch && endMatch) {
+    const startNum = Number(startMatch[1]);
+    const endNum = Number(endMatch[1]);
+    const lo = Math.min(startNum, endNum);
+    const hi = Math.max(startNum, endNum);
+    return lo === hi ? `${singularPrefix} ${lo}` : `${pluralPrefix} ${lo}–${hi}`;
+  }
+  return r1 === r2 ? r1 : `${r1.split("–")[0]}–${r2.split("–").pop()}`;
+}
+
+function mergeUnitPair(
+  primary: StoredLessonUnit,
+  secondary: StoredLessonUnit,
+  secondaryPosition: "after" | "before"
+): StoredLessonUnit {
+  const headingLine = secondary.subStrandCode
+    ? `${secondary.subStrandCode} ${secondary.title}`.trim()
+    : secondary.title;
+  const trimmedSecondary = secondary.rawText.trim();
+  const hasHeadingAtTop =
+    headingLine &&
+    trimmedSecondary.slice(0, headingLine.length + 24).toLowerCase().includes(secondary.title.toLowerCase());
+  const secondaryBlock = hasHeadingAtTop
+    ? trimmedSecondary
+    : `### ${headingLine}\n${trimmedSecondary}`;
+
+  const mergedText =
+    secondaryPosition === "after"
+      ? `${primary.rawText.trim()}\n\n${secondaryBlock}`.trim()
+      : `${secondaryBlock}\n\n${primary.rawText.trim()}`.trim();
+
+  const mergedMedia =
+    secondaryPosition === "after"
+      ? Array.from(new Set([...primary.mediaIds, ...secondary.mediaIds]))
+      : Array.from(new Set([...secondary.mediaIds, ...primary.mediaIds]));
+
+  const mergedRange =
+    secondaryPosition === "after"
+      ? combineSourceRanges(primary.sourceRange, secondary.sourceRange)
+      : combineSourceRanges(secondary.sourceRange, primary.sourceRange);
+
+  return {
+    ...primary,
+    rawText: mergedText,
+    mediaIds: mergedMedia,
+    sourceRange: mergedRange,
+    sourceCharCount: mergedText.length,
+    sourceWordCount: countWords(mergedText),
+    estimatedInputTokens: estimateTokens(mergedText),
+  };
+}
+
+/**
+ * Merges ultra-short non-front-matter sub-strands (< minWords source words, default 280)
+ * into an adjacent preceding or following sub-strand (preferring same major strand first)
+ * so every published post has rich source depth (~600+ enriched words) without thin-content sections.
+ */
+export function autoMergeShortUnits(
+  units: StoredLessonUnit[],
+  minWords = 280
+): { units: StoredLessonUnit[]; mergedCount: number } {
+  const threshold = Math.max(80, Math.min(800, Math.round(minWords || 280)));
+  const working = units.map((u) => ({ ...u }));
+  let mergedCount = 0;
+
+  let madeProgress = true;
+  while (madeProgress) {
+    madeProgress = false;
+    const lessonIndices = working
+      .map((u, idx) => (!u.isFrontMatter ? idx : -1))
+      .filter((idx) => idx !== -1);
+
+    if (lessonIndices.length <= 1) break;
+
+    for (let pos = 0; pos < lessonIndices.length; pos++) {
+      const idx = lessonIndices[pos];
+      const current = working[idx];
+      if (current.sourceWordCount >= threshold) continue;
+
+      const prevIdx = pos > 0 ? lessonIndices[pos - 1] : -1;
+      const nextIdx = pos < lessonIndices.length - 1 ? lessonIndices[pos + 1] : -1;
+      const prev = prevIdx !== -1 ? working[prevIdx] : null;
+      const next = nextIdx !== -1 ? working[nextIdx] : null;
+
+      if (!prev && !next) continue;
+
+      // Prefer merging into same-strand neighbor first:
+      // - Preceding same-strand unit if available (recap / trailing sub-section)
+      // - Following same-strand unit if current is a short lead-in/intro section
+      // - Otherwise fallback to preceding unit, then following unit
+      const sameStrandPrev = Boolean(prev && prev.strandCode === current.strandCode);
+      const sameStrandNext = Boolean(next && next.strandCode === current.strandCode);
+
+      let targetDirection: "prev" | "next";
+      if (sameStrandPrev) {
+        targetDirection = "prev";
+      } else if (sameStrandNext) {
+        targetDirection = "next";
+      } else if (prev) {
+        targetDirection = "prev";
+      } else {
+        targetDirection = "next";
+      }
+
+      if (targetDirection === "prev" && prevIdx !== -1) {
+        working[prevIdx] = mergeUnitPair(working[prevIdx], current, "after");
+        working.splice(idx, 1);
+      } else if (nextIdx !== -1) {
+        working[nextIdx] = mergeUnitPair(working[nextIdx], current, "before");
+        working.splice(idx, 1);
+      }
+
+      mergedCount++;
+      madeProgress = true;
+      break;
+    }
+  }
+
+  return {
+    units: recomputeUnitChain(working),
+    mergedCount,
+  };
+}
+
+export async function extractDocumentSession(params: {
+  userId: string;
+  fileName: string;
+  fileBuffer: Buffer;
+  levelOverride?: string;
+  subjectOverride?: string;
+  resourceTypeOverride?: string;
+  schoolLevelOverride?: string;
+  splitMode?: NotesSplitMode;
+  autoMergeShortUnits?: boolean;
+  autoMergeMinWords?: number;
+}): Promise<NotesExtractionSession> {
+  ensureDirs();
+  const {
+    userId,
+    fileName,
+    fileBuffer,
+    levelOverride,
+    subjectOverride,
+    resourceTypeOverride,
+    schoolLevelOverride,
+    splitMode = "sub_strands",
+    autoMergeShortUnits: shouldAutoMerge = false,
+    autoMergeMinWords = 280,
+  } = params;
+  const fileType = detectFileType(fileName);
+  const sessionId = `ns_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+
+  let extracted: {
+    pages: RawExtractedPage[];
+    media: NotesMediaItem[];
+    strippedWatermarksCount: number;
+    filteredWatermarkImagesCount: number;
+  };
+
+  if (fileType === "pdf") {
+    extracted = await extractPdfDocument(fileBuffer, sessionId);
+  } else if (fileType === "docx") {
+    extracted = await extractDocxDocument(fileBuffer, sessionId);
+  } else if (fileType === "pptx") {
+    extracted = await extractPptxDocument(fileBuffer, sessionId);
+  } else {
+    extracted = await extractSpreadsheetDocument(fileBuffer, sessionId, fileType);
+  }
+
+  const openingText = extracted.pages.slice(0, 3).map((p) => p.text).join("\n");
+  const inferred = inferLevelAndSubject(fileName, openingText);
+  const level = normalizeGradeLabel((levelOverride || "").trim() || inferred.level);
+  const subject = (subjectOverride || "").trim() || inferred.subject;
+  const hierarchy = buildDefaultHierarchy({
+    level,
+    subject,
+    fileName,
+    fileType,
+    resourceType: resourceTypeOverride,
+    schoolLevel: schoolLevelOverride,
+  });
+
+  let units = buildSegmentedUnits({
+    pages: extracted.pages,
+    level,
+    subject,
+    splitMode,
+  });
+
+  if (shouldAutoMerge) {
+    units = autoMergeShortUnits(units, autoMergeMinWords).units;
+  }
+
+  const now = Date.now();
+  const session: StoredNotesSession = {
+    id: sessionId,
+    userId,
+    fileName,
+    fileType,
+    fileSizeBytes: fileBuffer.length,
+    pageOrSlideCount: extracted.pages.length,
+    level,
+    subject,
+    hierarchy,
+    splitMode,
+    strippedWatermarksCount: extracted.strippedWatermarksCount,
+    filteredWatermarkImagesCount: extracted.filteredWatermarkImagesCount,
+    units,
+    media: extracted.media,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  saveStoredSession(session);
+  return toPublicSession(session);
+}
+
+export function updateSessionUnitsConfig(
+  sessionId: string,
+  userId: string,
+  updates: {
+    level?: string;
+    subject?: string;
+    hierarchy?: Partial<NotesCurriculumHierarchy>;
+    units?: {
+      id: string;
+      title?: string;
+      slug?: string;
+      strandTitle?: string;
+      selected?: boolean;
+      menuOrder?: number;
+    }[];
+    mergeUnitIdWithPrevious?: string;
+    autoMergeMinWords?: number;
+  },
+  isSuperAdmin = false
+): NotesExtractionSession | null {
+  const session = loadStoredSession(sessionId);
+  if (!session) return null;
+  if (!isSuperAdmin && session.userId !== userId) {
+    throw new Error("Forbidden");
+  }
+
+  if (typeof updates.level === "string" && updates.level.trim()) {
+    session.level = normalizeGradeLabel(updates.level.trim());
+  }
+  if (typeof updates.subject === "string" && updates.subject.trim()) {
+    session.subject = updates.subject.trim();
+  }
+
+  const currentHierarchy =
+    session.hierarchy ||
+    buildDefaultHierarchy({
+      level: session.level,
+      subject: session.subject,
+      fileName: session.fileName,
+      fileType: session.fileType,
+    });
+
+  if (updates.hierarchy) {
+    const nextGrade = updates.hierarchy.grade?.trim()
+      ? normalizeGradeLabel(updates.hierarchy.grade.trim())
+      : updates.level?.trim()
+      ? normalizeGradeLabel(updates.level.trim())
+      : currentHierarchy.grade;
+    const nextSubject = updates.hierarchy.subject?.trim()
+      ? updates.hierarchy.subject.trim()
+      : updates.subject?.trim()
+      ? updates.subject.trim()
+      : currentHierarchy.subject;
+    const nextSchoolLevel = updates.hierarchy.schoolLevel?.trim()
+      ? updates.hierarchy.schoolLevel.trim()
+      : updates.hierarchy.grade?.trim() || updates.level?.trim()
+      ? inferSchoolLevelFromGrade(nextGrade)
+      : currentHierarchy.schoolLevel;
+
+    session.hierarchy = {
+      resourceType: updates.hierarchy.resourceType?.trim() || currentHierarchy.resourceType,
+      schoolLevel: nextSchoolLevel,
+      grade: nextGrade,
+      subject: nextSubject,
+    };
+    session.level = nextGrade;
+    session.subject = nextSubject;
+  } else {
+    session.hierarchy = {
+      ...currentHierarchy,
+      grade: session.level,
+      subject: session.subject,
+    };
+  }
+
+  if (Array.isArray(updates.units)) {
+    const map = new Map(updates.units.map((u) => [u.id, u]));
+    session.units = session.units.map((unit) => {
+      const patch = map.get(unit.id);
+      if (!patch) return unit;
+      const nextStrandTitle =
+        typeof patch.strandTitle === "string" && patch.strandTitle.trim()
+          ? patch.strandTitle.trim()
+          : unit.strandTitle;
+      const canonicalStrand = normalizeCanonicalStrand(unit.strandCode, nextStrandTitle);
+      return {
+        ...unit,
+        title: typeof patch.title === "string" && patch.title.trim() ? patch.title.trim() : unit.title,
+        slug:
+          typeof patch.slug === "string" && patch.slug.trim()
+            ? slugifyCurriculumText(patch.slug.trim(), 90)
+            : unit.slug,
+        strandTitle: canonicalStrand.strandTitle,
+        canonicalStrandTitle: canonicalStrand.canonicalLabel,
+        menuOrder:
+          typeof patch.menuOrder === "number" && Number.isFinite(patch.menuOrder)
+            ? Math.max(0, Math.round(patch.menuOrder))
+            : unit.menuOrder ?? computeSequentialMenuOrder(unit.subStrandCode, unit.index, unit.isFrontMatter),
+        selected: typeof patch.selected === "boolean" ? patch.selected : unit.selected,
+      };
+    });
+  }
+
+  if (updates.mergeUnitIdWithPrevious) {
+    const idx = session.units.findIndex((u) => u.id === updates.mergeUnitIdWithPrevious);
+    if (idx > 0) {
+      session.units[idx - 1] = mergeUnitPair(session.units[idx - 1], session.units[idx], "after");
+      session.units.splice(idx, 1);
+    }
+  }
+
+  if (typeof updates.autoMergeMinWords === "number" && Number.isFinite(updates.autoMergeMinWords)) {
+    session.units = autoMergeShortUnits(session.units, updates.autoMergeMinWords).units;
+  }
+
+  session.units = recomputeUnitChain(session.units);
+  session.updatedAt = Date.now();
+  saveStoredSession(session);
+  return toPublicSession(session);
+}

@@ -111,6 +111,35 @@ export interface ArticleVersion {
   publisherId?: string | null;
   publisherName?: string | null;
   articleMarkdown?: string | null;
+  liveAudit?: LiveContentAuditResult;
+}
+
+export interface LiveAuditWebSource {
+  title: string;
+  url: string;
+  domain: string;
+}
+
+export interface LiveAuditInternalMatch {
+  draftId: string;
+  title: string;
+  similarityPct: number;
+  status?: string;
+}
+
+export interface LiveContentAuditResult {
+  auditedAt: number;
+  mode: "live_web" | "ai_only";
+  webUniquenessScore: number;
+  webOverlapPct: number;
+  internalOverlapPct: number;
+  seoScore: number;
+  aiSearchScore: number;
+  report: string;
+  matchedPhrases: string[];
+  competitorGaps: string[];
+  webSources: LiveAuditWebSource[];
+  internalMatches: LiveAuditInternalMatch[];
 }
 
 export interface ResourceData {
@@ -160,9 +189,15 @@ export interface ArticleDraft {
   uploadedImages: UploadedImageMetadata[];
   createdAt: number;
   bulkJobId?: string;
-  generationSource?: "single" | "bulk_background" | "bulk_foreground" | "gap_analysis" | "resource";
+  generationSource?: "single" | "bulk_background" | "bulk_foreground" | "gap_analysis" | "resource" | "notes_pipeline";
   sourceGapReportId?: string;
   sourceTopic?: string;
+  notesJobId?: string;
+  notesSessionId?: string;
+  notesUnitSlug?: string;
+  notesDestination?: NotesPublishDestinationConfig;
+  notesHierarchy?: NotesCurriculumHierarchy;
+  notesMenuOrder?: number;
 }
 
 export interface ImageSuggestion {
@@ -467,4 +502,195 @@ export interface SecurityPinStatus {
   requireForCriticalSettings: boolean;
   updatedAt?: number;
 }
+
+export type NotesFileType = "pdf" | "docx" | "xlsx" | "csv" | "pptx";
+export type NotesSplitMode = "sub_strands" | "strands" | "compact_sections";
+export type NotesPublishDestinationType = "docs" | "posts" | "pages" | "custom";
+
+export type NotesResourceType =
+  | "Study Notes"
+  | "Schemes of Work"
+  | "Lesson Plans"
+  | "Curriculum Design"
+  | "Exams"
+  | "Power Point Notes"
+  | "Circulars";
+
+export type NotesSchoolLevel =
+  | "Pre-Primary (PP0-PP2)"
+  | "Lower Primary (Grade 1-3)"
+  | "Upper Primary (Grade 4-6)"
+  | "Junior School (Grade 7-9)"
+  | "Senior School (Grade 10-12)";
+
+export interface NotesCurriculumHierarchy {
+  resourceType: string;
+  schoolLevel: string;
+  grade: string;
+  subject: string;
+}
+
+export interface NotesPublishDestinationConfig {
+  type: NotesPublishDestinationType;
+  docsBaseSlug?: string; // Default "study-notes" for BetterDocs docs
+  parentPageId?: number | null; // Optional WP parent page ID for Pages
+  parentPageSlug?: string; // Optional parent slug for predicted Page URLs
+  createParentPagePerSeries?: boolean; // Auto-create Grade+Subject parent page when publishing Pages without explicit parentPageId
+  customPostType?: string; // REST base slug or path for custom CPT
+  customCategoryTaxonomy?: string; // Optional category REST taxonomy slug for custom CPT
+  customTagTaxonomy?: string; // Optional tag REST taxonomy slug for custom CPT
+  sequentialMenuOrder?: boolean; // Assign sequential menu_order (0, 10000, 10200, ...)
+}
+
+export interface NotesMediaItem {
+  mediaId: string;
+  originalFileName: string;
+  seoFileName: string;
+  url: string;
+  wpMediaUrl?: string;
+  wpMediaId?: number;
+  sourceLocation: string;
+  sourcePage?: number;
+  width: number;
+  height: number;
+  altText?: string;
+  caption?: string;
+  contextSnippet: string;
+  isFeaturedCandidate?: boolean;
+}
+
+export interface NotesUnitRef {
+  code: string;
+  title: string;
+  slug: string;
+}
+
+export interface NotesLessonUnit {
+  id: string;
+  index: number;
+  strandCode: string;
+  strandTitle: string;
+  canonicalStrandTitle?: string;
+  subStrandCode: string;
+  title: string;
+  slug: string;
+  menuOrder?: number;
+  sourceRange: string;
+  sourceCharCount: number;
+  sourceWordCount: number;
+  estimatedInputTokens: number;
+  rawTextPreview?: string;
+  mediaIds: string[];
+  selected: boolean;
+  isFrontMatter?: boolean;
+  prevUnit?: NotesUnitRef | null;
+  nextUnit?: NotesUnitRef | null;
+}
+
+export interface NotesExtractionSession {
+  id: string;
+  userId: string;
+  fileName: string;
+  fileType: NotesFileType;
+  fileSizeBytes: number;
+  pageOrSlideCount: number;
+  level: string;
+  subject: string;
+  hierarchy?: NotesCurriculumHierarchy;
+  splitMode: NotesSplitMode;
+  strippedWatermarksCount: number;
+  filteredWatermarkImagesCount: number;
+  units: NotesLessonUnit[];
+  media: NotesMediaItem[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface NotesMediaPlacement {
+  mediaId: string;
+  seoFileName: string;
+  altText: string;
+  caption: string;
+  url: string;
+  wpMediaUrl?: string;
+  isFeatured?: boolean;
+}
+
+export interface NotesGenerationUnitResult {
+  unitId: string;
+  index: number;
+  strandCode: string;
+  strandTitle: string;
+  canonicalStrandTitle?: string;
+  subStrandCode: string;
+  title: string;
+  slug: string;
+  menuOrder?: number;
+  hierarchyChain?: string[];
+  destinationType?: NotesPublishDestinationType;
+  wpPostEndpoint?: string;
+  status: "pending" | "processing" | "done" | "error" | "skipped";
+  error?: string;
+  syncedDraftId?: string;
+  wpSiteId?: string;
+  wpSiteUrl?: string;
+  wpPostId?: string;
+  publishedUrl?: string;
+  wordCount?: number;
+  sourceWordCount?: number;
+  promptTokens?: number;
+  candidatesTokens?: number;
+  mediaCount?: number;
+  seoScore?: number;
+  primaryCategory?: string;
+  secondaryCategories?: string[];
+  tags?: string[];
+  seoKeywords?: string[];
+  seoTitle?: string;
+  metaDescription?: string;
+  excerpt?: string;
+  contentHtml?: string;
+  featuredImageUrl?: string | null;
+  faqs?: FaqItem[];
+  mediaPlacements?: NotesMediaPlacement[];
+  internalLinksUsed?: string[];
+  flaggedNotes?: string[];
+  scores?: {
+    seo: number;
+    plagiarism: number;
+    aiSearch: number;
+  };
+  completedAt?: number;
+}
+
+export interface NotesGenerationJob {
+  id: string;
+  sessionId: string;
+  userId: string;
+  fileName: string;
+  level: string;
+  subject: string;
+  hierarchy?: NotesCurriculumHierarchy;
+  destination?: NotesPublishDestinationConfig;
+  siteName: string;
+  targetSiteId?: string;
+  urlBasePrefix: string;
+  publishMode: "draft" | "publish";
+  publisherId?: string;
+  publisherName?: string;
+  personaId?: string;
+  modelMode: "balanced" | "quality" | "cost";
+  status: "pending" | "processing" | "completed" | "failed" | "cancelled";
+  progress: number;
+  currentUnitIndex: number;
+  totalPromptTokens: number;
+  totalCandidatesTokens: number;
+  estimatedCost: number;
+  results: NotesGenerationUnitResult[];
+  createdAt: number;
+  updatedAt: number;
+  completedAt?: number;
+  error?: string;
+}
+
 

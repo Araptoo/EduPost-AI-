@@ -19,6 +19,7 @@ import {
   Activity,
   Download,
   Upload,
+  BookOpen,
   HelpCircle,
   Sparkles,
   AlertCircle
@@ -58,6 +59,7 @@ import ActivityLogView from "./components/ActivityLogView";
 import ApiUsageView from "./components/ApiUsageView";
 import PersonaManagement from "./components/PersonaManagement";
 import BulkGenerator from "./components/BulkGenerator";
+import NotesToPosts from "./components/NotesToPosts";
 import { resolvePublisherById, resolveWpAuthorId, savePublishers } from "./lib/publishers";
 import ResourceGenerator from "./components/ResourceGenerator";
 import StandaloneBranding from "./components/StandaloneBranding";
@@ -75,6 +77,7 @@ import PWAInstallButton from "./components/PWAInstallButton";
 import OfflineIndicator from "./components/OfflineIndicator";
 import { SecurityPinProvider } from "./context/SecurityPinContext";
 import { syncBackgroundJobsToDrafts } from "./lib/backgroundBulkSync";
+import { syncNotesJobsToDrafts } from "./lib/notesSync";
 
 // Helper to remove undefined values before saving to Firestore
 const sanitizeForFirestore = (obj: any): any => {
@@ -99,7 +102,7 @@ export default function App() {
   const [appUser, setAppUser] = useState<AppUser | null>(null);
   const [isAuthReady, setIsAuthReady] = useState(false);
   const [activeTab, setActiveTab] = useState<
-    "dashboard" | "settings" | "editor" | "calendar" | "competitors" | "team" | "analytics" | "activity" | "usage" | "personas" | "bulk" | "branding" | "resources" | "help"
+    "dashboard" | "settings" | "editor" | "calendar" | "competitors" | "team" | "analytics" | "activity" | "usage" | "personas" | "bulk" | "notes" | "branding" | "resources" | "help"
   >("dashboard");
   const [drafts, setDrafts] = useState<ArticleDraft[]>([]);
   const [personas, setPersonas] = useState<Persona[]>([]);
@@ -120,6 +123,7 @@ export default function App() {
   const isSyncingBgRef = useRef(false);
   const isCheckingScheduleRef = useRef(false);
   const [activeBgJobsCount, setActiveBgJobsCount] = useState(0);
+  const [activeNotesJobsCount, setActiveNotesJobsCount] = useState(0);
 
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
@@ -179,12 +183,17 @@ export default function App() {
 
   // Auth Listener
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
+    let unsubscribeUser: (() => void) | null = null;
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      if (unsubscribeUser) {
+        unsubscribeUser();
+        unsubscribeUser = null;
+      }
       setUser(currentUser);
       if (currentUser) {
         // Sync App User Role with onSnapshot for real-time updates
         const userDoc = doc(db, "users", currentUser.uid);
-        const unsubscribeUser = onSnapshot(userDoc, async (uSnap) => {
+        unsubscribeUser = onSnapshot(userDoc, async (uSnap) => {
           if (uSnap.exists()) {
             setAppUser(uSnap.data() as AppUser);
           } else {
@@ -209,14 +218,21 @@ export default function App() {
           handleFirestoreError(error, OperationType.GET, "user_sync");
           setIsAuthReady(true);
         });
-        return () => unsubscribeUser();
       } else {
         setAppUser(null);
         setIsAuthReady(true);
       }
     });
-    return () => unsubscribe();
+    return () => {
+      if (unsubscribeUser) {
+        unsubscribeUser();
+        unsubscribeUser = null;
+      }
+      unsubscribe();
+    };
   }, []);
+
+  const appUserAllowedSitesKey = (appUser?.allowedSiteIds || []).join(",");
 
   // Data Sync
   useEffect(() => {
@@ -305,7 +321,7 @@ export default function App() {
       unsubscribePersonas();
       unsubscribeDrafts();
     };
-  }, [user, appUser]);
+  }, [user?.uid, appUser?.role, appUserAllowedSitesKey]);
 
   // Periodically sync server-side background bulk jobs into Drafts & Gap Reports
   useEffect(() => {
@@ -333,6 +349,26 @@ export default function App() {
           (j) => j.status === "pending" || j.status === "processing"
         ).length;
         setActiveBgJobsCount(activeCount);
+
+        const notesResult = await syncNotesJobsToDrafts({
+          userId: user.uid,
+          isSuperAdmin: appUser.role === "superadmin",
+          currentDrafts: draftsRef.current,
+          onMergeDrafts: (changedDrafts) => {
+            if (changedDrafts.length === 0) return;
+            setDrafts((prev) => {
+              const map = new Map<string, ArticleDraft>(prev.map((d) => [d.id, d]));
+              for (const d of changedDrafts) map.set(d.id, d);
+              const merged = Array.from(map.values());
+              saveDraftsLocally(user.uid, merged);
+              return merged;
+            });
+          },
+        });
+        const activeNotesCount = (notesResult.jobs || []).filter(
+          (j) => j.status === "pending" || j.status === "processing"
+        ).length;
+        setActiveNotesJobsCount(activeNotesCount);
       } catch (err) {
         console.warn("Background bulk sync tick failed:", err);
       } finally {
@@ -732,6 +768,7 @@ export default function App() {
             { id: "dashboard", icon: LayoutDashboard, label: "Dashboard" },
             { id: "editor", icon: PenTool, label: "Article Editor" },
             { id: "bulk", icon: Upload, label: "Bulk Generator" },
+            { id: "notes", icon: BookOpen, label: "Notes to Posts" },
             { id: "branding", icon: Sparkles, label: "Image Branding" },
             { id: "resources", icon: Download, label: "Resource Hub" },
             { id: "calendar", icon: Calendar, label: "Schedule" },
@@ -759,6 +796,11 @@ export default function App() {
               {item.id === "bulk" && activeBgJobsCount > 0 && (
                 <span className="px-1.5 py-0.5 rounded-full bg-emerald-400 text-slate-950 text-[10px] font-black tabular-nums">
                   {activeBgJobsCount}
+                </span>
+              )}
+              {item.id === "notes" && activeNotesJobsCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-emerald-400 text-slate-950 text-[10px] font-black tabular-nums">
+                  {activeNotesJobsCount}
                 </span>
               )}
               {activeTab === item.id && (
@@ -952,6 +994,17 @@ export default function App() {
             onSaveSettings={saveSettings}
             prefillPayload={pendingBulkPrefill}
             onConsumePrefill={() => setPendingBulkPrefill(null)}
+            onOpenDraft={handleEditDraft}
+          />
+        )}
+        {activeTab === "notes" && (
+          <NotesToPosts
+            isSuperAdmin={isSuperAdmin}
+            optimization={settings.apiOptimizationSettings}
+            personas={personas}
+            drafts={drafts}
+            setDrafts={setDrafts}
+            settings={settings}
             onOpenDraft={handleEditDraft}
           />
         )}

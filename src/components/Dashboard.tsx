@@ -1342,10 +1342,27 @@ export default function Dashboard({
                     if (!activeVersion) return null;
                     
                     const publishedSites = (draft.versions || [])
-                      .filter(v => v && v.status === "published" && v.targetSiteId)
+                      .filter(v => v && v.status === "published" && (v.targetSiteId || v.publishedUrl))
                       .map(v => {
                         const site = sites.find(s => s.id === v.targetSiteId);
-                        return site?.name || site?.wpUrl?.replace(/^https?:\/\//, '').replace(/\/$/, '') || "Unknown Site";
+                        let liveHost = "";
+                        let siteHost = "";
+                        try {
+                          if (v.publishedUrl) liveHost = new URL(v.publishedUrl).hostname.replace(/^www\./i, "");
+                        } catch {}
+                        try {
+                          if (site?.wpUrl) {
+                            const normalized = /^https?:\/\//i.test(site.wpUrl) ? site.wpUrl : `https://${site.wpUrl}`;
+                            siteHost = new URL(normalized).hostname.replace(/^www\./i, "");
+                          }
+                        } catch {}
+                        if (liveHost && siteHost && liveHost.toLowerCase() !== siteHost.toLowerCase()) {
+                          return liveHost;
+                        }
+                        if (liveHost) {
+                          return liveHost;
+                        }
+                        return site?.name || siteHost || "Unknown Site";
                       });
                     const uniquePublishedSites = Array.from(new Set(publishedSites));
 

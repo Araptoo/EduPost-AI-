@@ -7,6 +7,7 @@ import {
   CompetitorGapReport,
 } from "../types";
 import { countWordsFromHtml } from "./articlePresets";
+import { normalizeContentScores } from "./editorialConfig";
 import { saveDraftsLocally } from "./storage";
 
 export async function fetchBackgroundBulkJobs(
@@ -207,7 +208,7 @@ export async function syncBackgroundJobsToDrafts(params: {
             seoKeywords: art.seoKeywords || [],
             tags: art.tags || [],
             categories: art.categories || [],
-            scores: art.scores || { seo: 92, plagiarism: 99, aiSearch: 94 },
+            scores: normalizeContentScores(art.scores),
             featuredImageUrl: null,
             createdAt: now,
             status: "draft",

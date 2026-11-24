@@ -8,6 +8,7 @@ import {
   formatCurrentDateKenyan,
   mapPurposeToEditorialPostType,
   markdownToWpHtml,
+  normalizeContentScores,
 } from "./editorialConfig";
 import {
   appendPublisherFooterToMarkdown,
@@ -76,7 +77,7 @@ export function safeParseJson<T = any>(rawText: string | undefined | null, conte
   }
 }
 
-export async function callGeminiApi(params: any, optimization?: ApiOptimizationSettings): Promise<{ text: string; usage: any; candidates?: any[] }> {
+export async function callGeminiApi(params: any, optimization?: ApiOptimizationSettings): Promise<{ text: string; usage: any; candidates?: any[]; groundingMetadata?: any }> {
   // Map Gemini specific params to unified params if necessary
   // For backward compatibility, we ensure optimization is passed
   const opt = optimization || { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 };
@@ -90,7 +91,8 @@ export async function callGeminiApi(params: any, optimization?: ApiOptimizationS
 
   return {
     ...result,
-    candidates: result.candidates || []
+    candidates: result.candidates || [],
+    groundingMetadata: result.groundingMetadata || null,
   };
 }
 
@@ -224,9 +226,7 @@ function normalizeEditorialArticleResult(
     tags: Array.isArray(raw?.tags) && raw.tags.length > 0 ? raw.tags : seoKeywords.slice(0, 5),
     categories: Array.isArray(raw?.categories) && raw.categories.length > 0 ? raw.categories : ["Education News"],
     imageSuggestions,
-    scores: raw?.scores && typeof raw.scores.seo === "number"
-      ? raw.scores
-      : { seo: 92, plagiarism: 99, aiSearch: 94 },
+    scores: normalizeContentScores(raw?.scores),
     socialMediaSnippets: Array.isArray(raw?.socialMediaSnippets) ? raw.socialMediaSnippets : [],
   };
 }
@@ -340,10 +340,14 @@ export async function generateArticleVariation(originalArticle: { title: string;
           categories: { type: Type.ARRAY, items: { type: Type.STRING } },
           scores: {
             type: Type.OBJECT,
+            description: "Content quality scores from 0 to 100 where higher is better.",
             properties: {
-              seo: { type: Type.NUMBER },
-              plagiarism: { type: Type.NUMBER },
-              aiSearch: { type: Type.NUMBER },
+              seo: { type: Type.NUMBER, description: "SEO score from 0 to 100." },
+              plagiarism: {
+                type: Type.NUMBER,
+                description: "Uniqueness/originality % from 0 to 100 (95-100 = highly unique). Never return 0 for original text.",
+              },
+              aiSearch: { type: Type.NUMBER, description: "AI Search readiness score from 0 to 100." },
             },
             required: ["seo", "plagiarism", "aiSearch"],
           },
@@ -355,7 +359,11 @@ export async function generateArticleVariation(originalArticle: { title: string;
 
   const text = response.text;
   if (!text) throw new Error("No variation generated");
-  return safeParseJson(text, "Failed to parse article variation data");
+  const parsed = safeParseJson(text, "Failed to parse article variation data");
+  return {
+    ...parsed,
+    scores: normalizeContentScores(parsed?.scores),
+  };
 }
 
 export async function generateInternalLinkSuggestions(article: { title: string; content: string }, allArticles: { title: string; url: string }[], optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
@@ -1050,10 +1058,14 @@ export async function generateResourceContent(resourceData: any, optimization: A
           categories: { type: Type.ARRAY, items: { type: Type.STRING } },
           scores: {
             type: Type.OBJECT,
+            description: "Content quality scores from 0 to 100 where higher is better.",
             properties: {
-              seo: { type: Type.NUMBER },
-              plagiarism: { type: Type.NUMBER },
-              aiSearch: { type: Type.NUMBER },
+              seo: { type: Type.NUMBER, description: "SEO score from 0 to 100." },
+              plagiarism: {
+                type: Type.NUMBER,
+                description: "Uniqueness/originality % from 0 to 100 (95-100 = highly unique). Never return 0 for original text.",
+              },
+              aiSearch: { type: Type.NUMBER, description: "AI Search readiness score from 0 to 100." },
             },
             required: ["seo", "plagiarism", "aiSearch"],
           },
@@ -1076,7 +1088,11 @@ export async function generateResourceContent(resourceData: any, optimization: A
 
   const text = response.text;
   if (!text) throw new Error("No content generated for resource");
-  return safeParseJson(text, "Failed to parse resource data");
+  const parsed = safeParseJson(text, "Failed to parse resource data");
+  return {
+    ...parsed,
+    scores: normalizeContentScores(parsed?.scores),
+  };
 }
 
 export async function generateKeywordSuggestions(topic: string, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {

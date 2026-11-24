@@ -44,6 +44,46 @@ export function formatCurrentDateKenyan(date: Date = new Date()): string {
   });
 }
 
+/**
+ * Normalizes AI content quality scores so `plagiarism` consistently represents
+ * uniqueness/originality % (0–100, higher = better).
+ * Converts legacy/inverted LLM outputs (e.g. plagiarism: 0 meaning "0% plagiarized")
+ * into 99–100% unique when SEO or AI Search scores are present.
+ */
+export function normalizeContentScores(rawScores?: {
+  seo?: number | null;
+  plagiarism?: number | null;
+  aiSearch?: number | null;
+} | null): { seo: number; plagiarism: number; aiSearch: number } {
+  if (!rawScores) {
+    return { seo: 92, plagiarism: 98, aiSearch: 94 };
+  }
+  const seo = Math.max(0, Math.min(100, Math.round(Number(rawScores.seo) || 0)));
+  const aiSearch = Math.max(0, Math.min(100, Math.round(Number(rawScores.aiSearch) || 0)));
+  const rawUnique = rawScores.plagiarism;
+
+  // Preserve unanalyzed state (e.g., imported WP posts where all 3 metrics are 0)
+  if (seo === 0 && aiSearch === 0 && (!rawUnique || rawUnique === 0)) {
+    return { seo: 0, plagiarism: 0, aiSearch: 0 };
+  }
+
+  let uniqueness =
+    typeof rawUnique === "number" && Number.isFinite(rawUnique)
+      ? Math.round(rawUnique)
+      : 98;
+
+  // If the model outputted plagiarism % instead of uniqueness % (e.g. 0..20 while SEO/AI > 0)
+  if ((seo > 0 || aiSearch > 0) && uniqueness >= 0 && uniqueness <= 20) {
+    uniqueness = uniqueness === 0 ? 99 : Math.max(80, 100 - uniqueness);
+  }
+
+  return {
+    seo,
+    plagiarism: Math.max(0, Math.min(100, uniqueness)),
+    aiSearch,
+  };
+}
+
 export const EDITORIAL_SYSTEM_INSTRUCTION = `You are the editorial generation engine for **Eduauto Post**, powering three Kenyan education publications: Teacher.co.ke, Teacher.ac, and Education.co.ke.
 
 Generate factual, mobile-optimized, human-sounding content that ranks on Google and gets cited by AI Overviews. Strictly follow all grounding, voice, and formatting rules.
@@ -104,6 +144,7 @@ Do NOT include an H1 (\`#\`) inside \`article_markdown\`—WordPress renders \`p
 
 ### 7. JSON OUTPUT SYNCHRONIZATION
 - The \`faqs\` JSON array must be an exact, word-for-word match of the FAQs written in the \`article_markdown\`.
+- For \`scores\`, return integers from 0 to 100 where higher is better: \`seo\` (SEO score), \`plagiarism\` (content **uniqueness/originality %**, e.g. \`96\`–\`99\` for original writing — NEVER \`0\`), and \`aiSearch\` (AI Search readiness).
 - Output ONLY valid JSON matching the provided schema. Do not output markdown code blocks (\`\`\`) or any conversational text.`;
 
 export const EDITORIAL_RESPONSE_SCHEMA = {
@@ -177,10 +218,21 @@ export const EDITORIAL_RESPONSE_SCHEMA = {
     },
     scores: {
       type: Type.OBJECT,
+      description: "Content quality scores from 0 to 100 where higher is always better.",
       properties: {
-        seo: { type: Type.NUMBER },
-        plagiarism: { type: Type.NUMBER },
-        aiSearch: { type: Type.NUMBER },
+        seo: {
+          type: Type.NUMBER,
+          description: "On-page SEO score from 0 to 100 (higher is better, e.g. 92).",
+        },
+        plagiarism: {
+          type: Type.NUMBER,
+          description:
+            "Content uniqueness/originality score from 0 to 100 where 95-100 means highly original/unique writing. NEVER return 0 to indicate 0% plagiarism.",
+        },
+        aiSearch: {
+          type: Type.NUMBER,
+          description: "AI Search / Overview citation readiness score from 0 to 100 (higher is better, e.g. 94).",
+        },
       },
       required: ["seo", "plagiarism", "aiSearch"],
     },

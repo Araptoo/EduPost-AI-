@@ -15,6 +15,7 @@ import {
   formatCurrentDateKenyan,
   mapPurposeToEditorialPostType,
   markdownToWpHtml,
+  normalizeContentScores,
 } from "../src/lib/editorialConfig";
 import {
   DEFAULT_PUBLISHERS,
@@ -274,10 +275,7 @@ Format cleanly as bulleted factual notes.`;
                 prompt: `Clean documentary editorial photograph illustrating Kenyan education topic: ${title}`,
               },
             ],
-      scores:
-        parsed?.scores && typeof parsed.scores.seo === "number"
-          ? parsed.scores
-          : { seo: 92, plagiarism: 99, aiSearch: 94 },
+      scores: normalizeContentScores(parsed?.scores),
       socialMediaSnippets: Array.isArray(parsed?.socialMediaSnippets) ? parsed.socialMediaSnippets : [],
       wordCount: countWords(contentHtml),
     },

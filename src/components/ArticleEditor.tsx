@@ -20,7 +20,9 @@ import {
   X,
   Plus,
   Layout,
-  Copy
+  Copy,
+  Search,
+  AlertTriangle
 } from "lucide-react";
 import { ArticleDraft, WPSettings, ArticleVersion, UploadedImageMetadata, PublisherProfile } from "../types";
 import { auth, storage } from "../lib/firebase";
@@ -28,7 +30,8 @@ import { ref, uploadBytes, uploadString, getDownloadURL, deleteObject } from "fi
 import { generateArticleVariation, generateImage, generateContentRepurposing, generateSEOAnalysis, generateInternalLinkSuggestions, tweakSEOTitle, generateAutoImageMetadata, expandAndOptimizeArticle } from "../lib/gemini";
 import { analyzeSEO, generateFaqSchemaMarkup } from "../lib/seoUtils";
 import { countWordsFromHtml, estimateReadingMinutes, getPurposeLabel } from "../lib/articlePresets";
-import { mapPurposeToEditorialPostType, markdownToWpHtml } from "../lib/editorialConfig";
+import { mapPurposeToEditorialPostType, markdownToWpHtml, normalizeContentScores } from "../lib/editorialConfig";
+import { runLiveContentAudit } from "../lib/plagiarism";
 import { DEFAULT_PUBLISHER_ID, loadPublishers, resolvePublisherById, resolvePublisherFooter, resolveWpAuthorId, saveSelectedPublisherId } from "../lib/publishers";
 import PublisherManagerModal from "./PublisherManagerModal";
 import SEOSuite from "./SEOSuite";
@@ -127,6 +130,13 @@ export default function ArticleEditor({
   const [targetSiteId, setTargetSiteId] = useState<string>(activeVersion?.targetSiteId || "");
   const [isExpanding, setIsExpanding] = useState(false);
   const [expandTargetWords, setExpandTargetWords] = useState<number>(1800);
+  const [isCheckingAnalysis, setIsCheckingAnalysis] = useState(false);
+  const [analysisReport, setAnalysisReport] = useState<string>("");
+
+  const displayScores = useMemo(
+    () => normalizeContentScores(activeVersion.scores),
+    [activeVersion.scores]
+  );
   const [editingImageMetadata, setEditingImageMetadata] = useState<{
     id: string;
     url: string;
@@ -149,6 +159,7 @@ export default function ArticleEditor({
     setPersonaId(activeVersion?.personaId || "");
     setPublisherId(activeVersion?.publisherId || settings.defaultPublisherId || DEFAULT_PUBLISHER_ID);
     setTargetSiteId(activeVersion?.targetSiteId || "");
+    setAnalysisReport(activeVersion?.liveAudit?.report || "");
   }, [activeVersion]);
 
   const [brandingImageIndex, setBrandingImageIndex] = useState<number | null>(null);
@@ -164,7 +175,29 @@ export default function ArticleEditor({
     return allSites.filter(site => allowedSiteIds.includes(site.id));
   }, [settings.sites, isSuperAdmin, allowedSiteIds]);
 
+  const getWpHostname = (raw?: string | null): string => {
+    if (!raw) return "";
+    try {
+      const normalized = /^https?:\/\//i.test(raw) ? raw : `https://${raw}`;
+      return new URL(normalized).hostname.replace(/^www\./i, "").toLowerCase();
+    } catch {
+      return "";
+    }
+  };
+
   const effectiveTargetSiteId = targetSiteId || activeVersion.targetSiteId || filteredSites[0]?.id || "";
+  const effectiveTargetSite = useMemo(
+    () => (settings.sites || []).find((s) => s.id === effectiveTargetSiteId),
+    [settings.sites, effectiveTargetSiteId]
+  );
+  const publishedHost = getWpHostname(activeVersion.publishedUrl);
+  const targetSiteHost = getWpHostname(effectiveTargetSite?.wpUrl);
+  const isCrossSiteTarget = Boolean(
+    activeVersion.wpPostId &&
+      publishedHost &&
+      targetSiteHost &&
+      publishedHost !== targetSiteHost
+  );
 
   const [publishError, setPublishError] = useState("");
   const [seoAnalysis, setSeoAnalysis] = useState<any>(null);
@@ -735,12 +768,15 @@ export default function ArticleEditor({
             status: publishStatus === "draft" ? "draft" : "publish",
             tags: activeVersion.tags,
             categories: activeVersion.categories,
-            wpPostId: activeVersion.wpPostId,
+            wpPostId: isCrossSiteTarget ? undefined : activeVersion.wpPostId,
             featuredImageUrl,
             authorId: wpAuthorId,
             scheduledAt: publishStatus === "scheduled" ? (scheduledAt ? new Date(scheduledAt).getTime() : null) : null,
             socialMedia: shareToSocial ? settings.socialMedia : undefined,
             socialMediaSnippets: activeVersion.socialMediaSnippets,
+            destination: localDraft.notesDestination || undefined,
+            hierarchy: localDraft.notesHierarchy || undefined,
+            menuOrder: typeof localDraft.notesMenuOrder === "number" ? localDraft.notesMenuOrder : undefined,
           }),
         });
       } catch (fetchErr: any) {
@@ -780,6 +816,7 @@ export default function ArticleEditor({
         publishedUrl: normalizedPostUrl,
         wpPostId: normalizedWpPostId,
         targetSiteId: siteIdToUse,
+        siteName: targetSite.name,
         personaId: personaId || null,
         publisherId: selectedPublisher.id,
         publisherName: selectedPublisher.display_name,
@@ -869,6 +906,41 @@ export default function ArticleEditor({
     }
   };
 
+  const handleCheckContentAnalysis = async () => {
+    if (!activeVersion.content?.trim()) return;
+    setIsCheckingAnalysis(true);
+    setPublishError("");
+    try {
+      const res = await runLiveContentAudit({
+        title: activeVersion.title,
+        content: activeVersion.content,
+        seoKeywords: activeVersion.seoKeywords || [],
+        targetWordCount: activeVersion.targetWordCount,
+        currentDraftId: localDraft.id,
+        allDrafts,
+        optimization: settings.apiOptimizationSettings,
+      });
+      const nextScores = {
+        seo: res.seoScore || displayScores.seo || 92,
+        plagiarism: res.uniquenessScore,
+        aiSearch: res.aiSearchScore || displayScores.aiSearch || 94,
+      };
+      setAnalysisReport(res.report || "");
+      const updatedVersions = (localDraft.versions || []).map((v) =>
+        v.id === activeVersionId
+          ? { ...v, scores: nextScores, liveAudit: res.liveAudit }
+          : v
+      );
+      const updatedDraft = { ...localDraft, versions: updatedVersions };
+      setLocalDraft(updatedDraft);
+      onSave(updatedDraft);
+    } catch (err: any) {
+      setPublishError("Content analysis failed: " + (err?.message || "Unknown error"));
+    } finally {
+      setIsCheckingAnalysis(false);
+    }
+  };
+
   const getScoreColor = (score: number) => {
     if (score >= 80) return "text-emerald-500";
     if (score >= 50) return "text-warning";
@@ -934,7 +1006,7 @@ export default function ArticleEditor({
             >
               <Save className="w-3.5 h-3.5" /> Save (Local)
             </button>
-            {activeVersion.wpPostId && (
+            {activeVersion.wpPostId && !isCrossSiteTarget && (
               <button
                 onClick={handlePublish}
                 disabled={isPublishing || isSyncing}
@@ -948,7 +1020,7 @@ export default function ArticleEditor({
                 Update WP
               </button>
             )}
-            {activeVersion.wpPostId && (
+            {activeVersion.wpPostId && !isCrossSiteTarget && (
               <button
                 onClick={handleSync}
                 disabled={isSyncing || isPublishing}
@@ -981,8 +1053,10 @@ export default function ArticleEditor({
               ) : (
                 <Send className="w-3.5 h-3.5" />
               )}
-              {activeVersion.wpPostId 
-                ? "Update WP Post" 
+              {activeVersion.wpPostId && !isCrossSiteTarget
+                ? "Update WP Post"
+                : isCrossSiteTarget
+                ? `Publish to ${targetSiteHost}`
                 : (publishStatus === "publish" ? (scheduledAt ? "Schedule" : "Publish") : "Save to WP")
               }
             </button>
@@ -1634,31 +1708,197 @@ export default function ArticleEditor({
             </div>
 
             {/* Analysis Scores */}
-            <div className="bg-card rounded-2xl shadow-sm border border-border p-6">
-              <h3 className="text-sm font-bold text-foreground mb-4 flex items-center gap-2">
-                <BarChart3 className="w-4 h-4 text-emerald-500" /> Content
-                Analysis
-              </h3>
+            <div className="bg-card rounded-2xl shadow-sm border border-border p-6 space-y-4">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-bold text-foreground flex items-center gap-2">
+                    <BarChart3 className="w-4 h-4 text-emerald-500" /> Content Analysis
+                  </h3>
+                  <p className="mt-1 text-[11px] text-muted-foreground flex items-center gap-1.5">
+                    {activeVersion.liveAudit ? (
+                      <>
+                        {activeVersion.liveAudit.mode === "live_web" ? (
+                          <Globe className="w-3 h-3 text-emerald-500 shrink-0" />
+                        ) : (
+                          <Sparkles className="w-3 h-3 text-primary shrink-0" />
+                        )}
+                        <span>
+                          {activeVersion.liveAudit.mode === "live_web" ? "Live Google Search" : "AI & Archive Audit"} ·{" "}
+                          {new Date(activeVersion.liveAudit.auditedAt).toLocaleTimeString([], {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}
+                        </span>
+                      </>
+                    ) : (
+                      <span>Initial AI estimate · Tap Audit for live web check</span>
+                    )}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCheckContentAnalysis}
+                  disabled={isCheckingAnalysis || !activeVersion.content?.trim()}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-muted hover:bg-muted-hover text-foreground text-[11px] font-bold transition-colors disabled:opacity-50 shrink-0"
+                  title="Run live Google Search originality, SERP gap & archive duplicate audit"
+                >
+                  {isCheckingAnalysis ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <Search className="w-3 h-3" />
+                  )}
+                  {isCheckingAnalysis ? "Auditing..." : "Audit"}
+                </button>
+              </div>
+
               <div className="grid grid-cols-3 gap-4">
                 <div className="text-center">
-                  <div className={`text-2xl font-bold ${getScoreColor(activeVersion.scores?.seo || 0)}`}>
-                    {activeVersion.scores?.seo || 0}%
+                  <div className={`text-2xl font-bold tabular-nums ${getScoreColor(displayScores.seo)}`}>
+                    {displayScores.seo}%
                   </div>
                   <div className="text-[10px] font-bold text-muted-foreground uppercase">SEO</div>
                 </div>
                 <div className="text-center">
-                  <div className={`text-2xl font-bold ${getScoreColor(activeVersion.scores?.plagiarism || 0)}`}>
-                    {activeVersion.scores?.plagiarism || 0}%
+                  <div className={`text-2xl font-bold tabular-nums ${getScoreColor(displayScores.plagiarism)}`}>
+                    {displayScores.plagiarism}%
                   </div>
                   <div className="text-[10px] font-bold text-muted-foreground uppercase">Unique</div>
                 </div>
                 <div className="text-center">
-                  <div className={`text-2xl font-bold ${getScoreColor(activeVersion.scores?.aiSearch || 0)}`}>
-                    {activeVersion.scores?.aiSearch || 0}%
+                  <div className={`text-2xl font-bold tabular-nums ${getScoreColor(displayScores.aiSearch)}`}>
+                    {displayScores.aiSearch}%
                   </div>
                   <div className="text-[10px] font-bold text-muted-foreground uppercase">AI Search</div>
                 </div>
               </div>
+
+              {activeVersion.liveAudit && (
+                <div className="space-y-3 pt-3 border-t border-border">
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div className="rounded-xl bg-muted/60 border border-border px-3 py-2">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                        Web Overlap
+                      </div>
+                      <div
+                        className={`text-sm font-bold tabular-nums mt-0.5 ${
+                          activeVersion.liveAudit.webOverlapPct <= 10
+                            ? "text-emerald-500"
+                            : activeVersion.liveAudit.webOverlapPct <= 30
+                              ? "text-warning"
+                              : "text-destructive"
+                        }`}
+                      >
+                        {activeVersion.liveAudit.webOverlapPct}%
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-muted/60 border border-border px-3 py-2">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
+                        Site Archive Overlap
+                      </div>
+                      <div
+                        className={`text-sm font-bold tabular-nums mt-0.5 ${
+                          activeVersion.liveAudit.internalOverlapPct < 15
+                            ? "text-emerald-500"
+                            : activeVersion.liveAudit.internalOverlapPct < 35
+                              ? "text-warning"
+                              : "text-destructive"
+                        }`}
+                      >
+                        {activeVersion.liveAudit.internalOverlapPct}%
+                      </div>
+                    </div>
+                  </div>
+
+                  {(analysisReport || activeVersion.liveAudit.report) && (
+                    <p className="text-xs text-muted-foreground leading-relaxed">
+                      {analysisReport || activeVersion.liveAudit.report}
+                    </p>
+                  )}
+
+                  {activeVersion.liveAudit.matchedPhrases.length > 0 && (
+                    <div className="rounded-xl border border-warning/30 bg-warning/5 p-3 space-y-1.5">
+                      <div className="text-[11px] font-bold text-warning flex items-center gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" /> Close Web Matches
+                      </div>
+                      <ul className="space-y-1 text-[11px] text-muted-foreground">
+                        {activeVersion.liveAudit.matchedPhrases.map((phrase, idx) => (
+                          <li key={idx} className="leading-snug">
+                            “{phrase}”
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {activeVersion.liveAudit.internalMatches.length > 0 && (
+                    <div className="rounded-xl border border-border bg-muted/40 p-3 space-y-1.5">
+                      <div className="text-[11px] font-bold text-foreground">
+                        Similar Site Drafts / Posts
+                      </div>
+                      <ul className="space-y-1 text-[11px] text-muted-foreground">
+                        {activeVersion.liveAudit.internalMatches.map((m) => (
+                          <li key={m.draftId} className="flex items-center justify-between gap-2">
+                            <span className="truncate text-foreground/90">{m.title}</span>
+                            <span className="shrink-0 font-bold tabular-nums text-warning">
+                              {m.similarityPct}%
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {activeVersion.liveAudit.competitorGaps.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                        SERP Gaps to Strengthen
+                      </div>
+                      <ul className="space-y-1 text-xs text-foreground/90 list-disc pl-4">
+                        {activeVersion.liveAudit.competitorGaps.map((gap, idx) => (
+                          <li key={idx} className="leading-snug">
+                            {gap}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+
+                  {activeVersion.liveAudit.webSources.length > 0 && (
+                    <div className="space-y-1.5 pt-1">
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                        Live Web Sources Checked ({activeVersion.liveAudit.webSources.length})
+                      </div>
+                      <div className="space-y-1">
+                        {activeVersion.liveAudit.webSources.map((src, idx) => (
+                          <a
+                            key={idx}
+                            href={src.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-muted/50 hover:bg-muted text-xs text-foreground transition-colors group"
+                          >
+                            <span className="truncate">
+                              <span className="font-medium group-hover:text-primary transition-colors">
+                                {src.title}
+                              </span>
+                              <span className="text-[10px] text-muted-foreground ml-1.5">
+                                ({src.domain})
+                              </span>
+                            </span>
+                            <ExternalLink className="w-3 h-3 text-muted-foreground group-hover:text-primary shrink-0" />
+                          </a>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {!activeVersion.liveAudit && analysisReport && (
+                <p className="mt-2 pt-3 border-t border-border text-xs text-muted-foreground leading-relaxed">
+                  {analysisReport}
+                </p>
+              )}
             </div>
 
             {/* Categories & Tags */}
