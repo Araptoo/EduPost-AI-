@@ -188,7 +188,23 @@ export async function syncBackgroundJobsToDrafts(params: {
           const versionId = `v_${job.id}_${item.index}`;
           const art = item.article;
           const jobOpts = job.generationOptions;
+          const batchItem = job.batchItems?.[item.index];
           const now = Date.now();
+          const resolvedPostPurpose =
+            batchItem?.postType === "news"
+              ? "news_brief"
+              : batchItem?.postType === "how_to"
+                ? "how_to_guide"
+                : batchItem?.postType === "evergreen"
+                  ? "evergreen_pillar"
+                  : jobOpts?.purpose || null;
+          const resolvedStatus: "draft" | "scheduled" | "published" =
+            item.wpStatus === "published"
+              ? "published"
+              : item.wpStatus === "scheduled"
+                ? "scheduled"
+                : "draft";
+          const resolvedSiteId = batchItem?.targetSiteId || jobOpts?.targetSiteId || "";
 
           const newVersion: ArticleVersion = {
             id: versionId,
@@ -198,7 +214,7 @@ export async function syncBackgroundJobsToDrafts(params: {
             title: art.title,
             seoTitle: art.seoTitle || null,
             urlSlug: art.urlSlug || null,
-            siteName: art.siteName || jobOpts?.siteName || "Teacher.co.ke",
+            siteName: art.siteName || batchItem?.siteName || jobOpts?.siteName || "Teacher.co.ke",
             faqs: art.faqs || [],
             content: art.content,
             articleMarkdown: art.articleMarkdown || null,
@@ -209,18 +225,19 @@ export async function syncBackgroundJobsToDrafts(params: {
             tags: art.tags || [],
             categories: art.categories || [],
             scores: normalizeContentScores(art.scores),
+            ...(item.liveAudit ? { liveAudit: item.liveAudit } : {}),
             featuredImageUrl: null,
             createdAt: now,
-            status: "draft",
-            publishedUrl: "",
-            targetSiteId: jobOpts?.targetSiteId || "",
-            wpPostId: "",
-            scheduledAt: null,
+            status: resolvedStatus,
+            publishedUrl: item.publishedUrl || "",
+            targetSiteId: resolvedSiteId,
+            wpPostId: item.wpPostId || "",
+            scheduledAt: item.scheduledAtMs ?? batchItem?.scheduledAtMs ?? null,
             socialMediaSnippets: art.socialMediaSnippets || [],
             personaId: job.personaId || "",
-            postPurpose: jobOpts?.purpose || null,
+            postPurpose: resolvedPostPurpose,
             lengthPreset: jobOpts?.lengthPreset || null,
-            targetWordCount: jobOpts?.targetWordCount || null,
+            targetWordCount: batchItem?.targetWordCount || jobOpts?.targetWordCount || null,
             wordCount: art.wordCount || countWordsFromHtml(art.content),
             isEvergreen: Boolean(jobOpts?.evergreenResearch),
           };
@@ -230,8 +247,9 @@ export async function syncBackgroundJobsToDrafts(params: {
             userId,
             activeVersionId: versionId,
             type: "article",
-            status: "draft",
-            targetSiteId: jobOpts?.targetSiteId || null,
+            status: resolvedStatus,
+            ...(item.publishedUrl ? { publishedUrl: item.publishedUrl } : {}),
+            targetSiteId: resolvedSiteId || null,
             versions: [newVersion],
             imageSuggestions: art.imageSuggestions || [],
             uploadedImages: [],

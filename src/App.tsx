@@ -160,6 +160,10 @@ export default function App() {
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => loadThemeMode());
   const [pendingBulkPrefill, setPendingBulkPrefill] = useState<BulkPrefillPayload | null>(null);
+  const [quotaWarning, setQuotaWarning] = useState<string | null>(null);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<
+    "general" | "ai" | "branding" | "sites" | "social" | "data" | "competitors" | "usage" | undefined
+  >(undefined);
   const [showExitConfirmation, setShowExitConfirmation] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [loginError, setLoginError] = useState("");
@@ -431,11 +435,21 @@ export default function App() {
               setAppUser(newUser);
             } catch (error) {
               handleFirestoreError(error, OperationType.WRITE, "users");
+              setAppUser(newUser);
             }
           }
           setIsAuthReady(true);
         }, (error) => {
           handleFirestoreError(error, OperationType.GET, "user_sync");
+          const fallbackUser: AppUser = {
+            id: currentUser.uid,
+            email: currentUser.email || "",
+            role: currentUser.email === SUPER_ADMIN_EMAIL ? "superadmin" : "writer",
+            name: currentUser.displayName || "User",
+            allowedSiteIds: [],
+            createdAt: Date.now()
+          };
+          setAppUser(fallbackUser);
           setIsAuthReady(true);
         });
       } else {
@@ -473,7 +487,7 @@ export default function App() {
     };
     loadLocalDrafts();
 
-    // Sync Settings (Current User) from LocalStorage
+    // Sync Settings (Current User) from LocalStorage + Firestore
     const localSettings = localStorage.getItem(`settings_${user.uid}`);
     if (localSettings) {
       try {
@@ -487,6 +501,22 @@ export default function App() {
       }
     }
 
+    getDoc(doc(db, "settings", user.uid))
+      .then((snap) => {
+        if (!snap.exists()) return;
+        const remote = snap.data() as WPSettings;
+        if (Array.isArray(remote.publishers) && remote.publishers.length > 0) {
+          savePublishers(remote.publishers);
+        }
+        setSettings((prev) => ({
+          ...remote,
+          ...prev,
+          communitySocialLinks: prev.communitySocialLinks || remote.communitySocialLinks,
+          sites: prev.sites,
+        }));
+      })
+      .catch(() => {});
+
     // Sync Sites (Shared Collection)
     const sitesQuery = isSuperAdmin
       ? query(collection(db, "sites"))
@@ -499,6 +529,7 @@ export default function App() {
       setSettings(prev => ({ ...prev, sites }));
     }, (error) => {
       handleFirestoreError(error, OperationType.GET, "sites_sync");
+      setQuotaWarning("Firebase quota / limits reached. Operating in resilient local storage mode.");
     });
 
     // Sync Team Members (Superadmin sees all)
@@ -511,6 +542,7 @@ export default function App() {
       setTeamMembers(members);
     }, (error) => {
       handleFirestoreError(error, OperationType.GET, "team_sync");
+      setQuotaWarning("Firebase quota / limits reached. Operating in resilient local storage mode.");
     });
 
     // Sync Personas
@@ -520,6 +552,7 @@ export default function App() {
       setPersonas(data);
     }, (error) => {
       handleFirestoreError(error, OperationType.GET, "personas_sync");
+      setQuotaWarning("Firebase quota / limits reached. Operating in resilient local storage mode.");
     });
 
     // Sync Drafts (Cloud Sync)
@@ -533,6 +566,7 @@ export default function App() {
       }
     }, (error) => {
       handleFirestoreError(error, OperationType.GET, "drafts_sync");
+      setQuotaWarning("Firebase quota / limits reached. Operating in resilient local storage mode.");
     });
 
     return () => {
@@ -856,12 +890,30 @@ export default function App() {
   const saveSettings = async (newSettings: WPSettings) => {
     if (!user) return;
     try {
-      const settingsToSave = { ...newSettings, userId: user.uid };
+      const mergedSites =
+        Array.isArray(newSettings.sites) && newSettings.sites.length > 0
+          ? newSettings.sites
+          : (settingsRef.current.sites || []);
+      const settingsToSave: WPSettings = {
+        ...newSettings,
+        sites: mergedSites,
+        userId: user.uid,
+      };
       if (Array.isArray(settingsToSave.publishers) && settingsToSave.publishers.length > 0) {
         savePublishers(settingsToSave.publishers);
       }
       localStorage.setItem(`settings_${user.uid}`, JSON.stringify(settingsToSave));
-      setSettings(prev => ({ ...settingsToSave, sites: prev.sites }));
+      setSettings(prev => ({
+        ...settingsToSave,
+        sites: mergedSites.length > 0 ? mergedSites : prev.sites,
+      }));
+      setDoc(
+        doc(db, "settings", user.uid),
+        sanitizeForFirestore(settingsToSave),
+        { merge: true }
+      ).catch((err) => {
+        console.warn("Could not sync settings doc to Firestore:", err);
+      });
       await logActivity("settings_update", "Updated WordPress settings");
     } catch (error) {
       console.error("Failed to save settings locally", error);
@@ -950,6 +1002,18 @@ export default function App() {
       <SecurityPinProvider userId={user.uid}>
       <OfflineIndicator />
       <div className="flex h-screen bg-background text-foreground font-sans overflow-hidden flex-col md:flex-row">
+      
+      {quotaWarning && (
+        <div className="absolute top-0 inset-x-0 z-50 bg-amber-500 text-slate-950 px-4 py-2 text-xs font-bold flex items-center justify-between gap-3 shadow-md">
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{quotaWarning}</span>
+          </div>
+          <button type="button" onClick={() => setQuotaWarning(null)} className="p-1 rounded hover:bg-black/10">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
       
       {/* Mobile Header */}
       <div className="md:hidden bg-primary text-white p-4 flex justify-between items-center z-30 shadow-lg border-b border-white/5">
@@ -1165,6 +1229,7 @@ export default function App() {
             isSuperAdmin={isSuperAdmin}
             themeMode={themeMode}
             onThemeChange={handleThemeChange}
+            initialTab={settingsInitialTab}
           />
         )}
         {visibleBackgroundTab === "competitors" && (
@@ -1351,6 +1416,10 @@ export default function App() {
             }}
             onEdit={handleEditDraft}
             lastEditedDraftId={lastOpenedDraftId}
+            onOpenSocialSettings={() => {
+              setSettingsInitialTab("social");
+              navigateToTab("settings");
+            }}
           />
         )}
         {visibleBackgroundTab === "help" && (

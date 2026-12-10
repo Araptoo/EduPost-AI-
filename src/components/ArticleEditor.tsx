@@ -135,6 +135,7 @@ export default function ArticleEditor({
   const [isPublisherModalOpen, setIsPublisherModalOpen] = useState(false);
   const [targetSiteId, setTargetSiteId] = useState<string>(activeVersion?.targetSiteId || "");
   const [isExpanding, setIsExpanding] = useState(false);
+  const [isApplyingAuditFixes, setIsApplyingAuditFixes] = useState(false);
   const [expandTargetWords, setExpandTargetWords] = useState<number>(1800);
   const [isCheckingAnalysis, setIsCheckingAnalysis] = useState(false);
   const [analysisReport, setAnalysisReport] = useState<string>("");
@@ -771,8 +772,13 @@ export default function ArticleEditor({
     }
   };
 
-  const handleExpandAndOptimize = async () => {
-    setIsExpanding(true);
+  const handleExpandAndOptimize = async (opts?: { reAuditAfter?: boolean }) => {
+    const isAuditFixFlow = Boolean(opts?.reAuditAfter);
+    if (isAuditFixFlow) {
+      setIsApplyingAuditFixes(true);
+    } else {
+      setIsExpanding(true);
+    }
     setPublishError("");
     try {
       const persona = personas.find((p) => p.id === activeVersion.personaId);
@@ -783,6 +789,7 @@ export default function ArticleEditor({
           content: activeVersion.content,
           seoKeywords: activeVersion.seoKeywords,
           siteName: activeVersion.siteName,
+          liveAudit: activeVersion.liveAudit,
         },
         {
           purpose: "evergreen_pillar",
@@ -791,10 +798,38 @@ export default function ArticleEditor({
           evergreenResearch: true,
           siteName: activeVersion.siteName || "Teacher.co.ke",
           publisherId: resolvedPub.id,
+          liveAudit: activeVersion.liveAudit,
         },
         persona?.instructions || settings.brandVoice,
         settings.apiOptimizationSettings
       );
+
+      let finalScores = expanded.scores;
+      let nextLiveAudit = undefined;
+      let nextReport = "";
+
+      if (isAuditFixFlow) {
+        try {
+          const auditRes = await runLiveContentAudit({
+            title: expanded.title,
+            content: expanded.content,
+            seoKeywords: expanded.seoKeywords || [],
+            targetWordCount: expandTargetWords,
+            currentDraftId: localDraft.id,
+            allDrafts,
+            optimization: settings.apiOptimizationSettings,
+          });
+          finalScores = {
+            seo: auditRes.seoScore || expanded.scores?.seo || 92,
+            plagiarism: auditRes.uniquenessScore,
+            aiSearch: auditRes.aiSearchScore || expanded.scores?.aiSearch || 94,
+          };
+          nextLiveAudit = auditRes.liveAudit;
+          nextReport = auditRes.report || "";
+        } catch (auditErr) {
+          console.warn("Post-fix re-audit skipped:", auditErr);
+        }
+      }
 
       const newVersion: ArticleVersion = {
         id: crypto.randomUUID(),
@@ -802,6 +837,8 @@ export default function ArticleEditor({
         userId: auth.currentUser?.uid || "",
         versionNumber: (localDraft.versions || []).length + 1,
         ...expanded,
+        scores: finalScores,
+        ...(nextLiveAudit ? { liveAudit: nextLiveAudit } : {}),
         createdAt: Date.now(),
         status: "draft",
         personaId: activeVersion.personaId,
@@ -827,11 +864,13 @@ export default function ArticleEditor({
       };
       setLocalDraft(updatedDraft);
       setActiveVersionId(newVersion.id);
+      if (nextReport) setAnalysisReport(nextReport);
       onSave(updatedDraft);
     } catch (err: any) {
       setPublishError("Failed to expand & optimize article: " + (err?.message || "Unknown error"));
     } finally {
       setIsExpanding(false);
+      setIsApplyingAuditFixes(false);
     }
   };
 
@@ -1408,7 +1447,9 @@ export default function ArticleEditor({
                 <Send className="w-3.5 h-3.5" />
               )}
               {activeVersion.wpPostId && !isCrossSiteTarget
-                ? "Update WP Post"
+                ? localDraft.notesDestination?.type === "pages"
+                  ? "Update WP Page"
+                  : "Update WP Post"
                 : isCrossSiteTarget
                 ? `Publish to ${targetSiteHost}`
                 : (publishStatus === "publish" ? (scheduledAt ? "Schedule" : "Publish") : "Save to WP")
@@ -1529,6 +1570,32 @@ export default function ArticleEditor({
                 disabled={isPublishing}
               />
             )}
+            {localDraft.type === "resource" && (
+              <select
+                value={localDraft.notesDestination?.type === "pages" ? "pages" : "posts"}
+                onChange={(e) => {
+                  const destType = e.target.value === "pages" ? "pages" : "posts";
+                  setLocalDraft((prev) => ({
+                    ...prev,
+                    notesDestination: {
+                      type: destType,
+                      createParentPagePerSeries: false,
+                      sequentialMenuOrder: false,
+                    },
+                  }));
+                }}
+                disabled={isPublishing || Boolean(activeVersion.wpPostId && !isCrossSiteTarget)}
+                title={
+                  activeVersion.wpPostId && !isCrossSiteTarget
+                    ? "Already published to WordPress; post type is locked to its existing WordPress ID"
+                    : "Choose whether to publish this Resource Hub as a WordPress Page or Post"
+                }
+                className="bg-card text-indigo-700 dark:text-indigo-300 text-[10px] font-bold px-2 py-1 rounded-md border border-indigo-500/30 outline-none disabled:opacity-60"
+              >
+                <option value="posts">Publish as: WP Post</option>
+                <option value="pages">Publish as: WP Page</option>
+              </select>
+            )}
           </div>
           <div className="flex items-center gap-2 flex-wrap">
             <select
@@ -1543,10 +1610,14 @@ export default function ArticleEditor({
               <option value={2400}>Target 2,400w</option>
             </select>
             <button
-              onClick={handleExpandAndOptimize}
-              disabled={isExpanding || isGeneratingVariation || isPublishing}
+              onClick={() => handleExpandAndOptimize()}
+              disabled={isExpanding || isApplyingAuditFixes || isGeneratingVariation || isPublishing}
               className="flex items-center gap-1.5 px-3 py-1 bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 rounded-md text-[10px] font-bold hover:bg-emerald-500/20 transition-all disabled:opacity-50 shrink-0 whitespace-nowrap"
-              title="Research facts and compile a detailed evergreen SEO/AI-optimized version"
+              title={
+                activeVersion.liveAudit
+                  ? "Research facts, apply Audit Report recommendations & compile an SEO/AI-optimized version"
+                  : "Research facts and compile a detailed evergreen SEO/AI-optimized version"
+              }
             >
               {isExpanding ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
               {isExpanding ? "Researching & Expanding..." : "Expand & Optimize (SEO/AI)"}
@@ -2344,6 +2415,31 @@ export default function ArticleEditor({
                         ))}
                       </ul>
                     </div>
+                  )}
+
+                  {(activeVersion.liveAudit.competitorGaps.length > 0 ||
+                    activeVersion.liveAudit.matchedPhrases.length > 0 ||
+                    activeVersion.liveAudit.webOverlapPct > 15 ||
+                    activeVersion.liveAudit.seoScore < 85 ||
+                    activeVersion.liveAudit.aiSearchScore < 85) && (
+                    <button
+                      type="button"
+                      onClick={() => handleExpandAndOptimize({ reAuditAfter: true })}
+                      disabled={isApplyingAuditFixes || isExpanding || isCheckingAnalysis || isPublishing}
+                      className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors disabled:opacity-50 shadow-sm"
+                    >
+                      {isApplyingAuditFixes ? (
+                        <>
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          Applying Audit Fixes & Re-Auditing...
+                        </>
+                      ) : (
+                        <>
+                          <Zap className="w-3.5 h-3.5" />
+                          Apply Audit Fixes & Re-Audit
+                        </>
+                      )}
+                    </button>
                   )}
 
                   {activeVersion.liveAudit.webSources.length > 0 && (

@@ -33,11 +33,12 @@ import {
   ShieldAlert
 } from "lucide-react";
 import { GoogleAuthProvider, signInWithPopup } from "firebase/auth";
-import { WPSettings, WPSite, SocialMediaConfig, BackupSettings, BrandAssets, Competitor, ApiOptimizationSettings, ImageOptimizationSettings, AiProvider, PublisherProfile } from "../types";
+import { WPSettings, WPSite, SocialMediaConfig, BackupSettings, BrandAssets, Competitor, ApiOptimizationSettings, ImageOptimizationSettings, AiProvider, PublisherProfile, CommunitySocialLinks, CustomSocialLink } from "../types";
 import UsageBillingView from "./UsageBillingView";
 import PublisherManagerModal from "./PublisherManagerModal";
 import { DEFAULT_PUBLISHER_ID, loadPublishers } from "../lib/publishers";
 import { formatWpSiteOptionLabel } from "../lib/editorialConfig";
+import { getFilledSocialLinkItems } from "../lib/socialLinks";
 import { auth, db, handleFirestoreError, OperationType, sanitizeForFirestore } from "../lib/firebase";
 import { collection, query, where, getDocs, doc, setDoc, collectionGroup } from "firebase/firestore";
 import { handleExportDatabase } from "../lib/dbExport";
@@ -49,18 +50,22 @@ import PWAInstallButton from "./PWAInstallButton";
 import { useSecurityPin } from "../context/SecurityPinContext";
 import { setupOrChangePinApi, updatePinPolicyApi, removePinApi } from "../lib/securityPin";
 
+type SettingsTabId = "general" | "ai" | "branding" | "sites" | "social" | "data" | "competitors" | "usage";
+
 export default function Settings({
   settings,
   onSave,
   isSuperAdmin = false,
   themeMode,
   onThemeChange,
+  initialTab,
 }: {
   settings: WPSettings;
   onSave: (s: WPSettings) => void;
   isSuperAdmin?: boolean;
   themeMode?: ThemeMode;
   onThemeChange?: (mode: ThemeMode) => void;
+  initialTab?: SettingsTabId;
 }) {
   const { pinStatus, setPinStatus, requirePinConfirmation } = useSecurityPin();
   const [fallbackTheme, setFallbackTheme] = useState<ThemeMode>(() => loadThemeMode());
@@ -162,12 +167,23 @@ export default function Settings({
     });
   };
   const [socialMedia, setSocialMedia] = useState<SocialMediaConfig>(settings.socialMedia || {});
+  const [communitySocialLinks, setCommunitySocialLinks] = useState<CommunitySocialLinks>(
+    settings.communitySocialLinks || {}
+  );
+  const communityDirtyRef = useRef(false);
+  const [expandedSiteSocialId, setExpandedSiteSocialId] = useState<string | null>(null);
   const [backup, setBackup] = useState<BackupSettings>(settings.backup || { autoBackup: false, googleDriveEnabled: false });
   const [brandAssets, setBrandAssets] = useState<BrandAssets>(settings.brandAssets || { primaryColor: "#10b981", fontFamily: "sans-serif", borderStyle: "none" });
   const [competitors, setCompetitors] = useState<Competitor[]>(settings.competitors || []);
-  const [activeTab, setActiveTab] = useState<"general" | "ai" | "branding" | "sites" | "social" | "data" | "competitors" | "usage">("general");
+  const [activeTab, setActiveTab] = useState<SettingsTabId>(initialTab || "general");
   const [saved, setSaved] = useState(false);
   const [selectedBrandSiteId, setSelectedBrandSiteId] = useState<string>("global");
+
+  useEffect(() => {
+    if (initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [initialTab]);
 
   const [categories, setCategories] = useState<string[]>(settings.categories || ['Assessments', 'Notes', 'Schemes of Work', 'Lesson Plans', 'Revision Materials']);
   const [newCategory, setNewCategory] = useState("");
@@ -181,6 +197,13 @@ export default function Settings({
       setSites(settings.sites);
     }
   }, [settings.sites]);
+
+  // Sync async community social links when loaded externally
+  useEffect(() => {
+    if (!communityDirtyRef.current && settings.communitySocialLinks) {
+      setCommunitySocialLinks(settings.communitySocialLinks);
+    }
+  }, [settings.communitySocialLinks]);
 
   // Sync publishers if updated externally
   useEffect(() => {
@@ -486,6 +509,7 @@ export default function Settings({
         apiOptimizationSettings: optSettings,
         imageOptimization: imageOpt,
         socialMedia, 
+        communitySocialLinks,
         backup,
         brandAssets,
         competitors,
@@ -493,6 +517,7 @@ export default function Settings({
         publishers,
         defaultPublisherId,
       });
+      communityDirtyRef.current = false;
 
       // Keep server-side quota & credit availability ledger synced with user settings
       fetch("/api/ai/credit-config", {
@@ -2039,6 +2064,140 @@ export default function Settings({
                       </div>
                     </div>
 
+                    <div className="p-3.5 bg-background rounded-xl border border-border space-y-3">
+                      <button
+                        type="button"
+                        onClick={() => setExpandedSiteSocialId(expandedSiteSocialId === site.id ? null : site.id)}
+                        className="w-full flex items-center justify-between text-left"
+                      >
+                        <span className="text-xs font-bold text-foreground flex items-center gap-1.5">
+                          <Share2 className="w-3.5 h-3.5 text-info" />
+                          Optional Per-Site Social Link Overrides
+                          {getFilledSocialLinkItems(site.communitySocialLinks).length > 0 && (
+                            <span className="px-2 py-0.5 rounded bg-info/15 text-info text-[10px] font-bold">
+                              {getFilledSocialLinkItems(site.communitySocialLinks).length} active override
+                              {getFilledSocialLinkItems(site.communitySocialLinks).length === 1 ? "" : "s"}
+                            </span>
+                          )}
+                        </span>
+                        <span className="text-[11px] font-semibold text-primary">
+                          {expandedSiteSocialId === site.id ? "Hide" : "Configure"}
+                        </span>
+                      </button>
+
+                      {expandedSiteSocialId === site.id && (
+                        <div className="pt-2 border-t border-border space-y-3">
+                          <p className="text-[11px] text-muted-foreground">
+                            Leave any field blank to inherit your Global Community Links (configured under Settings &rarr; Social). Fill a field only to override it for <strong>{site.name || "this site"}</strong>.
+                          </p>
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                            <div className="space-y-1">
+                              <label className="text-[11px] font-semibold text-muted-foreground">Facebook Group URL</label>
+                              <input
+                                type="url"
+                                placeholder={communitySocialLinks.facebookGroupUrl || "https://www.facebook.com/groups/..."}
+                                className="w-full px-3 py-1.5 bg-card border border-border rounded-lg text-xs outline-none"
+                                value={site.communitySocialLinks?.facebookGroupUrl || ""}
+                                onChange={(e) =>
+                                  handleUpdateSite(site.id, {
+                                    communitySocialLinks: {
+                                      ...(site.communitySocialLinks || {}),
+                                      facebookGroupUrl: e.target.value,
+                                    },
+                                  })
+                                }
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="text-[11px] font-semibold text-muted-foreground">Facebook Page URL</label>
+                              <input
+                                type="url"
+                                placeholder={communitySocialLinks.facebookPageUrl || "https://www.facebook.com/..."}
+                                className="w-full px-3 py-1.5 bg-card border border-border rounded-lg text-xs outline-none"
+                                value={site.communitySocialLinks?.facebookPageUrl || ""}
+                                onChange={(e) =>
+                                  handleUpdateSite(site.id, {
+                                    communitySocialLinks: {
+                                      ...(site.communitySocialLinks || {}),
+                                      facebookPageUrl: e.target.value,
+                                    },
+                                  })
+                                }
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="text-[11px] font-semibold text-muted-foreground">WhatsApp Channel URL</label>
+                              <input
+                                type="url"
+                                placeholder={communitySocialLinks.whatsappUrl || "https://whatsapp.com/channel/..."}
+                                className="w-full px-3 py-1.5 bg-card border border-border rounded-lg text-xs outline-none"
+                                value={site.communitySocialLinks?.whatsappUrl || ""}
+                                onChange={(e) =>
+                                  handleUpdateSite(site.id, {
+                                    communitySocialLinks: {
+                                      ...(site.communitySocialLinks || {}),
+                                      whatsappUrl: e.target.value,
+                                    },
+                                  })
+                                }
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="text-[11px] font-semibold text-muted-foreground">Telegram Channel/Group URL</label>
+                              <input
+                                type="url"
+                                placeholder={communitySocialLinks.telegramUrl || "https://t.me/..."}
+                                className="w-full px-3 py-1.5 bg-card border border-border rounded-lg text-xs outline-none"
+                                value={site.communitySocialLinks?.telegramUrl || ""}
+                                onChange={(e) =>
+                                  handleUpdateSite(site.id, {
+                                    communitySocialLinks: {
+                                      ...(site.communitySocialLinks || {}),
+                                      telegramUrl: e.target.value,
+                                    },
+                                  })
+                                }
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="text-[11px] font-semibold text-muted-foreground">YouTube Channel URL</label>
+                              <input
+                                type="url"
+                                placeholder={communitySocialLinks.youtubeUrl || "https://www.youtube.com/@..."}
+                                className="w-full px-3 py-1.5 bg-card border border-border rounded-lg text-xs outline-none"
+                                value={site.communitySocialLinks?.youtubeUrl || ""}
+                                onChange={(e) =>
+                                  handleUpdateSite(site.id, {
+                                    communitySocialLinks: {
+                                      ...(site.communitySocialLinks || {}),
+                                      youtubeUrl: e.target.value,
+                                    },
+                                  })
+                                }
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="text-[11px] font-semibold text-muted-foreground">X (Twitter) URL</label>
+                              <input
+                                type="url"
+                                placeholder={communitySocialLinks.twitterUrl || "https://x.com/..."}
+                                className="w-full px-3 py-1.5 bg-card border border-border rounded-lg text-xs outline-none"
+                                value={site.communitySocialLinks?.twitterUrl || ""}
+                                onChange={(e) =>
+                                  handleUpdateSite(site.id, {
+                                    communitySocialLinks: {
+                                      ...(site.communitySocialLinks || {}),
+                                      twitterUrl: e.target.value,
+                                    },
+                                  })
+                                }
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
                     <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                       <button
                         type="button"
@@ -2068,89 +2227,385 @@ export default function Settings({
       )}
 
       {activeTab === "social" && (
-        <div className="bg-card rounded-2xl shadow-sm border border-border p-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
-          <h3 className="text-xl font-bold text-foreground mb-6 flex items-center gap-2">
-            <Share2 className="w-5 h-5 text-info" /> Social Media Integration
-          </h3>
+        <div className="space-y-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
+          {/* Public Community & Social Links for Resource Hub & Compiled Pages */}
+          <div className="bg-card rounded-2xl shadow-sm border border-border p-6 space-y-6">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h3 className="text-xl font-bold text-foreground flex items-center gap-2">
+                  <Share2 className="w-5 h-5 text-emerald-500" /> Community &amp; Social Page Links
+                </h3>
+                <p className="text-xs text-muted-foreground mt-1 max-w-2xl">
+                  Configure your live social groups and channels for Resource Hub pages and All-Subjects Master Hubs. Only filled links appear inside the styled Community CTA box—leaving a field empty hides it cleanly. Need site-specific links? Set per-site overrides inside <strong>Settings &rarr; Sites</strong>.
+                </p>
+              </div>
+              <span className="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-bold">
+                {getFilledSocialLinkItems(communitySocialLinks).length} Active Link{getFilledSocialLinkItems(communitySocialLinks).length === 1 ? "" : "s"}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-foreground flex items-center gap-1.5">
+                  <Facebook className="w-3.5 h-3.5 text-blue-600" /> Facebook Group URL
+                </label>
+                <input
+                  type="url"
+                  placeholder="https://www.facebook.com/groups/yourgroup"
+                  className="w-full px-3.5 py-2 bg-background border border-border rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  value={communitySocialLinks.facebookGroupUrl || ""}
+                  onChange={(e) => {
+                    communityDirtyRef.current = true;
+                    setCommunitySocialLinks({ ...communitySocialLinks, facebookGroupUrl: e.target.value });
+                  }}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-foreground">Facebook Group Button Label (optional)</label>
+                <input
+                  type="text"
+                  placeholder="Join Our Facebook Group"
+                  className="w-full px-3.5 py-2 bg-background border border-border rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  value={communitySocialLinks.facebookGroupLabel || ""}
+                  onChange={(e) => {
+                    communityDirtyRef.current = true;
+                    setCommunitySocialLinks({ ...communitySocialLinks, facebookGroupLabel: e.target.value });
+                  }}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-foreground flex items-center gap-1.5">
+                  <Facebook className="w-3.5 h-3.5 text-blue-500" /> Facebook Page URL
+                </label>
+                <input
+                  type="url"
+                  placeholder="https://www.facebook.com/yourpage"
+                  className="w-full px-3.5 py-2 bg-background border border-border rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  value={communitySocialLinks.facebookPageUrl || ""}
+                  onChange={(e) => {
+                    communityDirtyRef.current = true;
+                    setCommunitySocialLinks({ ...communitySocialLinks, facebookPageUrl: e.target.value });
+                  }}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-foreground">WhatsApp Channel / Group URL</label>
+                <input
+                  type="url"
+                  placeholder="https://whatsapp.com/channel/..."
+                  className="w-full px-3.5 py-2 bg-background border border-border rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  value={communitySocialLinks.whatsappUrl || ""}
+                  onChange={(e) => {
+                    communityDirtyRef.current = true;
+                    setCommunitySocialLinks({ ...communitySocialLinks, whatsappUrl: e.target.value });
+                  }}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-foreground flex items-center gap-1.5">
+                  <Twitter className="w-3.5 h-3.5" /> X (Twitter) Profile URL
+                </label>
+                <input
+                  type="url"
+                  placeholder="https://x.com/yourhandle"
+                  className="w-full px-3.5 py-2 bg-background border border-border rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  value={communitySocialLinks.twitterUrl || ""}
+                  onChange={(e) => {
+                    communityDirtyRef.current = true;
+                    setCommunitySocialLinks({ ...communitySocialLinks, twitterUrl: e.target.value });
+                  }}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-foreground">YouTube Channel URL</label>
+                <input
+                  type="url"
+                  placeholder="https://www.youtube.com/@yourchannel"
+                  className="w-full px-3.5 py-2 bg-background border border-border rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  value={communitySocialLinks.youtubeUrl || ""}
+                  onChange={(e) => {
+                    communityDirtyRef.current = true;
+                    setCommunitySocialLinks({ ...communitySocialLinks, youtubeUrl: e.target.value });
+                  }}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-foreground flex items-center gap-1.5">
+                  <Send className="w-3.5 h-3.5 text-sky-500" /> Telegram Channel / Group URL
+                </label>
+                <input
+                  type="url"
+                  placeholder="https://t.me/yourchannel"
+                  className="w-full px-3.5 py-2 bg-background border border-border rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  value={communitySocialLinks.telegramUrl || ""}
+                  onChange={(e) => {
+                    communityDirtyRef.current = true;
+                    setCommunitySocialLinks({ ...communitySocialLinks, telegramUrl: e.target.value });
+                  }}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-foreground">Instagram URL</label>
+                <input
+                  type="url"
+                  placeholder="https://www.instagram.com/yourprofile"
+                  className="w-full px-3.5 py-2 bg-background border border-border rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  value={communitySocialLinks.instagramUrl || ""}
+                  onChange={(e) => {
+                    communityDirtyRef.current = true;
+                    setCommunitySocialLinks({ ...communitySocialLinks, instagramUrl: e.target.value });
+                  }}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-foreground">TikTok URL</label>
+                <input
+                  type="url"
+                  placeholder="https://www.tiktok.com/@yourhandle"
+                  className="w-full px-3.5 py-2 bg-background border border-border rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  value={communitySocialLinks.tiktokUrl || ""}
+                  onChange={(e) => {
+                    communityDirtyRef.current = true;
+                    setCommunitySocialLinks({ ...communitySocialLinks, tiktokUrl: e.target.value });
+                  }}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-foreground">LinkedIn URL</label>
+                <input
+                  type="url"
+                  placeholder="https://www.linkedin.com/company/yourpage"
+                  className="w-full px-3.5 py-2 bg-background border border-border rounded-xl text-sm outline-none focus:ring-2 focus:ring-emerald-500/20"
+                  value={communitySocialLinks.linkedinUrl || ""}
+                  onChange={(e) => {
+                    communityDirtyRef.current = true;
+                    setCommunitySocialLinks({ ...communitySocialLinks, linkedinUrl: e.target.value });
+                  }}
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2 border-t border-border">
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-foreground">CTA Box Heading (optional)</label>
+                <input
+                  type="text"
+                  placeholder="Join Our Learning Community"
+                  className="w-full px-3.5 py-2 bg-background border border-border rounded-xl text-sm outline-none"
+                  value={communitySocialLinks.ctaHeading || ""}
+                  onChange={(e) => {
+                    communityDirtyRef.current = true;
+                    setCommunitySocialLinks({ ...communitySocialLinks, ctaHeading: e.target.value });
+                  }}
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-foreground">CTA Intro Text (optional)</label>
+                <input
+                  type="text"
+                  placeholder="Get instant updates on new CBC revision notes and guides..."
+                  className="w-full px-3.5 py-2 bg-background border border-border rounded-xl text-sm outline-none"
+                  value={communitySocialLinks.ctaDescription || ""}
+                  onChange={(e) => {
+                    communityDirtyRef.current = true;
+                    setCommunitySocialLinks({ ...communitySocialLinks, ctaDescription: e.target.value });
+                  }}
+                />
+              </div>
+            </div>
+
+            {/* Custom Additional Links */}
+            <div className="space-y-3 pt-2 border-t border-border">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-foreground uppercase tracking-wider">Custom Community Links</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    communityDirtyRef.current = true;
+                    const nextCustom: CustomSocialLink[] = [
+                      ...(communitySocialLinks.customLinks || []),
+                      { id: crypto.randomUUID(), label: "", url: "" },
+                    ];
+                    setCommunitySocialLinks({ ...communitySocialLinks, customLinks: nextCustom });
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-muted hover:bg-muted/80 text-foreground rounded-lg text-xs font-bold"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Add Custom Link
+                </button>
+              </div>
+              {(communitySocialLinks.customLinks || []).map((item, idx) => (
+                <div key={item.id || idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                  <input
+                    type="text"
+                    placeholder="Button Label (e.g. Join Teachers Forum)"
+                    className="sm:col-span-4 px-3 py-2 bg-background border border-border rounded-xl text-xs outline-none"
+                    value={item.label}
+                    onChange={(e) => {
+                      communityDirtyRef.current = true;
+                      const next = [...(communitySocialLinks.customLinks || [])];
+                      next[idx] = { ...item, label: e.target.value };
+                      setCommunitySocialLinks({ ...communitySocialLinks, customLinks: next });
+                    }}
+                  />
+                  <input
+                    type="url"
+                    placeholder="https://..."
+                    className="sm:col-span-7 px-3 py-2 bg-background border border-border rounded-xl text-xs outline-none"
+                    value={item.url}
+                    onChange={(e) => {
+                      communityDirtyRef.current = true;
+                      const next = [...(communitySocialLinks.customLinks || [])];
+                      next[idx] = { ...item, url: e.target.value };
+                      setCommunitySocialLinks({ ...communitySocialLinks, customLinks: next });
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      communityDirtyRef.current = true;
+                      const next = (communitySocialLinks.customLinks || []).filter((_, i) => i !== idx);
+                      setCommunitySocialLinks({ ...communitySocialLinks, customLinks: next });
+                    }}
+                    className="sm:col-span-1 p-2 text-muted-foreground hover:text-destructive flex justify-center"
+                    title="Remove custom link"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            {/* Live CTA Preview */}
+            <div className="p-4 rounded-xl bg-background border border-border space-y-2.5">
+              <div className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                Live Resource Hub CTA Preview
+              </div>
+              {getFilledSocialLinkItems(communitySocialLinks).length === 0 ? (
+                <p className="text-xs text-muted-foreground">
+                  No community links filled yet. Outdated Telegram blocks will be stripped cleanly without adding broken links.
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  <p className="text-sm font-bold text-foreground">
+                    {communitySocialLinks.ctaHeading?.trim() || "Join Our Learning Community"}
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    {getFilledSocialLinkItems(communitySocialLinks).map((item) => (
+                      <span
+                        key={item.key}
+                        className="inline-block px-3 py-1.5 rounded-lg text-xs font-bold"
+                        style={{
+                          backgroundColor: item.bgColor,
+                          color: item.textColor,
+                          border: `1px solid ${item.borderColor}`,
+                        }}
+                      >
+                        {item.label}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Auto-Posting API Credentials */}
+          <div className="bg-card rounded-2xl shadow-sm border border-border p-6">
+            <h3 className="text-lg font-bold text-foreground mb-1 flex items-center gap-2">
+              <Share2 className="w-4 h-4 text-info" /> Social Auto-Posting API Credentials
+            </h3>
+            <p className="text-xs text-muted-foreground mb-5">
+              Optional developer tokens used when EduAuto auto-shares newly published posts to your connected social APIs.
+            </p>
           
-          <div className="space-y-6">
-            <div className="p-4 bg-background rounded-2xl border border-border">
-              <div className="flex items-center gap-2 mb-2">
-                <Facebook className="w-5 h-5 text-info" />
-                <span className="font-bold text-foreground">Facebook Page</span>
+            <div className="space-y-6">
+              <div className="p-4 bg-background rounded-2xl border border-border">
+                <div className="flex items-center gap-2 mb-2">
+                  <Facebook className="w-5 h-5 text-info" />
+                  <span className="font-bold text-foreground">Facebook Page API</span>
+                </div>
+                <p className="text-xs text-muted-foreground mb-4">
+                  <strong>Page ID:</strong> Go to your Facebook Page &gt; About &gt; Page Transparency to find your Page ID.<br/>
+                  <strong>Access Token:</strong> Create an app in the <a href="https://developers.facebook.com/" target="_blank" rel="noreferrer" className="text-emerald-600 hover:underline">Facebook Developer Portal</a>, add Facebook Login, and generate a Page Access Token.
+                </p>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <input 
+                    type="text" 
+                    placeholder="Page ID"
+                    className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
+                    value={socialMedia.facebook?.pageId || ""}
+                    onChange={(e) => setSocialMedia({...socialMedia, facebook: { ...(socialMedia.facebook || { accessToken: "" }), pageId: e.target.value }})}
+                  />
+                  <input 
+                    type="password" 
+                    placeholder="Page Access Token"
+                    className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
+                    value={socialMedia.facebook?.accessToken || ""}
+                    onChange={(e) => setSocialMedia({...socialMedia, facebook: { ...(socialMedia.facebook || { pageId: "" }), accessToken: e.target.value }})}
+                  />
+                </div>
               </div>
-              <p className="text-xs text-muted-foreground mb-4">
-                <strong>Page ID:</strong> Go to your Facebook Page &gt; About &gt; Page Transparency to find your Page ID.<br/>
-                <strong>Access Token:</strong> Create an app in the <a href="https://developers.facebook.com/" target="_blank" rel="noreferrer" className="text-emerald-600 hover:underline">Facebook Developer Portal</a>, add Facebook Login, and generate a Page Access Token.
-              </p>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <input 
-                  type="text" 
-                  placeholder="Page ID"
-                  className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
-                  value={socialMedia.facebook?.pageId || ""}
-                  onChange={(e) => setSocialMedia({...socialMedia, facebook: { ...(socialMedia.facebook || { accessToken: "" }), pageId: e.target.value }})}
-                />
-                <input 
-                  type="password" 
-                  placeholder="Page Access Token"
-                  className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
-                  value={socialMedia.facebook?.accessToken || ""}
-                  onChange={(e) => setSocialMedia({...socialMedia, facebook: { ...(socialMedia.facebook || { pageId: "" }), accessToken: e.target.value }})}
-                />
-              </div>
-            </div>
 
-            <div className="p-4 bg-background rounded-2xl border border-border">
-              <div className="flex items-center gap-2 mb-2">
-                <Twitter className="w-5 h-5 text-foreground" />
-                <span className="font-bold text-foreground">X (Twitter)</span>
+              <div className="p-4 bg-background rounded-2xl border border-border">
+                <div className="flex items-center gap-2 mb-2">
+                  <Twitter className="w-5 h-5 text-foreground" />
+                  <span className="font-bold text-foreground">X (Twitter) API</span>
+                </div>
+                <p className="text-xs text-muted-foreground mb-4">
+                  <strong>API Key & Secret:</strong> Go to the <a href="https://developer.twitter.com/en/portal/dashboard" target="_blank" rel="noreferrer" className="text-emerald-600 hover:underline">X Developer Portal</a>, create a Project and App, and generate your Consumer Keys (API Key and Secret).
+                </p>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <input 
+                    type="text" 
+                    placeholder="API Key"
+                    className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
+                    value={socialMedia.twitter?.apiKey || ""}
+                    onChange={(e) => setSocialMedia({...socialMedia, twitter: { ...(socialMedia.twitter || { apiKey: "", apiSecret: "", accessToken: "", accessSecret: "" }), apiKey: e.target.value }})}
+                  />
+                  <input 
+                    type="password" 
+                    placeholder="API Secret"
+                    className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
+                    value={socialMedia.twitter?.apiSecret || ""}
+                    onChange={(e) => setSocialMedia({...socialMedia, twitter: { ...(socialMedia.twitter || { apiKey: "", apiSecret: "", accessToken: "", accessSecret: "" }), apiSecret: e.target.value }})}
+                  />
+                </div>
               </div>
-              <p className="text-xs text-muted-foreground mb-4">
-                <strong>API Key & Secret:</strong> Go to the <a href="https://developer.twitter.com/en/portal/dashboard" target="_blank" rel="noreferrer" className="text-emerald-600 hover:underline">X Developer Portal</a>, create a Project and App, and generate your Consumer Keys (API Key and Secret).
-              </p>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <input 
-                  type="text" 
-                  placeholder="API Key"
-                  className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
-                  value={socialMedia.twitter?.apiKey || ""}
-                  onChange={(e) => setSocialMedia({...socialMedia, twitter: { ...(socialMedia.twitter || { apiKey: "", apiSecret: "", accessToken: "", accessSecret: "" }), apiKey: e.target.value }})}
-                />
-                <input 
-                  type="password" 
-                  placeholder="API Secret"
-                  className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
-                  value={socialMedia.twitter?.apiSecret || ""}
-                  onChange={(e) => setSocialMedia({...socialMedia, twitter: { ...(socialMedia.twitter || { apiKey: "", apiSecret: "", accessToken: "", accessSecret: "" }), apiSecret: e.target.value }})}
-                />
-              </div>
-            </div>
 
-            <div className="p-4 bg-background rounded-2xl border border-border">
-              <div className="flex items-center gap-2 mb-2">
-                <Send className="w-5 h-5 text-sky-500" />
-                <span className="font-bold text-foreground">Telegram Bot</span>
-              </div>
-              <p className="text-xs text-muted-foreground mb-4">
-                <strong>Bot Token:</strong> Message <a href="https://t.me/botfather" target="_blank" rel="noreferrer" className="text-emerald-600 hover:underline">@BotFather</a> on Telegram, use <code>/newbot</code> to create a bot, and copy the HTTP API token.<br/>
-                <strong>Chat ID:</strong> Add your bot to a channel/group, send a message, and use <a href="https://api.telegram.org/" target="_blank" rel="noreferrer" className="text-emerald-600 hover:underline">getUpdates</a> or a bot like @userinfobot to find the chat ID.
-              </p>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <input 
-                  type="text" 
-                  placeholder="Bot Token"
-                  className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
-                  value={socialMedia.telegram?.botToken || ""}
-                  onChange={(e) => setSocialMedia({...socialMedia, telegram: { ...(socialMedia.telegram || { chatId: "" }), botToken: e.target.value }})}
-                />
-                <input 
-                  type="text" 
-                  placeholder="Chat ID"
-                  className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
-                  value={socialMedia.telegram?.chatId || ""}
-                  onChange={(e) => setSocialMedia({...socialMedia, telegram: { ...(socialMedia.telegram || { botToken: "" }), chatId: e.target.value }})}
-                />
+              <div className="p-4 bg-background rounded-2xl border border-border">
+                <div className="flex items-center gap-2 mb-2">
+                  <Send className="w-5 h-5 text-sky-500" />
+                  <span className="font-bold text-foreground">Telegram Bot API</span>
+                </div>
+                <p className="text-xs text-muted-foreground mb-4">
+                  <strong>Bot Token:</strong> Message <a href="https://t.me/botfather" target="_blank" rel="noreferrer" className="text-emerald-600 hover:underline">@BotFather</a> on Telegram, use <code>/newbot</code> to create a bot, and copy the HTTP API token.<br/>
+                  <strong>Chat ID:</strong> Add your bot to a channel/group, send a message, and use <a href="https://api.telegram.org/" target="_blank" rel="noreferrer" className="text-emerald-600 hover:underline">getUpdates</a> or a bot like @userinfobot to find the chat ID.
+                </p>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <input 
+                    type="text" 
+                    placeholder="Bot Token"
+                    className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
+                    value={socialMedia.telegram?.botToken || ""}
+                    onChange={(e) => setSocialMedia({...socialMedia, telegram: { ...(socialMedia.telegram || { chatId: "" }), botToken: e.target.value }})}
+                  />
+                  <input 
+                    type="text" 
+                    placeholder="Chat ID"
+                    className="px-4 py-2 bg-card border border-border rounded-lg text-sm outline-none"
+                    value={socialMedia.telegram?.chatId || ""}
+                    onChange={(e) => setSocialMedia({...socialMedia, telegram: { ...(socialMedia.telegram || { botToken: "" }), chatId: e.target.value }})}
+                  />
+                </div>
               </div>
             </div>
           </div>

@@ -81,6 +81,10 @@ export interface ArticleGenerationOptions {
   rawFacts?: string;
   strictRawFacts?: boolean;
   publisherId?: string;
+  postTypeOverride?: "news" | "how_to" | "evergreen";
+  secondaryKeywords?: string;
+  faqPrompts?: string;
+  internalLinkTarget?: string;
 }
 
 export type SchemaMarkupType = "Article" | "LearningResource" | "Course";
@@ -164,6 +168,11 @@ export interface ResourceData {
   year: string;
   category: string; // e.g., "Assessments", "Notes", "Schemes of Work"
   files: ResourceFile[];
+  masterHubMeta?: {
+    layoutMode: "pages_grid" | "files_table" | "combined";
+    sourceDraftIds: string[];
+    targetWpPostType: "page" | "post";
+  };
 }
 
 export interface ResourceFile {
@@ -227,6 +236,28 @@ export interface SocialMediaSnippet {
   content: string;
 }
 
+export interface CustomSocialLink {
+  id: string;
+  label: string;
+  url: string;
+}
+
+export interface CommunitySocialLinks {
+  facebookGroupUrl?: string;
+  facebookGroupLabel?: string;
+  facebookPageUrl?: string;
+  twitterUrl?: string;
+  youtubeUrl?: string;
+  telegramUrl?: string;
+  whatsappUrl?: string;
+  instagramUrl?: string;
+  tiktokUrl?: string;
+  linkedinUrl?: string;
+  customLinks?: CustomSocialLink[];
+  ctaHeading?: string;
+  ctaDescription?: string;
+}
+
 export interface WPSite {
   id: string;
   name: string;
@@ -239,6 +270,7 @@ export interface WPSite {
   autoIndexNow?: boolean;
   sitemapUrl?: string;
   defaultQualityGate?: boolean;
+  communitySocialLinks?: CommunitySocialLinks;
 }
 
 export interface SocialMediaConfig {
@@ -273,10 +305,31 @@ export interface Persona {
   isDefault?: boolean;
 }
 
+export interface ScheduledBulkBatchItem {
+  rowIndex: number;
+  publishDateTimeEat?: string;
+  scheduledAtIso?: string;
+  scheduledAtMs?: number;
+  dateClusterKey?: string;
+  siteName?: string;
+  targetSiteId?: string;
+  postType?: "news" | "how_to" | "evergreen";
+  targetWordCount?: number;
+  articleTitle: string;
+  primaryKeyword?: string;
+  secondaryKeywords?: string;
+  faqPrompts?: string;
+  internalLinkTarget?: string;
+  batchFactSheet?: string;
+}
+
 export interface BulkJob {
   id: string;
   userId: string;
   topics: string[];
+  batchItems?: ScheduledBulkBatchItem[];
+  autoAuditFix?: boolean;
+  autoScheduleWp?: boolean;
   status: "pending" | "processing" | "completed" | "failed";
   progress: number;
   results: {
@@ -286,6 +339,11 @@ export interface BulkJob {
     wordCount?: number;
     siteName?: string;
     publisherName?: string;
+    scheduledAtIso?: string;
+    scheduledAtMs?: number;
+    wpStatus?: "draft" | "scheduled" | "published";
+    publishedUrl?: string;
+    auditApplied?: boolean;
     completedAt?: number;
     error?: string;
   }[];
@@ -394,6 +452,7 @@ export interface WPSettings {
   categories?: string[];
   publishers?: PublisherProfile[];
   defaultPublisherId?: string;
+  communitySocialLinks?: CommunitySocialLinks;
 }
 
 export interface Competitor {
@@ -492,12 +551,23 @@ export interface BackgroundBulkTopicResult {
   topic: string;
   status: "pending" | "processing" | "done" | "error";
   article?: BackgroundBulkArticlePayload;
+  liveAudit?: LiveContentAuditResult;
   syncedDraftId?: string;
   articleTitle?: string;
   wordCount?: number;
   siteName?: string;
   publisherName?: string;
   seoScore?: number;
+  postType?: string;
+  scheduledAtIso?: string;
+  scheduledAtMs?: number;
+  wpPostId?: string;
+  wpStatus?: "draft" | "scheduled" | "published";
+  publishedUrl?: string;
+  internalLinkTarget?: string;
+  auditApplied?: boolean;
+  auditSummary?: string;
+  wpPublishError?: string;
   completedAt?: number;
   error?: string;
 }
@@ -506,6 +576,9 @@ export interface BackgroundBulkJob {
   id: string;
   userId: string;
   topics: string[];
+  batchItems?: ScheduledBulkBatchItem[];
+  autoAuditFix?: boolean;
+  autoScheduleWp?: boolean;
   status: "pending" | "processing" | "completed" | "failed" | "cancelled";
   progress: number;
   currentTopicIndex: number;

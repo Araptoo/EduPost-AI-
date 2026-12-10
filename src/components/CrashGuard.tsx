@@ -57,6 +57,17 @@ export class ErrorBoundary extends Component<{ children: React.ReactNode }, Erro
         const regs = await navigator.serviceWorker.getRegistrations();
         await Promise.all(regs.map((r) => r.unregister()));
       }
+      if (typeof indexedDB !== "undefined") {
+        const idbAny = indexedDB as IDBFactory & { databases?: () => Promise<Array<{ name?: string }>> };
+        if (typeof idbAny.databases === "function") {
+          const dbs = await idbAny.databases();
+          for (const entry of dbs || []) {
+            if (entry?.name && entry.name.startsWith("firestore/")) {
+              indexedDB.deleteDatabase(entry.name);
+            }
+          }
+        }
+      }
     } catch {
       // Ignore cleanup failures
     } finally {

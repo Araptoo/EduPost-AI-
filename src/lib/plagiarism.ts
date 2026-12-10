@@ -266,7 +266,7 @@ export async function runLiveContentAudit(
   );
 
   // Short-lived 6h cache for identical body audits to avoid repeat Search Grounding calls
-  const auditCacheKey = `gemini_cache_liveAudit_${title.slice(0, 50)}_${cleanBody.length}_${cleanBody.slice(0, 120)}_${cleanBody.slice(-120)}`;
+  const auditCacheKey = `gemini_cache_liveAudit_v2_${title.slice(0, 50)}_${cleanBody.length}_${cleanBody.slice(0, 120)}_${cleanBody.slice(-120)}`;
   if (optimization.enableCaching !== false) {
     try {
       const rawCached = localStorage.getItem(auditCacheKey);
@@ -302,6 +302,11 @@ ${excerptsBlock}
 Article Body Sample:
 ${cleanBody.slice(0, excerptLimit)}
 
+CRITICAL SCORING RULES:
+- For webOverlapPct, uniquenessScore, and matchedPhrases: ONLY flag copied multi-word clauses or full sentences (8+ words) that match external web pages verbatim or near-verbatim.
+- NEVER count short topic keywords, official document names, or proper nouns (e.g., "TSC Practicing Certificate", "Teacher Professional Development (TPD)", "T-Learn platform") as copied phrases or web overlap. If prose is original despite sharing normal topic terminology, webOverlapPct should be low (e.g. 0–12) and uniquenessScore high (e.g. 88–99).
+- For competitorGaps, list concrete, factual subtopics, tables, procedures, or FAQs found in top-ranking SERP pages that would meaningfully strengthen this article.
+
 Return ONLY valid raw JSON (no markdown code fences) with these exact keys:
 {
   "webOverlapPct": <number 0-100>,
@@ -309,7 +314,7 @@ Return ONLY valid raw JSON (no markdown code fences) with these exact keys:
   "webSeoScore": <number 0-100>,
   "webAiSearchScore": <number 0-100>,
   "aiHumanScore": <number 0-100>,
-  "matchedPhrases": [<up to 4 short phrases closely matching live web pages, or []>],
+  "matchedPhrases": [<up to 4 verbatim/near-verbatim 8+ word sentences/clauses matching live web pages, or []>],
   "competitorGaps": [<up to 4 missing subtopics/tables/FAQs vs top SERP results>],
   "report": "<2 concise actionable sentences>"
 }`;

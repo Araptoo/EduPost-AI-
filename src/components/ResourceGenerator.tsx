@@ -1,13 +1,26 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { FilePlus, Trash2, Sparkles, Globe, Save, FileText, CheckCircle, AlertCircle, AlertTriangle, Loader2, History, Clock, ArrowRight, Link2, RefreshCw, Search, Check, Wrench, Calendar, ExternalLink, CloudUpload, RotateCcw, X } from 'lucide-react';
+import { FilePlus, Trash2, Sparkles, Globe, Save, FileText, CheckCircle, AlertCircle, AlertTriangle, Loader2, History, Clock, ArrowRight, Link2, RefreshCw, Search, Check, Wrench, Calendar, ExternalLink, CloudUpload, RotateCcw, X, Share2, Layers, LayoutGrid, Table as TableIcon, Settings as SettingsIcon } from 'lucide-react';
 import { ResourceData, ResourceFile, ArticleDraft, ArticleVersion, WPSettings, PublishedCatalogEntry, RelatedLinksOrganizationStyle } from '../types';
-import { generateResourceContent } from '../lib/gemini';
+import { generateResourceContent, generateMasterHubIntro } from '../lib/gemini';
 import { db, auth, handleFirestoreError, OperationType } from '../lib/firebase';
 import { collection, setDoc, doc, deleteDoc } from 'firebase/firestore';
 import { saveDraftsLocally } from "../lib/storage";
 import { useSecurityPin } from "../context/SecurityPinContext";
 import { findCannibalizationMatches } from "../lib/seoUtils";
 import { formatWpSiteOptionLabel } from "../lib/editorialConfig";
+import {
+  buildCommunityCtaHtml,
+  getFilledSocialLinkItems,
+  hasOutdatedSocialLinks,
+  replaceOrInjectCommunityCtaHtml,
+  resolveEffectiveSocialLinks,
+} from "../lib/socialLinks";
+import {
+  buildMasterResourceHubHtml,
+  extractMasterHubEntries,
+  MasterHubLayoutMode,
+  suggestMasterHubTitle,
+} from "../lib/resourceMasterHub";
 import {
   cancelUploadItem,
   clearFinishedUploads,
@@ -53,6 +66,7 @@ interface ResourceGeneratorProps {
   onComplete: (draft: ArticleDraft) => void;
   onEdit: (draft: ArticleDraft) => void;
   lastEditedDraftId?: string | null;
+  onOpenSocialSettings?: () => void;
 }
 
 const GRADE_GROUPS = [
@@ -95,7 +109,7 @@ const EXAM_TYPES = ['Term Opener', 'Mid Term', 'End Term', 'End Year', 'CAT', 'J
 const DEFAULT_CATEGORIES = ['Assessments', 'Notes', 'Schemes of Work', 'Lesson Plans', 'Revision Materials'];
 const YEARS = ['2024', '2025', '2026', '2027'];
 
-const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts, setDrafts, onComplete, onEdit, lastEditedDraftId }) => {
+const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts, setDrafts, onComplete, onEdit, lastEditedDraftId, onOpenSocialSettings }) => {
   const { requirePinConfirmation } = useSecurityPin();
   const categories = settings.categories && settings.categories.length > 0 ? settings.categories : DEFAULT_CATEGORIES;
   const [loading, setLoading] = useState(false);
@@ -158,6 +172,20 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
   const [catalogSiteScope, setCatalogSiteScope] = useState<"selected" | "all">("selected");
   const [fixingDraftId, setFixingDraftId] = useState<string | null>(null);
 
+  // Recent Resources selection, filtering, social refresh & Master Hub Compiler state
+  const [recentSearch, setRecentSearch] = useState("");
+  const [recentSiteFilter, setRecentSiteFilter] = useState("all");
+  const [selectedResourceDraftIds, setSelectedResourceDraftIds] = useState<string[]>([]);
+  const [isRefreshingSocial, setIsRefreshingSocial] = useState(false);
+  const [socialRefreshBanner, setSocialRefreshBanner] = useState<string | null>(null);
+  const [showMasterCompiler, setShowMasterCompiler] = useState(false);
+  const [masterTitle, setMasterTitle] = useState("");
+  const [masterLayoutMode, setMasterLayoutMode] = useState<MasterHubLayoutMode>("combined");
+  const [masterPostType, setMasterPostType] = useState<"page" | "post">("page");
+  const [masterSiteId, setMasterSiteId] = useState<string>(settings.sites[0]?.id || "");
+  const [masterUseAiIntro, setMasterUseAiIntro] = useState(false);
+  const [isCompilingMaster, setIsCompilingMaster] = useState(false);
+
   useEffect(() => {
     if ((!selectedSiteId || !settings.sites.some(s => s.id === selectedSiteId)) && settings.sites.length > 0) {
       setSelectedSiteId(settings.sites[0].id);
@@ -187,6 +215,78 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
     () => normalizeCatalogHost(selectedSite?.wpUrl),
     [selectedSite?.wpUrl]
   );
+
+  const effectiveSocialLinks = useMemo(
+    () => resolveEffectiveSocialLinks(settings, selectedSite),
+    [settings, selectedSite]
+  );
+  const activeSocialItems = useMemo(
+    () => getFilledSocialLinkItems(effectiveSocialLinks),
+    [effectiveSocialLinks]
+  );
+
+  const resourceDrafts = useMemo(
+    () => [...drafts].filter((d) => d.type === "resource").sort((a, b) => b.createdAt - a.createdAt),
+    [drafts]
+  );
+
+  const filteredResourceDrafts = useMemo(() => {
+    const q = recentSearch.trim().toLowerCase();
+    return resourceDrafts.filter((d) => {
+      const active = (d.versions || []).find((v) => v.id === d.activeVersionId) || (d.versions || [])[0];
+      if (!active) return false;
+      const siteId = active.targetSiteId || d.targetSiteId || "";
+      if (recentSiteFilter !== "all" && siteId !== recentSiteFilter) return false;
+      if (q) {
+        const hay = `${active.title} ${active.excerpt || ""} ${active.resourceData?.grade || ""} ${active.resourceData?.year || ""} ${active.resourceData?.category || ""} ${active.resourceData?.term || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [resourceDrafts, recentSearch, recentSiteFilter]);
+
+  const draftsNeedingSocialRefresh = useMemo(() => {
+    return resourceDrafts.filter((d) => {
+      const active = (d.versions || []).find((v) => v.id === d.activeVersionId) || (d.versions || [])[0];
+      if (!active) return false;
+      const site = settings.sites.find((s) => s.id === (active.targetSiteId || d.targetSiteId || selectedSiteId));
+      const links = resolveEffectiveSocialLinks(settings, site);
+      return hasOutdatedSocialLinks(active.content || "", links, site?.name || active.siteName || undefined);
+    });
+  }, [resourceDrafts, settings, selectedSiteId]);
+
+  const selectedMasterDrafts = useMemo(() => {
+    const selectedSet = new Set(selectedResourceDraftIds);
+    return resourceDrafts.filter((d) => selectedSet.has(d.id));
+  }, [resourceDrafts, selectedResourceDraftIds]);
+
+  const masterEntries = useMemo(
+    () => extractMasterHubEntries(selectedMasterDrafts, catalog),
+    [selectedMasterDrafts, catalog]
+  );
+
+  const masterSummary = useMemo(() => {
+    const totalFiles = masterEntries.reduce((sum, e) => sum + e.files.length, 0);
+    const publishedCount = masterEntries.filter((e) => e.isLivePublished).length;
+    return {
+      subjectCount: masterEntries.length,
+      totalFiles,
+      publishedCount,
+      unpublishedCount: masterEntries.length - publishedCount,
+    };
+  }, [masterEntries]);
+
+  useEffect(() => {
+    if (selectedMasterDrafts.length > 0 && showMasterCompiler && !masterTitle.trim()) {
+      setMasterTitle(suggestMasterHubTitle(selectedMasterDrafts));
+    }
+  }, [selectedMasterDrafts, showMasterCompiler]);
+
+  useEffect(() => {
+    if ((!masterSiteId || !settings.sites.some((s) => s.id === masterSiteId)) && selectedSiteId) {
+      setMasterSiteId(selectedSiteId);
+    }
+  }, [selectedSiteId, settings.sites, masterSiteId]);
 
   const resourceCannibalizationMatches = useMemo(() => {
     const probeTitle = [data.grade, data.term, data.examType, data.year, data.category].filter(Boolean).join(" ");
@@ -364,6 +464,242 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
     }
   };
 
+  const handleBulkRefreshSocialLinks = async () => {
+    const uid = auth.currentUser?.uid;
+    if (!uid) return;
+
+    const candidatePool =
+      selectedResourceDraftIds.length > 0
+        ? resourceDrafts.filter((d) => selectedResourceDraftIds.includes(d.id))
+        : draftsNeedingSocialRefresh;
+
+    if (candidatePool.length === 0) {
+      setSocialRefreshBanner("All resource drafts already match your current Community Social Links.");
+      return;
+    }
+
+    setIsRefreshingSocial(true);
+    setSocialRefreshBanner(null);
+    setError(null);
+    try {
+      const updatedMap = new Map<string, ArticleDraft>();
+      for (const draftItem of candidatePool) {
+        const activeVer =
+          (draftItem.versions || []).find((v) => v.id === draftItem.activeVersionId) ||
+          (draftItem.versions || [])[0];
+        if (!activeVer) continue;
+        const site = settings.sites.find(
+          (s) => s.id === (activeVer.targetSiteId || draftItem.targetSiteId || selectedSiteId)
+        );
+        const effLinks = resolveEffectiveSocialLinks(settings, site);
+        const ctaHtml = buildCommunityCtaHtml(effLinks, site?.name || activeVer.siteName || undefined);
+        const nextContent = replaceOrInjectCommunityCtaHtml(activeVer.content || "", ctaHtml);
+        if (nextContent === (activeVer.content || "")) continue;
+
+        const updatedVer: ArticleVersion = {
+          ...activeVer,
+          content: nextContent,
+        };
+        const updatedDraft: ArticleDraft = {
+          ...draftItem,
+          versions: (draftItem.versions || []).map((v) => (v.id === activeVer.id ? updatedVer : v)),
+        };
+        updatedMap.set(draftItem.id, updatedDraft);
+      }
+
+      if (updatedMap.size === 0) {
+        setSocialRefreshBanner("No drafts needed social link updates.");
+        return;
+      }
+
+      const nextDrafts = drafts.map((d) => updatedMap.get(d.id) || d);
+      setDrafts(nextDrafts);
+      saveDraftsLocally(uid, nextDrafts);
+
+      for (const changed of updatedMap.values()) {
+        await setDoc(doc(db, "drafts", changed.id), sanitizeForFirestore(changed));
+      }
+
+      setSocialRefreshBanner(
+        `Updated community social links on ${updatedMap.size} resource draft${
+          updatedMap.size === 1 ? "" : "s"
+        }. Open any already-published draft and click "Update WP" to sync live pages.`
+      );
+    } catch (err: any) {
+      setError(err?.message || "Failed to refresh social links on drafts.");
+    } finally {
+      setIsRefreshingSocial(false);
+    }
+  };
+
+  const toggleSelectResourceDraft = (id: string) => {
+    setSelectedResourceDraftIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
+
+  const openMasterCompiler = () => {
+    if (selectedMasterDrafts.length === 0) return;
+    setMasterTitle(suggestMasterHubTitle(selectedMasterDrafts));
+    const firstSiteId =
+      selectedMasterDrafts
+        .map((d) => {
+          const active = (d.versions || []).find((v) => v.id === d.activeVersionId) || (d.versions || [])[0];
+          return active?.targetSiteId || d.targetSiteId || "";
+        })
+        .find(Boolean) || selectedSiteId || settings.sites[0]?.id || "";
+    setMasterSiteId(firstSiteId);
+    setShowMasterCompiler(true);
+  };
+
+  const handleCompileMasterHub = async () => {
+    const uid = auth.currentUser?.uid;
+    if (!uid) {
+      setError("User not authenticated");
+      return;
+    }
+    if (masterEntries.length === 0) {
+      setError("Select at least one resource draft to compile.");
+      return;
+    }
+
+    setIsCompilingMaster(true);
+    setError(null);
+    try {
+      const targetSite = settings.sites.find((s) => s.id === masterSiteId) || selectedSite;
+      const effSocial = resolveEffectiveSocialLinks(settings, targetSite);
+      const finalTitle = masterTitle.trim() || suggestMasterHubTitle(selectedMasterDrafts);
+
+      let aiIntroParagraphs: string[] | undefined;
+      let aiExcerpt: string | undefined;
+      if (masterUseAiIntro) {
+        try {
+          const introRes = await generateMasterHubIntro(
+            {
+              title: finalTitle,
+              subjects: masterEntries.map((e) => e.subject),
+              totalFiles: masterSummary.totalFiles,
+              siteName: targetSite?.name,
+            },
+            settings.apiOptimizationSettings
+          );
+          if (introRes.introParagraphs.length > 0) aiIntroParagraphs = introRes.introParagraphs;
+          if (introRes.excerpt) aiExcerpt = introRes.excerpt;
+        } catch (aiErr) {
+          console.warn("AI intro fallback to deterministic summary:", aiErr);
+        }
+      }
+
+      const relatedMatches = autoAddRelatedLinks
+        ? findSmartRelatedCatalogLinks({
+            catalog,
+            drafts,
+            sites: settings.sites,
+            userId: uid,
+            targetSiteId: targetSite?.id,
+            targetSiteHost: normalizeCatalogHost(targetSite?.wpUrl),
+            grade: masterEntries[0]?.grade,
+            category: masterEntries[0]?.category,
+            keywords: masterEntries.map((e) => e.subject),
+            currentTitle: finalTitle,
+            maxLinks: maxRelatedLinks,
+          })
+        : [];
+      const relatedHtml =
+        relatedMatches.length > 0
+          ? buildOrganizedRelatedLinksHtml({
+              links: relatedMatches,
+              heading: `More ${masterEntries[0]?.grade || "CBC"} Teaching Resources`,
+              style: linkStyle,
+            })
+          : "";
+
+      const compiled = buildMasterResourceHubHtml({
+        title: finalTitle,
+        introParagraphs: aiIntroParagraphs,
+        entries: masterEntries,
+        layoutMode: masterLayoutMode,
+        communityLinks: effSocial,
+        site: targetSite,
+        relatedLinksHtml: relatedHtml,
+      });
+
+      const allFiles: ResourceFile[] = masterEntries.flatMap((e) =>
+        e.files.map((f) => ({
+          ...f,
+          subject: f.subject || e.subject,
+        }))
+      );
+
+      const draftId = `hub_${Math.random().toString(36).slice(2, 11)}`;
+      const versionId = `v_${Math.random().toString(36).slice(2, 11)}`;
+
+      const compiledResourceData: ResourceData = {
+        grade: masterEntries[0]?.grade || data.grade,
+        term: Array.from(new Set(masterEntries.map((e) => e.term).filter(Boolean))).join(" / ") || data.term,
+        year: masterEntries[0]?.year || data.year,
+        category: masterEntries[0]?.category || data.category,
+        files: allFiles,
+        masterHubMeta: {
+          layoutMode: masterLayoutMode,
+          sourceDraftIds: masterEntries.map((e) => e.draftId),
+          targetWpPostType: masterPostType,
+        },
+      };
+
+      const version: ArticleVersion = {
+        id: versionId,
+        draftId,
+        userId: uid,
+        versionNumber: 1,
+        title: compiled.title,
+        content: compiled.html,
+        excerpt: aiExcerpt || compiled.excerpt,
+        seoKeywords: compiled.seoKeywords,
+        tags: compiled.tags,
+        categories: compiled.categories,
+        scores: { seo: 92, plagiarism: 98, aiSearch: 90 },
+        createdAt: Date.now(),
+        status: "draft",
+        targetSiteId: targetSite?.id || undefined,
+        siteName: targetSite?.name || undefined,
+        resourceData: compiledResourceData,
+        socialMediaSnippets: [],
+      };
+
+      const newDraft: ArticleDraft = {
+        id: draftId,
+        userId: uid,
+        activeVersionId: versionId,
+        type: "resource",
+        status: "draft",
+        targetSiteId: targetSite?.id || null,
+        notesDestination: {
+          type: masterPostType === "page" ? "pages" : "posts",
+          createParentPagePerSeries: false,
+          sequentialMenuOrder: false,
+        },
+        versions: [version],
+        imageSuggestions: [],
+        uploadedImages: [],
+        createdAt: Date.now(),
+      };
+
+      const nextDrafts = [...drafts, newDraft];
+      setDrafts(nextDrafts);
+      saveDraftsLocally(uid, nextDrafts);
+      await setDoc(doc(db, "drafts", newDraft.id), sanitizeForFirestore(newDraft));
+
+      setShowMasterCompiler(false);
+      setSelectedResourceDraftIds([]);
+      onComplete(newDraft);
+    } catch (err: any) {
+      setError(err?.message || "Failed to compile All-Subjects Master Hub page.");
+    } finally {
+      setIsCompilingMaster(false);
+    }
+  };
+
   useEffect(() => {
     const newlyCompleted = uploadBatch.items.filter(
       (it) => it.status === "completed" && it.wpUrl && !it.attachedToResource
@@ -488,6 +824,7 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
         autoAddRelatedLinks,
         linkOrganizationStyle: linkStyle,
         siteName: selectedSite?.name,
+        communitySocialLinks: effectiveSocialLinks,
       });
       
       const user = auth.currentUser;
@@ -1320,6 +1657,52 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
             )}
           </div>
 
+          {/* Community Social Links Preview Card */}
+          <div className="p-4 rounded-2xl bg-muted/25 border border-border flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-1.5 min-w-0">
+              <div className="flex items-center gap-2 text-xs font-bold text-foreground">
+                <Share2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                <span>
+                  Community CTA Links for {selectedSite?.name || "Resource Pages"}
+                </span>
+                <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[10px] font-bold">
+                  {activeSocialItems.length} Active
+                </span>
+              </div>
+              {activeSocialItems.length > 0 ? (
+                <div className="flex flex-wrap gap-1.5">
+                  {activeSocialItems.map((item) => (
+                    <span
+                      key={item.key}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold"
+                      style={{
+                        backgroundColor: item.bgColor,
+                        color: item.textColor,
+                        border: `1px solid ${item.borderColor}`,
+                      }}
+                    >
+                      {item.label}
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  No community social URLs configured yet. Outdated Telegram blocks are omitted cleanly.
+                </p>
+              )}
+            </div>
+            {onOpenSocialSettings && (
+              <button
+                type="button"
+                onClick={onOpenSocialSettings}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-card border border-border hover:bg-muted text-xs font-bold text-foreground shrink-0 self-start sm:self-center transition-colors"
+              >
+                <SettingsIcon className="w-3.5 h-3.5 text-info" />
+                Configure Social Links
+              </button>
+            )}
+          </div>
+
           {error && (
             <div className="p-4 bg-destructive/10 border border-destructive/20 rounded-xl flex items-center gap-3 text-destructive">
               <AlertCircle className="w-5 h-5" />
@@ -1350,21 +1733,287 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
       </div>
 
       {/* Recent Resources Section */}
-      <div className="mt-12">
-        <h3 className="text-xl font-bold text-foreground mb-4 flex items-center gap-2">
-          <History className="w-5 h-5 text-muted-foreground" /> Recent Resources
-        </h3>
+      <div className="mt-12 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <h3 className="text-xl font-bold text-foreground flex items-center gap-2">
+            <History className="w-5 h-5 text-muted-foreground" /> Recent Resources
+            <span className="text-xs font-bold px-2 py-0.5 rounded-full bg-muted text-muted-foreground">
+              {resourceDrafts.length}
+            </span>
+          </h3>
 
-        {drafts.filter(d => d.type === "resource").length === 0 ? (
+          <div className="flex flex-wrap items-center gap-2">
+            {(draftsNeedingSocialRefresh.length > 0 || selectedResourceDraftIds.length > 0) && (
+              <button
+                type="button"
+                onClick={handleBulkRefreshSocialLinks}
+                disabled={isRefreshingSocial}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-800 dark:text-amber-200 text-xs font-bold transition-colors disabled:opacity-50"
+                title="Replace outdated Telegram/social links across saved Resource Hub drafts with your configured Community Links"
+              >
+                {isRefreshingSocial ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5" />
+                )}
+                {selectedResourceDraftIds.length > 0
+                  ? `Update Social Links (${selectedResourceDraftIds.length} selected)`
+                  : `Replace Outdated Social Links (${draftsNeedingSocialRefresh.length})`}
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={openMasterCompiler}
+              disabled={selectedResourceDraftIds.length === 0}
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-primary hover:bg-primary-hover text-white text-xs font-bold transition-colors disabled:opacity-40 disabled:cursor-not-allowed shadow-sm"
+              title="Select subject pages below to compile one All-Subjects Master Roundup page"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              Compile All-Subjects Page ({selectedResourceDraftIds.length})
+            </button>
+          </div>
+        </div>
+
+        {socialRefreshBanner && (
+          <div className="p-3.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs font-medium text-emerald-800 dark:text-emerald-200 flex items-center justify-between gap-3">
+            <span>{socialRefreshBanner}</span>
+            <button type="button" onClick={() => setSocialRefreshBanner(null)} className="p-1 hover:opacity-70">
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Filter & Multi-Select Bar */}
+        {resourceDrafts.length > 0 && (
+          <div className="p-3 rounded-2xl bg-card border border-border flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2 flex-1 min-w-[220px]">
+              <div className="relative flex-1 min-w-[180px] max-w-sm">
+                <Search className="w-3.5 h-3.5 text-muted-foreground absolute left-3 top-2.5" />
+                <input
+                  type="text"
+                  value={recentSearch}
+                  onChange={(e) => setRecentSearch(e.target.value)}
+                  placeholder="Filter by grade, year, subject (e.g. 2027 Grade 11)..."
+                  className="w-full pl-8 pr-3 py-1.5 bg-background border border-border rounded-xl text-xs outline-none"
+                />
+              </div>
+              <select
+                value={recentSiteFilter}
+                onChange={(e) => setRecentSiteFilter(e.target.value)}
+                className="bg-background border border-border rounded-xl px-2.5 py-1.5 text-xs text-foreground outline-none"
+              >
+                <option value="all">All Sites</option>
+                {settings.sites.map((s) => (
+                  <option key={s.id} value={s.id}>{s.name || s.wpUrl}</option>
+                ))}
+              </select>
+            </div>
+            <div className="flex items-center gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  const visibleIds = filteredResourceDrafts.map((d) => d.id);
+                  const allSelected = visibleIds.length > 0 && visibleIds.every((id) => selectedResourceDraftIds.includes(id));
+                  if (allSelected) {
+                    setSelectedResourceDraftIds((prev) => prev.filter((id) => !visibleIds.includes(id)));
+                  } else {
+                    setSelectedResourceDraftIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
+                  }
+                }}
+                className="px-2.5 py-1 rounded-lg bg-muted hover:bg-muted-hover text-foreground font-semibold"
+              >
+                {filteredResourceDrafts.length > 0 && filteredResourceDrafts.every((d) => selectedResourceDraftIds.includes(d.id))
+                  ? "Unselect Matching"
+                  : `Select Matching (${filteredResourceDrafts.length})`}
+              </button>
+              {selectedResourceDraftIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedResourceDraftIds([]);
+                    setShowMasterCompiler(false);
+                  }}
+                  className="px-2.5 py-1 rounded-lg text-muted-foreground hover:text-foreground font-semibold"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Compile All-Subjects Master Roundup Panel */}
+        {showMasterCompiler && selectedMasterDrafts.length > 0 && (
+          <div className="p-5 sm:p-6 rounded-2xl bg-card border-2 border-primary/40 shadow-lg space-y-5">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h4 className="text-base font-bold text-foreground flex items-center gap-2">
+                  <Layers className="w-4 h-4 text-primary" />
+                  Compile All-Subjects Master Hub ({masterSummary.subjectCount} Subjects &middot; {masterSummary.totalFiles} Files)
+                </h4>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  Combine selected subject resource drafts into one unified master directory page with your configured Community Social Links.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowMasterCompiler(false)}
+                className="p-1.5 rounded-lg hover:bg-muted text-muted-foreground"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              <div className="md:col-span-2 space-y-1.5">
+                <label className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Master Page Title</label>
+                <input
+                  type="text"
+                  value={masterTitle}
+                  onChange={(e) => setMasterTitle(e.target.value)}
+                  placeholder="2027 Grade 11 Notes – All Subjects"
+                  className="w-full px-3.5 py-2.5 bg-background border border-border rounded-xl text-sm font-semibold outline-none focus:ring-2 focus:ring-primary/30"
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Target WordPress Site</label>
+                <select
+                  value={masterSiteId}
+                  onChange={(e) => setMasterSiteId(e.target.value)}
+                  className="w-full px-3 py-2.5 bg-background border border-border rounded-xl text-sm outline-none"
+                >
+                  {settings.sites.map((site) => (
+                    <option key={site.id} value={site.id}>
+                      {formatWpSiteOptionLabel(site, settings.sites)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+              {(
+                [
+                  {
+                    id: "pages_grid" as const,
+                    title: "Subject Page Links Grid",
+                    desc: "Cards linking out to each subject's individual download page.",
+                    icon: LayoutGrid,
+                  },
+                  {
+                    id: "files_table" as const,
+                    title: "All-Files Master Table",
+                    desc: "One direct-download table listing all uploaded subject files.",
+                    icon: TableIcon,
+                  },
+                  {
+                    id: "combined" as const,
+                    title: "Combined (Grid + All Files)",
+                    desc: "Subject directory cards plus the complete direct-download table.",
+                    icon: Layers,
+                  },
+                ]
+              ).map((optCard) => {
+                const Icon = optCard.icon;
+                const active = masterLayoutMode === optCard.id;
+                return (
+                  <button
+                    key={optCard.id}
+                    type="button"
+                    onClick={() => setMasterLayoutMode(optCard.id)}
+                    className={`p-3.5 rounded-xl border text-left transition-all ${
+                      active
+                        ? "border-primary bg-primary/10 ring-1 ring-primary/30"
+                        : "border-border bg-background hover:bg-muted/40"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 font-bold text-xs text-foreground mb-1">
+                      <Icon className={`w-4 h-4 ${active ? "text-primary" : "text-muted-foreground"}`} />
+                      {optCard.title}
+                    </div>
+                    <p className="text-[11px] text-muted-foreground leading-relaxed">{optCard.desc}</p>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-border">
+              <div className="flex flex-wrap items-center gap-4">
+                <div className="flex items-center gap-2 text-xs">
+                  <span className="font-bold text-muted-foreground uppercase tracking-wider">Publish As:</span>
+                  <div className="inline-flex rounded-xl bg-muted p-1">
+                    {(["page", "post"] as const).map((pt) => (
+                      <button
+                        key={pt}
+                        type="button"
+                        onClick={() => setMasterPostType(pt)}
+                        className={`px-3 py-1 rounded-lg text-xs font-bold transition-colors ${
+                          masterPostType === pt
+                            ? "bg-card text-foreground shadow-sm"
+                            : "text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        WordPress {pt === "page" ? "Page" : "Post"}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <label className="inline-flex items-center gap-2 text-xs font-medium text-foreground cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={masterUseAiIntro}
+                    onChange={(e) => setMasterUseAiIntro(e.target.checked)}
+                    className="w-3.5 h-3.5 accent-primary"
+                  />
+                  Generate custom AI intro (uses minimal tokens)
+                </label>
+              </div>
+
+              <button
+                type="button"
+                onClick={handleCompileMasterHub}
+                disabled={isCompilingMaster || masterEntries.length === 0}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-primary hover:bg-primary-hover text-white text-xs font-bold transition-all disabled:opacity-50 shadow-md"
+              >
+                {isCompilingMaster ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin" /> Compiling Master Hub...
+                  </>
+                ) : (
+                  <>
+                    <Sparkles className="w-4 h-4" /> Compile &amp; Open in Editor
+                  </>
+                )}
+              </button>
+            </div>
+
+            {masterSummary.unpublishedCount > 0 && masterLayoutMode !== "files_table" && (
+              <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-800 dark:text-amber-200">
+                <strong>Note:</strong> {masterSummary.unpublishedCount} of {masterSummary.subjectCount} selected subject draft{masterSummary.unpublishedCount === 1 ? " is" : "s are"} not published to WordPress yet ({masterSummary.publishedCount} live link{masterSummary.publishedCount === 1 ? "" : "s"} found). Unpublished cards display a clean <em>&ldquo;Draft Page&rdquo;</em> badge without broken links, and any uploaded files still have live download buttons in <strong>Combined</strong> or <strong>All-Files Table</strong> mode.
+              </div>
+            )}
+          </div>
+        )}
+
+        {resourceDrafts.length === 0 ? (
           <div className="text-center py-16 bg-card rounded-2xl border border-border border-dashed">
             <FileText className="w-12 h-12 text-muted-foreground mx-auto mb-3" />
             <p className="text-muted-foreground font-medium">
               You haven't generated any resources yet.
             </p>
           </div>
+        ) : filteredResourceDrafts.length === 0 ? (
+          <div className="text-center py-12 bg-card rounded-2xl border border-border border-dashed">
+            <p className="text-muted-foreground text-sm font-medium">
+              No resource drafts match your current filter.
+            </p>
+          </div>
         ) : (
           <div className="space-y-4">
-            {[...drafts].filter(d => d.type === "resource").sort((a, b) => b.createdAt - a.createdAt).map((draft) => {
+            {filteredResourceDrafts.map((draft) => {
               const activeVersion = (draft.versions || []).find(v => v.id === draft.activeVersionId) || (draft.versions || [])[0];
               if (!activeVersion) return null;
               
@@ -1386,88 +2035,132 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
                 verifiedUrls: verifiedUrlSet,
                 downloadUrls: downloadUrlsSet,
               });
+              const draftSite = settings.sites.find(
+                (s) => s.id === (activeVersion.targetSiteId || draft.targetSiteId || selectedSiteId)
+              );
+              const draftEffectiveSocial = resolveEffectiveSocialLinks(settings, draftSite);
+              const needsSocialUpdate = hasOutdatedSocialLinks(
+                activeVersion.content || "",
+                draftEffectiveSocial,
+                draftSite?.name || activeVersion.siteName || undefined
+              );
+              const isSelected = selectedResourceDraftIds.includes(draft.id);
+              const isWpPage = draft.notesDestination?.type === "pages";
 
               return (
                 <div
                   key={draft.id}
                   data-draft-id={draft.id}
-                  className={`bg-card rounded-2xl shadow-sm border p-6 flex items-center justify-between hover:border-info/40 transition-all cursor-pointer group ${
-                    lastEditedDraftId === draft.id
-                      ? "border-primary ring-2 ring-primary/30"
-                      : "border-border"
+                  className={`bg-card rounded-2xl shadow-sm border p-5 sm:p-6 flex items-center justify-between hover:border-info/40 transition-all cursor-pointer group ${
+                    isSelected
+                      ? "border-primary bg-primary/5 ring-1 ring-primary/30"
+                      : lastEditedDraftId === draft.id
+                        ? "border-primary ring-2 ring-primary/30"
+                        : "border-border"
                   }`}
                   onClick={() => onEdit(draft)}
                 >
-                  <div className="flex-1 pr-6">
-                    <div className="flex flex-wrap items-center gap-3 mb-2">
-                      {lastEditedDraftId === draft.id && (
-                        <span className="flex items-center gap-1 text-[10px] font-bold text-primary bg-primary/10 px-2 py-0.5 rounded uppercase tracking-wider border border-primary/25">
-                          Last opened
-                        </span>
-                      )}
-                      {((activeVersion as any)?.status || (draft as any)?.status || "draft") === "published" ? (
-                        <span className="flex items-center gap-1 text-[10px] font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-500/15 px-2 py-0.5 rounded uppercase tracking-wider">
-                          <CheckCircle className="w-3 h-3" /> Published
-                        </span>
-                      ) : ((activeVersion as any)?.status || (draft as any)?.status || "draft") === "scheduled" ? (
-                        <span className="flex items-center gap-1 text-[10px] font-bold text-info bg-info/20 px-2 py-0.5 rounded uppercase tracking-wider">
-                          <Clock className="w-3 h-3" /> Scheduled
-                        </span>
-                      ) : (
-                        <span className="flex items-center gap-1 text-[10px] font-bold text-warning bg-warning/10 px-2 py-0.5 rounded uppercase tracking-wider">
-                          <Clock className="w-3 h-3" /> Draft
-                        </span>
-                      )}
-                      
-                      {uniquePublishedSites.length > 0 ? (
-                        uniquePublishedSites.map((siteName, idx) => (
-                          <span key={idx} className="flex items-center gap-1 text-[10px] font-bold text-muted-foreground bg-muted px-2 py-0.5 rounded uppercase tracking-wider border border-border">
-                            <Globe className="w-3 h-3" /> {siteName}
+                  <div className="flex items-start gap-3.5 flex-1 min-w-0 pr-4">
+                    <label
+                      className="pt-1 shrink-0 cursor-pointer"
+                      onClick={(e) => e.stopPropagation()}
+                      title="Select for All-Subjects Master Hub compilation or bulk social update"
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        onChange={() => toggleSelectResourceDraft(draft.id)}
+                        className="w-4 h-4 rounded accent-primary cursor-pointer"
+                      />
+                    </label>
+                    <div className="flex-1 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2.5 mb-2">
+                        {lastEditedDraftId === draft.id && (
+                          <span className="flex items-center gap-1 text-[10px] font-bold text-primary bg-primary/10 px-2 py-0.5 rounded uppercase tracking-wider border border-primary/25">
+                            Last opened
                           </span>
-                        ))
-                      ) : activeVersion.targetSiteId && (
-                        <span className="flex items-center gap-1 text-[10px] font-bold text-muted-foreground bg-muted px-2 py-0.5 rounded uppercase tracking-wider border border-border">
-                          <Globe className="w-3 h-3" /> {settings.sites.find(s => s.id === activeVersion.targetSiteId)?.name || settings.sites.find(s => s.id === activeVersion.targetSiteId)?.wpUrl.replace(/^https?:\/\//, '').replace(/\/$/, '') || "Unknown Site"}
-                        </span>
-                      )}
+                        )}
+                        {((activeVersion as any)?.status || (draft as any)?.status || "draft") === "published" ? (
+                          <span className="flex items-center gap-1 text-[10px] font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-500/15 px-2 py-0.5 rounded uppercase tracking-wider">
+                            <CheckCircle className="w-3 h-3" /> Published
+                          </span>
+                        ) : ((activeVersion as any)?.status || (draft as any)?.status || "draft") === "scheduled" ? (
+                          <span className="flex items-center gap-1 text-[10px] font-bold text-info bg-info/20 px-2 py-0.5 rounded uppercase tracking-wider">
+                            <Clock className="w-3 h-3" /> Scheduled
+                          </span>
+                        ) : (
+                          <span className="flex items-center gap-1 text-[10px] font-bold text-warning bg-warning/10 px-2 py-0.5 rounded uppercase tracking-wider">
+                            <Clock className="w-3 h-3" /> Draft
+                          </span>
+                        )}
 
-                      <span className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">
-                        {new Date(activeVersion.createdAt).toLocaleDateString()}
-                      </span>
-                      {activeVersion.scheduledAt && (
-                        <span className="text-[10px] font-bold text-info uppercase tracking-wider">
-                          📅 {new Date(activeVersion.scheduledAt).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}
+                        {isWpPage && (
+                          <span className="text-[10px] font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-500/15 px-2 py-0.5 rounded uppercase tracking-wider">
+                            WP Page
+                          </span>
+                        )}
+
+                        {activeVersion.resourceData?.masterHubMeta && (
+                          <span className="text-[10px] font-bold text-primary bg-primary/15 px-2 py-0.5 rounded uppercase tracking-wider">
+                            Master Hub
+                          </span>
+                        )}
+                        
+                        {uniquePublishedSites.length > 0 ? (
+                          uniquePublishedSites.map((siteName, idx) => (
+                            <span key={idx} className="flex items-center gap-1 text-[10px] font-bold text-muted-foreground bg-muted px-2 py-0.5 rounded uppercase tracking-wider border border-border">
+                              <Globe className="w-3 h-3" /> {siteName}
+                            </span>
+                          ))
+                        ) : activeVersion.targetSiteId && (
+                          <span className="flex items-center gap-1 text-[10px] font-bold text-muted-foreground bg-muted px-2 py-0.5 rounded uppercase tracking-wider border border-border">
+                            <Globe className="w-3 h-3" /> {settings.sites.find(s => s.id === activeVersion.targetSiteId)?.name || settings.sites.find(s => s.id === activeVersion.targetSiteId)?.wpUrl.replace(/^https?:\/\//, '').replace(/\/$/, '') || "Unknown Site"}
+                          </span>
+                        )}
+
+                        <span className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">
+                          {new Date(activeVersion.createdAt).toLocaleDateString()}
                         </span>
-                      )}
-                      <span className="text-[10px] font-bold text-muted-foreground uppercase">
-                        {(draft.versions || []).length} {(draft.versions || []).length === 1 ? 'Version' : 'Versions'}
-                      </span>
-                      {linkAudit.suspiciousLinks.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            handleAutoRepairDraftLinks(draft);
-                          }}
-                          disabled={fixingDraftId === draft.id}
-                          className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-700 dark:text-amber-300 bg-amber-500/15 hover:bg-amber-500/25 px-2 py-0.5 rounded border border-amber-500/30 transition-colors"
-                          title="Replace unverified/broken related links with verified live WordPress URLs"
-                        >
-                          {fixingDraftId === draft.id ? (
-                            <Loader2 className="w-3 h-3 animate-spin" />
-                          ) : (
-                            <Wrench className="w-3 h-3" />
-                          )}
-                          Auto-Fix {linkAudit.suspiciousLinks.length} Link{linkAudit.suspiciousLinks.length === 1 ? "" : "s"}
-                        </button>
-                      )}
+                        {activeVersion.scheduledAt && (
+                          <span className="text-[10px] font-bold text-info uppercase tracking-wider">
+                            📅 {new Date(activeVersion.scheduledAt).toLocaleString([], { dateStyle: 'short', timeStyle: 'short' })}
+                          </span>
+                        )}
+                        <span className="text-[10px] font-bold text-muted-foreground uppercase">
+                          {(draft.versions || []).length} {(draft.versions || []).length === 1 ? 'Version' : 'Versions'}
+                        </span>
+                        {needsSocialUpdate && (
+                          <span className="text-[10px] font-bold text-amber-700 dark:text-amber-300 bg-amber-500/15 px-2 py-0.5 rounded border border-amber-500/25">
+                            Social Links Update Ready
+                          </span>
+                        )}
+                        {linkAudit.suspiciousLinks.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleAutoRepairDraftLinks(draft);
+                            }}
+                            disabled={fixingDraftId === draft.id}
+                            className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-700 dark:text-amber-300 bg-amber-500/15 hover:bg-amber-500/25 px-2 py-0.5 rounded border border-amber-500/30 transition-colors"
+                            title="Replace unverified/broken related links with verified live WordPress URLs"
+                          >
+                            {fixingDraftId === draft.id ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Wrench className="w-3 h-3" />
+                            )}
+                            Auto-Fix {linkAudit.suspiciousLinks.length} Link{linkAudit.suspiciousLinks.length === 1 ? "" : "s"}
+                          </button>
+                        )}
+                      </div>
+                      <h4 className="text-lg font-bold text-foreground mb-1 group-hover:text-info transition-colors break-words">
+                        {activeVersion.title}
+                      </h4>
+                      <p className="text-sm text-muted-foreground line-clamp-2 leading-relaxed">
+                        {activeVersion.excerpt}
+                      </p>
                     </div>
-                    <h4 className="text-lg font-bold text-foreground mb-1 group-hover:text-info transition-colors break-words">
-                      {activeVersion.title}
-                    </h4>
-                    <p className="text-sm text-muted-foreground line-clamp-2 leading-relaxed">
-                      {activeVersion.excerpt}
-                    </p>
                   </div>
 
                   <div className="flex-shrink-0 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity flex items-center gap-2">

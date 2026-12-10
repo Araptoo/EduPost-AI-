@@ -44,7 +44,8 @@
         "userId": { "type": "string" },
         "sites": { "type": "array", "items": { "$ref": "WPSite" } },
         "brandVoice": { "type": "string" },
-        "apiOptimization": { "type": "string", "enum": ["quality", "balanced", "cost"] }
+        "apiOptimization": { "type": "string", "enum": ["quality", "balanced", "cost"] },
+        "communitySocialLinks": { "type": "object" }
       },
       "required": ["userId", "sites"]
     },
@@ -58,7 +59,8 @@
         "wpUrl": { "type": "string" },
         "username": { "type": "string" },
         "appPassword": { "type": "string" },
-        "allowedUserIds": { "type": "array", "items": { "type": "string" } }
+        "allowedUserIds": { "type": "array", "items": { "type": "string" } },
+        "communitySocialLinks": { "type": "object" }
       },
       "required": ["id", "name", "wpUrl", "username", "appPassword"]
     },

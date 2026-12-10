@@ -904,9 +904,24 @@ async function startServer() {
         }
       }
 
-      if (req.body.scheduledAt) {
-        postData.date = new Date(req.body.scheduledAt).toISOString();
-        postData.status = "future";
+      const scheduledInput = req.body.scheduledAtIso ?? req.body.scheduledAt;
+      if (scheduledInput !== undefined && scheduledInput !== null && scheduledInput !== "") {
+        const rawStr = String(scheduledInput).trim();
+        const parsedSchedule =
+          typeof scheduledInput === "number" || /^\d+$/.test(rawStr)
+            ? new Date(Number(scheduledInput))
+            : new Date(rawStr);
+        if (!Number.isNaN(parsedSchedule.getTime())) {
+          postData.date_gmt = parsedSchedule.toISOString();
+          if (
+            typeof scheduledInput === "string" &&
+            /(?:Z|[+-]\d{2}:\d{2})$/i.test(rawStr) &&
+            /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(rawStr)
+          ) {
+            postData.date = rawStr;
+          }
+          postData.status = req.body.status === "publish" ? "publish" : "future";
+        }
       }
 
       console.log(`Publishing to WP: ${method} ${url}`);
@@ -2064,6 +2079,10 @@ self.addEventListener("sync", (event) => {
       const {
         userId,
         topics,
+        batchItems,
+        autoAuditFix,
+        autoScheduleWp,
+        wpSites,
         generationOptions,
         personaId,
         personaInstructions,
@@ -2076,6 +2095,10 @@ self.addEventListener("sync", (event) => {
       const job = createBackgroundBulkJob({
         userId,
         topics,
+        batchItems,
+        autoAuditFix,
+        autoScheduleWp,
+        wpSites,
         generationOptions,
         personaId,
         personaInstructions,

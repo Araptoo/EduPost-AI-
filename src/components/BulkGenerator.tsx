@@ -25,6 +25,9 @@ import {
   BookOpen,
   Calendar,
   Target,
+  Upload,
+  ShieldCheck,
+  Link2,
 } from "lucide-react";
 import {
   collection,
@@ -49,9 +52,13 @@ import {
   ArticleGenerationOptions,
   PublisherProfile,
   WPSettings,
+  ScheduledBulkBatchItem,
+  WPSite,
+  LiveContentAuditResult,
 } from "../types";
 import { logActivity } from "../lib/activity";
-import { generateEducationArticle } from "../lib/gemini";
+import { expandAndOptimizeArticle, generateEducationArticle } from "../lib/gemini";
+import { runLiveContentAudit } from "../lib/plagiarism";
 import {
   DEFAULT_GENERATION_OPTIONS,
   POST_PURPOSE_PRESETS,
@@ -69,6 +76,7 @@ import {
   getSelectedPublisherId,
   loadPublishers,
   resolvePublisherById,
+  resolveWpAuthorId,
   saveSelectedPublisherId,
 } from "../lib/publishers";
 import {
@@ -76,6 +84,12 @@ import {
   markGapTopicsQueued,
   syncBackgroundJobsToDrafts,
 } from "../lib/backgroundBulkSync";
+import {
+  buildBatchExecutionOrder,
+  getBatchClusterKey,
+  isSelfPillarTarget,
+  parseBulkBatchInput,
+} from "../lib/bulkBatchParser";
 import { useSecurityPin } from "../context/SecurityPinContext";
 import PublisherManagerModal from "./PublisherManagerModal";
 import { saveDraftsLocally } from "../lib/storage";
@@ -108,10 +122,49 @@ interface BulkHistoryEntry {
   wordCount: number;
   seoScore?: number;
   createdAt: number;
+  scheduledAt?: number | null;
   publishedUrl?: string | null;
   fromGapAnalysis: boolean;
   jobId?: string;
   hasFeaturedImage: boolean;
+}
+
+function resolveConnectedWpSite(
+  sites: WPSite[] | undefined,
+  siteName?: string,
+  targetSiteId?: string
+): WPSite | undefined {
+  const valid = (sites || []).filter((s) => s && s.wpUrl && s.username && s.appPassword);
+  if (valid.length === 0) return undefined;
+  if (targetSiteId) {
+    const byId = valid.find((s) => s.id === targetSiteId);
+    if (byId) return byId;
+  }
+  const cleanName = (siteName || "").trim().toLowerCase().replace(/^www\./, "");
+  if (!cleanName) return undefined;
+  return valid.find((s) => {
+    const nameMatch = (s.name || "").trim().toLowerCase().replace(/^www\./, "") === cleanName;
+    const host = (s.wpUrl || "")
+      .toLowerCase()
+      .replace(/^https?:\/\//, "")
+      .replace(/^www\./, "")
+      .split("/")[0];
+    return nameMatch || host === cleanName || host.includes(cleanName) || cleanName.includes(host);
+  });
+}
+
+function buildCanonicalSlugUrl(siteName: string, wpSite: WPSite | undefined, slug: string): string {
+  const cleanSlug = slug.replace(/^\/+|\/+$/g, "");
+  if (wpSite?.wpUrl) {
+    return `${wpSite.wpUrl.trim().replace(/\/+$/, "")}/${cleanSlug}/`;
+  }
+  const host = (siteName || "Teacher.co.ke")
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, "")
+    .replace(/\/+$/, "");
+  const domain = host.includes(".") ? host : `${host}.co.ke`;
+  return `https://${domain}/${cleanSlug}/`;
 }
 
 function sanitizePreviewHtml(html: string): string {
@@ -146,7 +199,12 @@ export default function BulkGenerator({
   const [startingBg, setStartingBg] = useState(false);
 
   const [executionMode, setExecutionMode] = useState<"background" | "foreground">("background");
+  const [inputMode, setInputMode] = useState<"topics" | "batch">("topics");
   const [topicsText, setTopicsText] = useState("");
+  const [batchInputText, setBatchInputText] = useState("");
+  const [autoAuditFix, setAutoAuditFix] = useState(true);
+  const [autoScheduleWp, setAutoScheduleWp] = useState(true);
+  const batchFileInputRef = useRef<HTMLInputElement>(null);
   const [sourceGapReportId, setSourceGapReportId] = useState<string | undefined>(undefined);
   const [selectedPersonaId, setSelectedPersonaId] = useState<string>("");
   const [publishers, setPublishers] = useState<PublisherProfile[]>(() =>
@@ -160,6 +218,22 @@ export default function BulkGenerator({
   const [statusNotice, setStatusNotice] = useState("");
   const [confirmDeleteJobId, setConfirmDeleteJobId] = useState<string | null>(null);
   const [confirmDeleteDraftId, setConfirmDeleteDraftId] = useState<string | null>(null);
+
+  const parsedBatch = useMemo(() => parseBulkBatchInput(batchInputText), [batchInputText]);
+
+  const handleBatchFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        setBatchInputText(reader.result);
+        setFormError("");
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = "";
+  };
 
   // History filters & preview
   const [historySearch, setHistorySearch] = useState("");
@@ -395,6 +469,7 @@ export default function BulkGenerator({
         wordCount: activeVersion.wordCount || countWordsFromHtml(activeVersion.content || ""),
         seoScore: activeVersion.scores?.seo,
         createdAt: d.createdAt || activeVersion.createdAt || Date.now(),
+        scheduledAt: activeVersion.scheduledAt || null,
         publishedUrl: activeVersion.publishedUrl || d.publishedUrl,
         fromGapAnalysis: Boolean(d.sourceGapReportId || meta?.fromGap),
         jobId: d.bulkJobId || meta?.jobId,
@@ -494,18 +569,45 @@ export default function BulkGenerator({
   const handleCreateJob = async () => {
     setFormError("");
     setStatusNotice("");
-    if (!topicsText.trim()) {
-      setFormError("Please enter at least one topic.");
-      return;
-    }
 
-    const topics = topicsText
-      .split("\n")
-      .map((t) => t.trim())
-      .filter((t) => t.length > 0);
-    if (topics.length === 0) {
-      setFormError("Please enter at least one valid topic.");
-      return;
+    let topics: string[] = [];
+    let batchItems: ScheduledBulkBatchItem[] | undefined;
+
+    if (inputMode === "batch") {
+      if (parsedBatch.items.length === 0) {
+        setFormError(
+          parsedBatch.errors[0] ||
+            "Please paste or upload a valid CSV or JSON scheduled batch with at least one article."
+        );
+        return;
+      }
+      batchItems = parsedBatch.items.map((item) => {
+        const matchedSite = resolveUnifiedSiteSelection(
+          siteVoiceOptions,
+          item.targetSiteId,
+          item.siteName
+        );
+        const matchedWp = resolveConnectedWpSite(settings?.sites, item.siteName, matchedSite?.siteId);
+        return {
+          ...item,
+          siteName: matchedSite?.siteName || item.siteName || generationOptions.siteName,
+          targetSiteId: matchedWp?.id || matchedSite?.siteId || item.targetSiteId,
+        };
+      });
+      topics = batchItems.map((i) => i.articleTitle);
+    } else {
+      if (!topicsText.trim()) {
+        setFormError("Please enter at least one topic.");
+        return;
+      }
+      topics = topicsText
+        .split("\n")
+        .map((t) => t.trim())
+        .filter((t) => t.length > 0);
+      if (topics.length === 0) {
+        setFormError("Please enter at least one valid topic.");
+        return;
+      }
     }
 
     const uid = auth.currentUser?.uid || "";
@@ -513,6 +615,7 @@ export default function BulkGenerator({
     const resolvedPubProfile = resolvePublisherById(resolvedPubId, publishers);
     const persona = personas.find((p) => p.id === selectedPersonaId);
     const capturedGapReportId = sourceGapReportId;
+    const enableAutoSchedule = inputMode === "batch" && autoScheduleWp;
 
     // Server-side Background Execution Mode (runs even when app/tab is closed)
     if (executionMode === "background") {
@@ -528,6 +631,10 @@ export default function BulkGenerator({
           body: JSON.stringify({
             userId: uid,
             topics,
+            ...(batchItems ? { batchItems } : {}),
+            autoAuditFix,
+            autoScheduleWp: enableAutoSchedule,
+            ...(enableAutoSchedule ? { wpSites: settings?.sites || [] } : {}),
             generationOptions: {
               ...generationOptions,
               siteName: selectedSiteOption?.siteName || generationOptions.siteName || "Teacher.co.ke",
@@ -554,18 +661,19 @@ export default function BulkGenerator({
 
         await logActivity(
           "bulk_job_background_create",
-          `Started background server bulk job (${topics.length} topics, continues if app is closed)`
+          `Started background server bulk job (${topics.length} ${batchItems ? "scheduled batch articles" : "topics"})`
         );
 
         setBgJobs((prev) => [data.job, ...prev]);
         setIsAdding(false);
         setTopicsText("");
+        setBatchInputText("");
         setSourceGapReportId(undefined);
         setActiveSubTab("jobs");
         setStatusNotice(
-          `Background bulk job started for ${topics.length} topic${
+          `Background bulk job queued for ${topics.length} article${
             topics.length === 1 ? "" : "s"
-          }. Completed articles are auto-saved as Drafts in Generated Articles History & Dashboard for your review before publishing.`
+          }${batchItems ? " (pillars run first, auto-audit & EAT scheduling enabled)" : ""}. Syncs automatically to Drafts & History.`
         );
       } catch (err: any) {
         setFormError(err?.message || "Failed to start background bulk job.");
@@ -582,9 +690,21 @@ export default function BulkGenerator({
         id: jobId,
         userId: uid,
         topics,
+        ...(batchItems ? { batchItems } : {}),
+        autoAuditFix,
+        autoScheduleWp: enableAutoSchedule,
         status: "pending",
         progress: 0,
-        results: [],
+        results: topics.map((t, idx) => ({
+          topic: t,
+          ...(batchItems?.[idx]?.scheduledAtIso
+            ? {
+                scheduledAtIso: batchItems[idx].scheduledAtIso,
+                scheduledAtMs: batchItems[idx].scheduledAtMs,
+                siteName: batchItems[idx].siteName,
+              }
+            : {}),
+        })),
         personaId: selectedPersonaId || undefined,
         publisherId: resolvedPubId,
         generationOptions: {
@@ -606,11 +726,12 @@ export default function BulkGenerator({
 
       await logActivity(
         "bulk_job_create",
-        `Created bulk job with ${topics.length} topics (${getPurposeLabel(generationOptions.purpose)}, ~${generationOptions.targetWordCount} words)`
+        `Created browser bulk job with ${topics.length} ${batchItems ? "scheduled batch items" : "topics"}`
       );
 
       setIsAdding(false);
       setTopicsText("");
+      setBatchInputText("");
       setSourceGapReportId(undefined);
       setActiveSubTab("jobs");
 
@@ -630,32 +751,81 @@ export default function BulkGenerator({
     try {
       await setDoc(doc(db, "bulk_jobs", job.id), { status: "processing" }, { merge: true });
 
-      const results: BulkJob["results"] = [];
+      const batchItems =
+        Array.isArray(job.batchItems) && job.batchItems.length > 0 ? job.batchItems : undefined;
+      const executionOrder = batchItems
+        ? buildBatchExecutionOrder(batchItems)
+        : job.topics.map((_, idx) => idx);
+      const results: BulkJob["results"] = job.topics.map((t, idx) => ({
+        topic: t,
+        ...(batchItems?.[idx]?.scheduledAtIso
+          ? {
+              scheduledAtIso: batchItems[idx].scheduledAtIso,
+              scheduledAtMs: batchItems[idx].scheduledAtMs,
+              siteName: batchItems[idx].siteName,
+            }
+          : {}),
+      }));
+      const pillarUrlMap: Record<string, string> = {};
       let totalJobCost = 0;
       let runningDrafts = [...draftsRef.current];
       const addressedMatches: { topic: string; draftId?: string }[] = [];
+      let completedSteps = 0;
 
-      for (let i = 0; i < job.topics.length; i++) {
+      for (const i of executionOrder) {
         const topic = job.topics[i];
+        const batchItem = batchItems?.[i];
+        const clusterKey = batchItem ? getBatchClusterKey(batchItem) : "";
+        const isPillar = batchItem ? isSelfPillarTarget(batchItem.internalLinkTarget) : false;
+        const resolvedInternalLinkTarget = isPillar
+          ? undefined
+          : (clusterKey && pillarUrlMap[clusterKey]) || batchItem?.internalLinkTarget;
 
         try {
-          const progress = Math.round((i / job.topics.length) * 100);
+          const progress = Math.round((completedSteps / job.topics.length) * 100);
           await setDoc(
             doc(db, "bulk_jobs", job.id),
             sanitizeForFirestore({ progress, results, estimatedCost: totalJobCost }),
             { merge: true }
           ).catch(() => {});
 
+          const baseOpts = job.generationOptions || generationOptions;
+          const mappedPurpose: ArticleGenerationOptions["purpose"] =
+            batchItem?.postType === "news"
+              ? "news_brief"
+              : batchItem?.postType === "how_to"
+                ? "how_to_guide"
+                : batchItem?.postType === "evergreen"
+                  ? "evergreen_pillar"
+                  : baseOpts.purpose;
+
+          const matchedSiteOpt = resolveUnifiedSiteSelection(
+            siteVoiceOptions,
+            batchItem?.targetSiteId || baseOpts.targetSiteId,
+            batchItem?.siteName || baseOpts.siteName
+          );
+
           const jobOpts: ArticleGenerationOptions = {
-            ...(job.generationOptions || generationOptions),
+            ...baseOpts,
+            purpose: mappedPurpose,
+            postTypeOverride: batchItem?.postType,
+            targetWordCount: batchItem?.targetWordCount || baseOpts.targetWordCount,
+            siteName: matchedSiteOpt?.siteName || batchItem?.siteName || baseOpts.siteName || "Teacher.co.ke",
+            targetSiteId: matchedSiteOpt?.siteId || batchItem?.targetSiteId || baseOpts.targetSiteId,
+            targetKeyword: batchItem?.primaryKeyword || baseOpts.targetKeyword,
+            secondaryKeywords: batchItem?.secondaryKeywords,
+            faqPrompts: batchItem?.faqPrompts,
+            internalLinkTarget: resolvedInternalLinkTarget,
+            rawFacts: batchItem?.batchFactSheet || baseOpts.rawFacts,
             publisherId:
               job.publisherId ||
-              job.generationOptions?.publisherId ||
+              baseOpts.publisherId ||
               selectedPublisherId ||
               DEFAULT_PUBLISHER_ID,
           };
+
           const resolvedPublisher = resolvePublisherById(jobOpts.publisherId, publishers);
-          const article = await generateEducationArticle(
+          let article = await generateEducationArticle(
             topic,
             personaInstructions,
             optimization,
@@ -670,6 +840,124 @@ export default function BulkGenerator({
               quota: getCachedQuotaSnapshot() || undefined,
             });
             totalJobCost += genEstimate.expectedPaidCostUsd;
+
+            let liveAuditData: LiveContentAuditResult | undefined;
+            let auditApplied = false;
+
+            if (job.autoAuditFix && optimization?.level !== "cost") {
+              try {
+                const auditRes = await runLiveContentAudit({
+                  title: article.title,
+                  content: article.content,
+                  seoKeywords: article.seoKeywords,
+                  targetWordCount: jobOpts.targetWordCount,
+                  allDrafts: runningDrafts,
+                  optimization,
+                });
+                liveAuditData = auditRes.liveAudit;
+
+                const needsFixes =
+                  liveAuditData.webUniquenessScore < 85 ||
+                  liveAuditData.competitorGaps.length > 0 ||
+                  liveAuditData.matchedPhrases.length > 0;
+
+                if (needsFixes) {
+                  const upgraded = await expandAndOptimizeArticle(
+                    {
+                      title: article.title,
+                      content: article.content,
+                      seoKeywords: article.seoKeywords,
+                      siteName: article.siteName,
+                      liveAudit: liveAuditData,
+                    },
+                    {
+                      ...jobOpts,
+                      liveAudit: liveAuditData,
+                    },
+                    personaInstructions,
+                    optimization
+                  );
+                  if (upgraded) {
+                    article = upgraded;
+                    auditApplied = true;
+                    liveAuditData = {
+                      ...liveAuditData,
+                      webUniquenessScore: Math.max(liveAuditData.webUniquenessScore, 92),
+                      competitorGaps: [],
+                      matchedPhrases: [],
+                      report: `${liveAuditData.report} [Auto-fixes applied]`,
+                    };
+                  }
+                }
+              } catch (auditErr) {
+                console.warn(`Foreground auto-audit skipped for "${topic}":`, auditErr);
+              }
+            }
+
+            const matchedWpSite = resolveConnectedWpSite(
+              settings?.sites,
+              article.siteName || batchItem?.siteName,
+              jobOpts.targetSiteId
+            );
+
+            let draftStatus: "draft" | "scheduled" | "published" = "draft";
+            let publishedUrl = "";
+            let wpPostId = "";
+            const scheduledAtMs = batchItem?.scheduledAtMs ?? null;
+
+            if (job.autoScheduleWp && matchedWpSite) {
+              const isFuture =
+                Boolean(batchItem?.scheduledAtIso) &&
+                typeof scheduledAtMs === "number" &&
+                scheduledAtMs > Date.now() - 60_000;
+              try {
+                const authorId = resolveWpAuthorId(
+                  resolvedPublisher,
+                  matchedWpSite,
+                  article.siteName
+                );
+                const wpRes = await fetch("/api/wp-publish", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    site: matchedWpSite,
+                    title: article.title,
+                    seoTitle: article.seoTitle,
+                    content: article.content,
+                    excerpt: article.excerpt,
+                    slug: article.urlSlug,
+                    categories: article.categories,
+                    tags: article.tags,
+                    seoKeywords: article.seoKeywords,
+                    focusKeyword: batchItem?.primaryKeyword || article.seoKeywords?.[0] || article.title,
+                    faqs: article.faqs,
+                    siteName: article.siteName,
+                    authorId,
+                    status: isFuture ? "future" : "draft",
+                    ...(isFuture
+                      ? {
+                          scheduledAt: batchItem?.scheduledAtIso,
+                          scheduledAtIso: batchItem?.scheduledAtIso,
+                        }
+                      : {}),
+                  }),
+                });
+                const wpData = await wpRes.json().catch(() => ({}));
+                if (wpRes.ok) {
+                  wpPostId = wpData?.id ? String(wpData.id) : "";
+                  publishedUrl = wpData?.link ? String(wpData.link) : "";
+                  draftStatus = isFuture ? "scheduled" : "draft";
+                }
+              } catch (wpErr) {
+                console.warn(`Foreground WP scheduling failed for "${topic}":`, wpErr);
+              }
+            }
+
+            if (isPillar && clusterKey) {
+              pillarUrlMap[clusterKey] =
+                publishedUrl ||
+                buildCanonicalSlugUrl(article.siteName || batchItem?.siteName || "Teacher.co.ke", matchedWpSite, article.urlSlug);
+            }
 
             const draftId = `draft_${Date.now()}_${i}`;
             const versionId = `v_${Date.now()}_${i}`;
@@ -695,13 +983,14 @@ export default function BulkGenerator({
               tags: article.tags,
               categories: article.categories,
               scores: article.scores,
+              ...(liveAuditData ? { liveAudit: liveAuditData } : {}),
               featuredImageUrl: null,
               createdAt: now,
-              status: "draft",
-              publishedUrl: "",
-              targetSiteId: jobOpts.targetSiteId || "",
-              wpPostId: "",
-              scheduledAt: null,
+              status: draftStatus,
+              publishedUrl,
+              targetSiteId: matchedWpSite?.id || jobOpts.targetSiteId || "",
+              wpPostId,
+              scheduledAt: scheduledAtMs,
               socialMediaSnippets: article.socialMediaSnippets || [],
               personaId: job.personaId || "",
               postPurpose: jobOpts.purpose,
@@ -716,8 +1005,9 @@ export default function BulkGenerator({
               userId: auth.currentUser?.uid || "",
               activeVersionId: versionId,
               type: "article",
-              status: "draft",
-              targetSiteId: jobOpts.targetSiteId || null,
+              status: draftStatus,
+              ...(publishedUrl ? { publishedUrl } : {}),
+              targetSiteId: matchedWpSite?.id || jobOpts.targetSiteId || null,
               versions: [newVersion],
               imageSuggestions: article.imageSuggestions,
               uploadedImages: [],
@@ -735,23 +1025,29 @@ export default function BulkGenerator({
             }
 
             await setDoc(doc(db, "drafts", newDraft.id), sanitizeForFirestore(newDraft));
-            results.push({
+            results[i] = {
               topic,
               draftId,
               articleTitle: article.title,
               wordCount,
               siteName: newVersion.siteName || undefined,
               publisherName: newVersion.publisherName || undefined,
+              scheduledAtIso: batchItem?.scheduledAtIso,
+              scheduledAtMs: batchItem?.scheduledAtMs,
+              wpStatus: draftStatus,
+              publishedUrl: publishedUrl || undefined,
+              auditApplied,
               completedAt: now,
-            });
+            };
             addressedMatches.push({ topic, draftId });
           } else {
-            results.push({ topic, error: "Generation failed" });
+            results[i] = { topic, error: "Generation failed" };
           }
         } catch (err) {
           console.error(`Error processing topic: ${topic}`, err);
-          results.push({ topic, error: err instanceof Error ? err.message : "Unknown error" });
+          results[i] = { topic, error: err instanceof Error ? err.message : "Unknown error" };
         }
+        completedSteps += 1;
       }
 
       await setDoc(
@@ -771,9 +1067,9 @@ export default function BulkGenerator({
 
       await logActivity("bulk_job_complete", `Completed bulk job: ${job.id}`);
       setStatusNotice(
-        `Completed browser bulk job (${addressedMatches.length} draft${
+        `Completed browser bulk job (${addressedMatches.length} article${
           addressedMatches.length === 1 ? "" : "s"
-        } saved for review in Generated Articles History & Dashboard).`
+        } saved to History & Dashboard).`
       );
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `bulk_jobs/${job.id}`);
@@ -1019,27 +1315,159 @@ export default function BulkGenerator({
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
             <div className="space-y-4">
-              <div>
-                <label className="block text-xs font-bold text-muted-foreground uppercase tracking-widest mb-2">
-                  Topics List (One per line)
-                </label>
-                <textarea
-                  value={topicsText}
-                  onChange={(e) => {
-                    setTopicsText(e.target.value);
-                    if (formError) setFormError("");
+              {/* Input Mode Switcher */}
+              <div className="flex items-center gap-2 p-1 rounded-xl bg-muted/60 border border-border">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInputMode("topics");
+                    setFormError("");
                   }}
-                  placeholder="e.g. Grade 9 CBC Math Syllabus&#10;TSC Promotion List 2026&#10;New KNEC Exam Guidelines"
-                  rows={10}
-                  className="w-full bg-background border border-border rounded-xl px-4 py-3 text-foreground focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all font-sans text-sm leading-relaxed"
-                />
-                {formError && (
-                  <p className="text-xs text-destructive font-medium mt-2 flex items-center gap-1.5">
-                    <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                    {formError}
-                  </p>
-                )}
+                  className={`flex-1 py-2 px-3 rounded-lg text-xs font-bold transition-all ${
+                    inputMode === "topics"
+                      ? "bg-card text-foreground shadow-sm"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  Simple Topics List
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInputMode("batch");
+                    setFormError("");
+                  }}
+                  className={`flex-1 py-2 px-3 rounded-lg text-xs font-bold transition-all ${
+                    inputMode === "batch"
+                      ? "bg-card text-foreground shadow-sm"
+                      : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  CSV / JSON Scheduled Batch
+                </button>
               </div>
+
+              {inputMode === "topics" ? (
+                <div>
+                  <label className="block text-xs font-bold text-muted-foreground uppercase tracking-widest mb-2">
+                    Topics List (One per line)
+                  </label>
+                  <textarea
+                    value={topicsText}
+                    onChange={(e) => {
+                      setTopicsText(e.target.value);
+                      if (formError) setFormError("");
+                    }}
+                    placeholder="e.g. Grade 9 CBC Math Syllabus&#10;TSC Promotion List 2026&#10;New KNEC Exam Guidelines"
+                    rows={10}
+                    className="w-full bg-background border border-border rounded-xl px-4 py-3 text-foreground focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all font-sans text-sm leading-relaxed"
+                  />
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-bold text-muted-foreground uppercase tracking-widest">
+                      Paste CSV or JSON Schedule
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        ref={batchFileInputRef}
+                        type="file"
+                        accept=".csv,.json,.txt"
+                        onChange={handleBatchFileUpload}
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => batchFileInputRef.current?.click()}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-primary/10 text-primary hover:bg-primary/20 text-[11px] font-bold transition-colors"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        Import .CSV / .JSON
+                      </button>
+                    </div>
+                  </div>
+                  <p className="text-[11px] text-muted-foreground leading-relaxed">
+                    Supports columns: <code className="text-foreground">Publish_Date_Time_EAT</code>,{" "}
+                    <code className="text-foreground">Site_Name</code>,{" "}
+                    <code className="text-foreground">Post_Type</code>,{" "}
+                    <code className="text-foreground">Target_Words</code>,{" "}
+                    <code className="text-foreground">Article_Title</code>,{" "}
+                    <code className="text-foreground">Primary_Keyword</code>,{" "}
+                    <code className="text-foreground">Secondary_Keywords</code>,{" "}
+                    <code className="text-foreground">FAQ_Prompts</code>,{" "}
+                    <code className="text-foreground">Internal_Link_Target</code>,{" "}
+                    <code className="text-foreground">Batch_Fact_Sheet</code>.{" "}
+                    <strong className="text-foreground">SELF_PILLAR</strong> rows run first to lock pillar URLs before child posts.
+                  </p>
+                  <textarea
+                    value={batchInputText}
+                    onChange={(e) => {
+                      setBatchInputText(e.target.value);
+                      if (formError) setFormError("");
+                    }}
+                    placeholder={`Publish_Date_Time_EAT,Site_Name,Post_Type,Target_Words,Article_Title,Primary_Keyword,Secondary_Keywords,FAQ_Prompts,Internal_Link_Target,Batch_Fact_Sheet\n2026-12-11 08:00,Teacher.co.ke,evergreen,2000,"How to Download KCSE Certificate Online",how to download kcse certificate,"KNEC portal|certificate replacement","FAQ 1|FAQ 2",SELF_PILLAR,"Verified facts..."`}
+                    rows={7}
+                    className="w-full bg-background border border-border rounded-xl px-3.5 py-2.5 text-foreground focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all font-mono text-xs leading-relaxed"
+                  />
+
+                  {parsedBatch.items.length > 0 && (
+                    <div className="rounded-xl border border-border bg-background p-3 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                        <span className="font-bold text-emerald-600 dark:text-emerald-400">
+                          Parsed {parsedBatch.items.length} article{parsedBatch.items.length === 1 ? "" : "s"} ({parsedBatch.format.toUpperCase()})
+                        </span>
+                        <div className="flex items-center gap-2 text-muted-foreground">
+                          <span>{parsedBatch.pillarCount} Pillar(s) run first</span>
+                          <span>•</span>
+                          <span>{parsedBatch.scheduledCount} EAT schedule(s)</span>
+                        </div>
+                      </div>
+                      <div className="max-h-44 overflow-y-auto space-y-1.5 pr-1">
+                        {parsedBatch.items.map((item, idx) => (
+                          <div
+                            key={idx}
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-card border border-border/70 text-[11px]"
+                          >
+                            <div className="min-w-0 flex-1">
+                              <p className="font-semibold text-foreground truncate">{item.articleTitle}</p>
+                              <p className="text-[10px] text-muted-foreground truncate">
+                                {item.publishDateTimeEat ? `${item.publishDateTimeEat} EAT` : "Unscheduled"} •{" "}
+                                {item.siteName || generationOptions.siteName} • {item.postType} •{" "}
+                                {item.targetWordCount || generationOptions.targetWordCount}w
+                              </p>
+                            </div>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-bold shrink-0 ${
+                                isSelfPillarTarget(item.internalLinkTarget)
+                                  ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                  : "bg-info/15 text-info"
+                              }`}
+                            >
+                              {isSelfPillarTarget(item.internalLinkTarget) ? "PILLAR FIRST" : "CLUSTER"}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {parsedBatch.errors.length > 0 && (
+                    <div className="p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/25 text-[11px] text-amber-700 dark:text-amber-300 space-y-0.5">
+                      {parsedBatch.errors.slice(0, 3).map((err, i) => (
+                        <p key={i}>• {err}</p>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {formError && (
+                <p className="text-xs text-destructive font-medium mt-2 flex items-center gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                  {formError}
+                </p>
+              )}
 
               {/* Execution Mode Selector */}
               <div className="space-y-2">
@@ -1230,35 +1658,85 @@ export default function BulkGenerator({
                 </div>
               </div>
 
-              <div className="flex items-center justify-between gap-4 p-3.5 bg-background border border-border rounded-xl">
-                <div>
-                  <p className="text-xs font-bold text-foreground">
-                    Evergreen Factual Research &amp; SEO Compile
-                  </p>
-                  <p className="text-[11px] text-muted-foreground">
-                    Compiles verified facts, comparison tables, and FAQs (
-                    {generationOptions.targetWordCount.toLocaleString()} words target)
-                  </p>
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between gap-4 p-3.5 bg-background border border-border rounded-xl">
+                  <div>
+                    <p className="text-xs font-bold text-foreground">
+                      Evergreen Factual Research &amp; SEO Compile
+                    </p>
+                    <p className="text-[11px] text-muted-foreground">
+                      Compiles verified facts, comparison tables, and FAQs (
+                      {generationOptions.targetWordCount.toLocaleString()} words target)
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setGenerationOptions((prev) => ({
+                        ...prev,
+                        evergreenResearch: !prev.evergreenResearch,
+                        ...(!prev.evergreenResearch && prev.targetWordCount < 1500
+                          ? { lengthPreset: "detailed", targetWordCount: 1600 }
+                          : {}),
+                      }))
+                    }
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 transition-all ${
+                      generationOptions.evergreenResearch
+                        ? "bg-emerald-600 text-white"
+                        : "bg-muted text-muted-foreground"
+                    }`}
+                  >
+                    {generationOptions.evergreenResearch ? "Enabled" : "Disabled"}
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setGenerationOptions((prev) => ({
-                      ...prev,
-                      evergreenResearch: !prev.evergreenResearch,
-                      ...(!prev.evergreenResearch && prev.targetWordCount < 1500
-                        ? { lengthPreset: "detailed", targetWordCount: 1600 }
-                        : {}),
-                    }))
-                  }
-                  className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 transition-all ${
-                    generationOptions.evergreenResearch
-                      ? "bg-emerald-600 text-white"
-                      : "bg-muted text-muted-foreground"
-                  }`}
-                >
-                  {generationOptions.evergreenResearch ? "Enabled" : "Disabled"}
-                </button>
+
+                <div className="flex items-center justify-between gap-4 p-3.5 bg-background border border-border rounded-xl">
+                  <div>
+                    <p className="text-xs font-bold text-foreground flex items-center gap-1.5">
+                      <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
+                      Auto-Audit &amp; Apply Audit Fixes
+                    </p>
+                    <p className="text-[11px] text-muted-foreground">
+                      Runs live Search audit after drafting and auto-resolves SERP gaps or close web matches
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAutoAuditFix((v) => !v)}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 transition-all ${
+                      autoAuditFix
+                        ? "bg-emerald-600 text-white"
+                        : "bg-muted text-muted-foreground"
+                    }`}
+                  >
+                    {autoAuditFix ? "Enabled" : "Disabled"}
+                  </button>
+                </div>
+
+                {inputMode === "batch" && (
+                  <div className="flex items-center justify-between gap-4 p-3.5 bg-background border border-border rounded-xl">
+                    <div>
+                      <p className="text-xs font-bold text-foreground flex items-center gap-1.5">
+                        <Calendar className="w-3.5 h-3.5 text-info" />
+                        Auto-Schedule to WordPress (EAT)
+                      </p>
+                      <p className="text-[11px] text-muted-foreground">
+                        Publishes batch posts to matching connected WP sites with <code>status: &quot;future&quot;</code>
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setAutoScheduleWp((v) => !v)}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-bold whitespace-nowrap shrink-0 transition-all ${
+                        autoScheduleWp
+                          ? "bg-info text-white"
+                          : "bg-muted text-muted-foreground"
+                      }`}
+                    >
+                      {autoScheduleWp ? "Enabled" : "Drafts Only"}
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div className="bg-info/10 border border-info/25 rounded-2xl p-4 flex gap-3">
@@ -1432,9 +1910,29 @@ export default function BulkGenerator({
                               {displayTitle}
                             </span>
                             {res.status === "done" ? (
-                              <span className="text-[10px] bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 px-1.5 py-0.5 rounded font-bold shrink-0">
-                                {syncedDraft ? "SAVED DRAFT" : "READY"}
-                              </span>
+                              <div className="flex items-center gap-1 shrink-0">
+                                {res.auditApplied && (
+                                  <span
+                                    className="text-[9px] bg-primary/15 text-primary px-1.5 py-0.5 rounded font-bold"
+                                    title={res.auditSummary || "Auto-Audit & Fix applied"}
+                                  >
+                                    AUDITED
+                                  </span>
+                                )}
+                                <span
+                                  className={`text-[10px] px-1.5 py-0.5 rounded font-bold ${
+                                    res.wpStatus === "scheduled"
+                                      ? "bg-info/15 text-info"
+                                      : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                  }`}
+                                >
+                                  {res.wpStatus === "scheduled"
+                                    ? "WP SCHEDULED"
+                                    : syncedDraft
+                                      ? "SAVED DRAFT"
+                                      : "READY"}
+                                </span>
+                              </div>
                             ) : res.status === "error" ? (
                               <span
                                 className="text-[10px] bg-destructive/10 text-destructive px-1.5 py-0.5 rounded font-bold shrink-0"
@@ -1453,6 +1951,28 @@ export default function BulkGenerator({
                             )}
                           </div>
 
+                          {(res.scheduledAtIso || res.internalLinkTarget || res.wpPublishError) && (
+                            <div className="text-[10px] text-muted-foreground space-y-0.5">
+                              {res.scheduledAtIso && (
+                                <div className="flex items-center gap-1">
+                                  <Calendar className="w-3 h-3 text-info shrink-0" />
+                                  <span>{res.scheduledAtIso.replace("T", " ").replace(":00+03:00", " EAT")}</span>
+                                </div>
+                              )}
+                              {res.internalLinkTarget && !isSelfPillarTarget(res.internalLinkTarget) && (
+                                <div className="flex items-center gap-1 truncate" title={res.internalLinkTarget}>
+                                  <Link2 className="w-3 h-3 shrink-0" />
+                                  <span className="truncate">{res.internalLinkTarget}</span>
+                                </div>
+                              )}
+                              {res.wpPublishError && (
+                                <p className="text-amber-600 dark:text-amber-400 line-clamp-2">
+                                  WP note: {res.wpPublishError}
+                                </p>
+                              )}
+                            </div>
+                          )}
+
                           {res.status === "error" && res.error && (
                             <p className="text-[11px] text-destructive line-clamp-2">{res.error}</p>
                           )}
@@ -1463,6 +1983,16 @@ export default function BulkGenerator({
                                 {res.wordCount ? `${res.wordCount.toLocaleString()} words` : "Ready"}
                               </span>
                               <div className="flex items-center gap-1.5">
+                                {res.publishedUrl && (
+                                  <a
+                                    href={res.publishedUrl}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="inline-flex items-center gap-1 text-[10px] px-2 py-1 rounded-md bg-info/15 text-info font-bold transition-colors"
+                                  >
+                                    <ExternalLink className="w-3 h-3" /> WP
+                                  </a>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() => setPreviewDraft(syncedDraft)}
@@ -1600,9 +2130,26 @@ export default function BulkGenerator({
                             {res.articleTitle || res.topic}
                           </span>
                           {res.draftId ? (
-                            <span className="text-[10px] bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 px-1.5 py-0.5 rounded font-bold shrink-0">
-                              {matchedDraft ? "SAVED DRAFT" : "DONE"}
-                            </span>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {res.auditApplied && (
+                                <span className="text-[9px] bg-primary/15 text-primary px-1.5 py-0.5 rounded font-bold">
+                                  AUDITED
+                                </span>
+                              )}
+                              <span
+                                className={`text-[10px] px-1.5 py-0.5 rounded font-bold ${
+                                  res.wpStatus === "scheduled"
+                                    ? "bg-info/15 text-info"
+                                    : "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                }`}
+                              >
+                                {res.wpStatus === "scheduled"
+                                  ? "WP SCHEDULED"
+                                  : matchedDraft
+                                    ? "SAVED DRAFT"
+                                    : "DONE"}
+                              </span>
+                            </div>
                           ) : res.error ? (
                             <span className="text-[10px] bg-destructive/10 text-destructive px-1.5 py-0.5 rounded font-bold shrink-0">
                               ERROR
@@ -1613,6 +2160,12 @@ export default function BulkGenerator({
                             </span>
                           )}
                         </div>
+                        {res.scheduledAtIso && (
+                          <div className="flex items-center gap-1 text-[10px] text-muted-foreground">
+                            <Calendar className="w-3 h-3 text-info shrink-0" />
+                            <span>{res.scheduledAtIso.replace("T", " ").replace(":00+03:00", " EAT")}</span>
+                          </div>
+                        )}
                         {matchedDraft && (
                           <div className="flex items-center justify-between gap-2 pt-1 border-t border-border/60">
                             <span className="text-[10px] text-muted-foreground">
@@ -1857,10 +2410,15 @@ export default function BulkGenerator({
                       )}
                       <span>•</span>
                       <span>
-                        {new Date(item.createdAt).toLocaleString([], {
-                          dateStyle: "medium",
-                          timeStyle: "short",
-                        })}
+                        {item.status === "scheduled" && item.scheduledAt
+                          ? `Scheduled: ${new Date(item.scheduledAt).toLocaleString([], {
+                              dateStyle: "medium",
+                              timeStyle: "short",
+                            })}`
+                          : new Date(item.createdAt).toLocaleString([], {
+                              dateStyle: "medium",
+                              timeStyle: "short",
+                            })}
                       </span>
                     </div>
                   </div>

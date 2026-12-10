@@ -2,8 +2,7 @@ import { initializeApp } from "firebase/app";
 import { getAuth, GoogleAuthProvider } from "firebase/auth";
 import {
   initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager,
+  memoryLocalCache,
   doc,
   getDocFromServer,
   disableNetwork,
@@ -17,31 +16,63 @@ import firebaseConfig from "../../firebase-applet-config.json";
 // real permission, quota, and query errors are surfaced via handleFirestoreError.
 setLogLevel("silent");
 
+// Best-effort cleanup of any legacy Firestore IndexedDB caches that can retain corrupt target state (ca9/b815)
+if (typeof window !== "undefined" && typeof indexedDB !== "undefined") {
+  try {
+    const idbAny = indexedDB as IDBFactory & { databases?: () => Promise<Array<{ name?: string }>> };
+    if (typeof idbAny.databases === "function") {
+      idbAny.databases()
+        .then((dbs) => {
+          for (const entry of dbs || []) {
+            if (entry?.name && entry.name.startsWith("firestore/")) {
+              try {
+                indexedDB.deleteDatabase(entry.name);
+              } catch {
+                // Ignore deletion failure
+              }
+            }
+          }
+        })
+        .catch(() => {});
+    }
+  } catch {
+    // Ignore unsupported indexedDB.databases()
+  }
+}
+
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
+// Use memoryLocalCache to prevent IndexedDB WatchChangeAggregator TargetState assertions (ca9/b815);
+// app drafts and settings are persisted separately via localforage/localStorage.
 export const db = initializeFirestore(app, {
   experimentalAutoDetectLongPolling: true,
-  localCache: persistentLocalCache({
-    tabManager: persistentMultipleTabManager()
-  })
+  localCache: memoryLocalCache(),
 }, firebaseConfig.firestoreDatabaseId);
 export const storage = getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
 
-// Pause Firestore network retries cleanly when browser goes offline to prevent auth/network-request-failed spam
+// Pause Firestore network retries cleanly only on actual offline/online transitions
 if (typeof window !== "undefined") {
-  if (!navigator.onLine) {
+  let isNetworkPaused = false;
+  const pauseNetwork = () => {
+    if (isNetworkPaused) return;
+    isNetworkPaused = true;
     disableNetwork(db).catch(() => {});
-  }
-  window.addEventListener("offline", () => {
-    disableNetwork(db).catch(() => {});
-  });
-  window.addEventListener("online", () => {
+  };
+  const resumeNetwork = () => {
+    if (!isNetworkPaused) return;
+    isNetworkPaused = false;
     enableNetwork(db).catch(() => {});
-  });
+  };
+
+  if (!navigator.onLine) {
+    pauseNetwork();
+  }
+  window.addEventListener("offline", pauseNetwork);
+  window.addEventListener("online", resumeNetwork);
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && navigator.onLine) {
-      enableNetwork(db).catch(() => {});
+    if (document.visibilityState === "visible" && navigator.onLine && isNetworkPaused) {
+      resumeNetwork();
     }
   });
 }

@@ -3,6 +3,7 @@ import {
   AiType as Type,
   ArticleGenerationOptions,
   FaqItem,
+  LiveContentAuditResult,
   PublishedCatalogEntry,
   RelatedLinksOrganizationStyle,
 } from "../types";
@@ -31,6 +32,12 @@ import {
   buildOrganizedRelatedLinksHtml,
   replaceOrInjectRelatedLinksHtml,
 } from "./publishedCatalog";
+import {
+  buildCommunityCtaHtml,
+  formatPromptSocialLinksContext,
+  replaceOrInjectCommunityCtaHtml,
+} from "./socialLinks";
+import { CommunitySocialLinks } from "../types";
 
 export { logApiUsage, withRetry, checkBudget };
 
@@ -228,14 +235,15 @@ async function conductEvergreenResearch(
 
     return await withCache(
       opt.enableCaching,
-      "conductEvergreenResearch_v1",
+      "conductEvergreenResearch_v2",
       { cleanSubject, purposeLabel, targetWordCount },
       async () => {
         const researchPrompt = `Research and compile concise verified factual source notes (RAW_FACTS) for a Kenyan education ${purposeLabel} (~${targetWordCount}w) on: "${cleanSubject}".
 Include ONLY verifiable details found via search:
-1. Official agency (TSC, KNEC, Ministry of Education, KICD, KUCCPS, HELB).
-2. Verified dates, deadlines, KES figures, T-Scale grades, USSD/SMS/Paybill codes, circular numbers, official URLs.
-3. Eligibility, step-by-step procedures, and 3 common factual FAQs.
+1. Official agency (TSC, KNEC, Ministry of Education, KICD, KUCCPS, HELB/HEF, KNQA) and exact official portal URLs.
+2. Verified dates, deadlines, KES figures/fees, T-Scale grades, USSD/SMS/Paybill codes, and circular numbers.
+3. Eligibility rules, step-by-step procedures, and verification or employer-check steps.
+4. Concrete real-world edge cases (processing delays, ID/name/subject mismatches, rejected uploads, common portal error messages) and 4–5 factual FAQs.
 Format concisely as bulleted notes. Never invent unverified dates or URLs.`;
 
         const res = await callGeminiApi(
@@ -350,7 +358,8 @@ export async function generateEducationArticle(
 ) {
   const opt = mergeOptimizationSettings(optimization);
   const opts = resolveArticleOptions(options);
-  const postType = mapPurposeToEditorialPostType(opts.purpose, opts.targetWordCount);
+  const postType =
+    opts.postTypeOverride || mapPurposeToEditorialPostType(opts.purpose, opts.targetWordCount);
   const siteName = opts.siteName || "Teacher.co.ke";
   const targetKeyword = (opts.targetKeyword || topic || "Kenyan education updates").trim();
   const providedRawFacts = (opts.rawFacts || "").trim();
@@ -361,19 +370,24 @@ export async function generateEducationArticle(
     personaInstructions,
     level: opt.level,
     purpose: opts.purpose,
+    postType,
     targetWordCount: opts.targetWordCount,
     evergreenResearch: opts.evergreenResearch,
     siteName,
     targetKeyword,
+    secondaryKeywords: opts.secondaryKeywords || "",
+    faqPrompts: opts.faqPrompts || "",
+    internalLinkTarget: opts.internalLinkTarget || "",
     providedRawFacts,
     strictRawFacts: opts.strictRawFacts,
     publisherId: publisher.id,
   };
 
-  return withCache(opt.enableCaching, "generateEducationArticle_v4", cachePayload, async () => {
+  return withCache(opt.enableCaching, "generateEducationArticle_v5", cachePayload, async () => {
     let rawFactsPayload = providedRawFacts;
     // Only invoke separate research pre-pass when evergreenResearch is explicitly requested
-    if (opts.evergreenResearch && !opts.strictRawFacts && opt.level !== "cost") {
+    // or when evergreenResearch is enabled on very thin notes (< 180 chars)
+    if (opts.evergreenResearch && !opts.strictRawFacts && opt.level !== "cost" && providedRawFacts.length < 180) {
       const subject = providedRawFacts
         ? `${topic || targetKeyword} (${providedRawFacts.slice(0, 180)})`
         : topic || targetKeyword || "Trending Kenyan education policies (TSC, CBC, KNEC)";
@@ -391,8 +405,12 @@ export async function generateEducationArticle(
     }
 
     if (!rawFactsPayload && topic) {
-      rawFactsPayload = `- Editorial Topic: ${topic.trim()}\n- Target Keyword: ${targetKeyword}\n- Note: Mark any unverified specific dates, circular numbers, fees, or URLs as [Verify latest official circular].`;
+      rawFactsPayload = `- Editorial Topic: ${topic.trim()}\n- Target Keyword: ${targetKeyword}\n- Grounding Note: Do NOT invent specific dates, circular numbers, fees, or URLs, and do NOT emit bracketed placeholders like [Verify latest official circular]. Where a specific detail is not confirmed, state plainly in natural prose what remains unconfirmed and direct readers to the relevant official Kenyan education portal or circular.`;
     }
+
+    const extraNotesParts = [
+      opts.secondaryKeywords ? `SECONDARY_KEYWORDS: ${opts.secondaryKeywords}` : "",
+    ].filter(Boolean);
 
     const userPrompt = buildEditorialUserPrompt({
       siteName,
@@ -402,8 +420,11 @@ export async function generateEducationArticle(
       rawFacts: rawFactsPayload,
       targetWordCount: opts.targetWordCount,
       personaInstructions,
+      extraNotes: extraNotesParts.join("\n") || undefined,
       publisherName: publisher.display_name,
       publisherExpertise: publisher.expertise_summary,
+      faqPrompts: opts.faqPrompts,
+      internalLinkTarget: opts.internalLinkTarget,
     });
 
     const response = await callGeminiApi(
@@ -1148,8 +1169,16 @@ export async function generateArticleFromDocument(
 }
 
 export async function expandAndOptimizeArticle(
-  article: { title: string; content: string; seoKeywords?: string[]; siteName?: string | null },
-  options?: Partial<ArticleGenerationOptions>,
+  article: {
+    title: string;
+    content: string;
+    seoKeywords?: string[];
+    siteName?: string | null;
+    liveAudit?: Partial<LiveContentAuditResult>;
+  },
+  options?: Partial<ArticleGenerationOptions> & {
+    liveAudit?: Partial<LiveContentAuditResult>;
+  },
   personaInstructions?: string,
   optimization: ApiOptimizationSettings = DEFAULT_OPT
 ) {
@@ -1163,9 +1192,23 @@ export async function expandAndOptimizeArticle(
     ...(options || {}),
   });
 
+  const auditData = options?.liveAudit || article.liveAudit;
+  const auditGaps = Array.isArray(auditData?.competitorGaps)
+    ? auditData.competitorGaps.filter((g) => typeof g === "string" && g.trim().length > 0)
+    : [];
+  const matchedPhrases = Array.isArray(auditData?.matchedPhrases)
+    ? auditData.matchedPhrases.filter((p) => typeof p === "string" && p.trim().length > 0)
+    : [];
+  const auditReport = typeof auditData?.report === "string" ? auditData.report.trim() : "";
+
+  const researchQuery =
+    auditGaps.length > 0
+      ? `${article.title}. Verify exact Kenyan official status (proposed vs gazetted), portal URLs/steps, fees/KES figures, forms, and edge cases for: ${auditGaps.join("; ")}`
+      : article.title;
+
   const researchDossier =
     opts.evergreenResearch && opt.level !== "cost"
-      ? await conductEvergreenResearch(article.title, getPurposeLabel(opts.purpose), opts.targetWordCount, opt)
+      ? await conductEvergreenResearch(researchQuery, getPurposeLabel(opts.purpose), opts.targetWordCount, opt)
       : "";
 
   const plainDraft = stripHtmlForPrompt(article.content || "", 4500);
@@ -1177,17 +1220,31 @@ export async function expandAndOptimizeArticle(
     .join("\n\n");
 
   const publisher = resolvePublisherById(opts.publisherId);
+  const extraOptimizationNotes = [
+    auditGaps.length > 0 || matchedPhrases.length > 0
+      ? "Resolve every supplied AUDIT_GAPS item using verified RAW_FACTS (stating clearly when any rule/form is pending official gazettement), rewrite any CLOSE_WEB_MATCHES in fresh human prose, and deepen the draft for top-3 SERP and AI Overview ranking."
+      : "Expand and deepen all verified sections for better Google and AI Overview ranking while strictly obeying anti-hallucination and anti-AI writing rules.",
+    opts.secondaryKeywords ? `SECONDARY_KEYWORDS: ${opts.secondaryKeywords}` : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+
   const userPrompt = buildEditorialUserPrompt({
     siteName: opts.siteName || "Teacher.co.ke",
-    postType: mapPurposeToEditorialPostType(opts.purpose, opts.targetWordCount),
+    postType: opts.postTypeOverride || mapPurposeToEditorialPostType(opts.purpose, opts.targetWordCount),
     targetKeyword: opts.targetKeyword || article.seoKeywords?.[0] || article.title,
     currentDate: formatCurrentDateKenyan(),
     rawFacts: combinedRawFacts,
     targetWordCount: opts.targetWordCount,
     personaInstructions,
-    extraNotes: "Expand and deepen all verified sections for better Google and AI Overview ranking while strictly obeying anti-hallucination and anti-AI writing rules.",
+    extraNotes: extraOptimizationNotes,
     publisherName: publisher.display_name,
     publisherExpertise: publisher.expertise_summary,
+    auditGaps,
+    matchedPhrases,
+    auditReport,
+    faqPrompts: opts.faqPrompts,
+    internalLinkTarget: opts.internalLinkTarget,
   });
 
   const response = await callGeminiApi(
@@ -1319,6 +1376,7 @@ export async function generateResourceContent(
     autoAddRelatedLinks?: boolean;
     linkOrganizationStyle?: RelatedLinksOrganizationStyle;
     siteName?: string;
+    communitySocialLinks?: CommunitySocialLinks;
   }
 ) {
   const opt = mergeOptimizationSettings(optimization);
@@ -1331,13 +1389,16 @@ export async function generateResourceContent(
         .join("\n")}`
     : `- STRICT NO-FAKE-LINKS RULE: Do NOT include a "Related Resources" section or '#' placeholder links. Only output download links for the uploaded files listed above.`;
 
+  const socialLinksRule = formatPromptSocialLinksContext(linkingOptions?.communitySocialLinks);
+
   const prompt = `Generate an SEO-optimized Kenyan education resource page${linkingOptions?.siteName ? ` (${linkingOptions.siteName})` : ""}.
 Details: Grade ${resourceData.grade} | ${resourceData.term} | Exam: ${resourceData.examType || "N/A"} | Year ${resourceData.year} | Category ${resourceData.category}
 Files: ${resourceData.files.map((f: any) => `${f.name} (${f.format}, ${f.subject}) -> ${f.url || "#"}`).join(", ")}
 
 Requirements:
 1. Title: SEO-optimized (e.g., "Download Free ${resourceData.year} ${resourceData.grade} ${resourceData.category} ${resourceData.term} – All Subjects").
-2. Content HTML: ~260-word curriculum-aligned intro + Telegram group CTA + clean download links using the exact file URLs.
+2. Content HTML: ~260-word curriculum-aligned intro + clean organized download links heading & list/table using the exact file URLs.
+${socialLinksRule}
 ${relatedLinksPromptRule}
 3. Meta excerpt (<=160 chars), 10 SEO keywords, tags, categories, and scores.`;
 
@@ -1397,12 +1458,62 @@ ${relatedLinksPromptRule}
         style: linkingOptions?.linkOrganizationStyle || "grouped",
       })
     : "";
-  const verifiedContentHtml = replaceOrInjectRelatedLinksHtml(parsed?.content || "", verifiedBlockHtml);
+  const withRelated = replaceOrInjectRelatedLinksHtml(parsed?.content || "", verifiedBlockHtml);
+  const communityCtaHtml = buildCommunityCtaHtml(
+    linkingOptions?.communitySocialLinks,
+    linkingOptions?.siteName
+  );
+  const finalContentHtml = replaceOrInjectCommunityCtaHtml(withRelated, communityCtaHtml);
 
   return {
     ...parsed,
-    content: verifiedContentHtml,
+    content: finalContentHtml,
     scores: normalizeContentScores(parsed?.scores),
+  };
+}
+
+export async function generateMasterHubIntro(
+  params: {
+    title: string;
+    subjects: string[];
+    totalFiles: number;
+    siteName?: string;
+  },
+  optimization: ApiOptimizationSettings = DEFAULT_OPT
+): Promise<{ introParagraphs: string[]; excerpt: string }> {
+  const opt = mergeOptimizationSettings(optimization);
+  const prompt = `Write 2 concise, natural, human-sounding introductory paragraphs (plain text array, no HTML tags, no clichés, no links) for a Kenyan education directory page titled "${params.title}"${
+    params.siteName ? ` on ${params.siteName}` : ""
+  }.
+Subjects covered (${params.subjects.length}): ${params.subjects.join(", ")}.
+Total downloadable files across subjects: ${params.totalFiles}.
+Also return a 1-sentence SEO meta excerpt (<= 155 chars).`;
+
+  const response = await callGeminiApi(
+    {
+      contents: prompt,
+      taskType: "utility",
+      config: {
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            introParagraphs: { type: Type.ARRAY, items: { type: Type.STRING } },
+            excerpt: { type: Type.STRING },
+          },
+          required: ["introParagraphs", "excerpt"],
+        },
+      },
+    },
+    opt
+  );
+
+  const parsed = safeParseJson(response.text || "", "Failed to parse master hub intro");
+  return {
+    introParagraphs: Array.isArray(parsed?.introParagraphs)
+      ? parsed.introParagraphs.map((p: any) => String(p || "").trim()).filter(Boolean)
+      : [],
+    excerpt: String(parsed?.excerpt || "").trim(),
   };
 }
 
