@@ -1,6 +1,6 @@
 import fs from "fs";
 import path from "path";
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import {
   ApiOptimizationSettings,
   ArticleGenerationOptions,
@@ -22,6 +22,12 @@ import {
   appendPublisherFooterToMarkdown,
   normalizePublisherProfile,
 } from "../src/lib/publishers";
+import {
+  DEFAULT_GEMINI_PROVIDER,
+  mergeOptimizationSettings,
+  selectModelAndThinking,
+} from "../src/lib/aiOptimization";
+import { getQuotaStatus, markServerCreditDepleted, recordServerAiUsage } from "./aiUsageLedger";
 import { isValidUserId } from "./securityPin";
 
 interface InternalJobRecord extends BackgroundBulkJob {
@@ -144,20 +150,34 @@ async function generateBackgroundArticle(
     ? normalizePublisherProfile(job.publisherProfile)
     : DEFAULT_PUBLISHERS[0];
 
-  const isQuality = job.optimization?.level === "quality";
-  const isCost = job.optimization?.level === "cost";
+  const opt = mergeOptimizationSettings(job.optimization);
+  const quota = getQuotaStatus({
+    freeDailyTokenLimit: opt.freeDailyTokenLimit,
+    freeDailyRequestLimit: opt.freeDailyRequestLimit,
+  });
+
+  const activeGeminiProvider =
+    opt.aiProviders?.find((p) => p.type === "gemini" && p.isEnabled) || DEFAULT_GEMINI_PROVIDER;
+  const hasCustomKey = Boolean(job.customGeminiApiKey || activeGeminiProvider.apiKey);
+
+  const writerSelection = selectModelAndThinking({
+    provider: activeGeminiProvider,
+    optimization: opt,
+    taskType: opts.targetWordCount <= 750 ? "article_short" : "article_long",
+    targetWordCount: opts.targetWordCount,
+    quota,
+  });
+
   const researchModel = "gemini-3.1-flash-lite";
-  const writerModel = isCost ? "gemini-3.1-flash-lite" : "gemini-4-hydrogen";
+  const writerModel = writerSelection.model;
+  let totalCallCost = 0;
 
   let rawFacts = (opts.rawFacts || "").trim();
-  if (!rawFacts && !opts.strictRawFacts) {
+  // ONLY run the extra Search-Grounded research pre-pass when evergreenResearch is enabled and not in cost mode
+  if (opts.evergreenResearch && !rawFacts && !opts.strictRawFacts && opt.level !== "cost") {
     try {
-      const researchPrompt = `Research and compile verified, factual source notes (RAW_FACTS) for a Kenyan education ${opts.purpose} targeting ~${opts.targetWordCount} words on: "${topic}".
-Include ONLY verifiable details found via search:
-1. Official announcing body/agencies (TSC, KNEC, Ministry of Education, KICD, KUCCPS, HELB).
-2. Exact dates, deadlines, KES figures, T-Scale grades, USSD/SMS codes, Paybills, circular numbers, and official portal URLs where verified.
-3. Eligibility requirements, step-by-step procedures, and 3 common reader FAQs.
-Format cleanly as bulleted factual notes.`;
+      const researchPrompt = `Research and compile concise verified source notes (RAW_FACTS) for a Kenyan education ${opts.purpose} (~${opts.targetWordCount}w) on: "${topic}".
+Include ONLY verifiable details found via search (agencies like TSC/KNEC/MoE/KICD/KUCCPS/HELB, dates, KES figures, T-Scale grades, codes, URLs). Format concisely as bullets.`;
 
       const researchRes = await genAI.models.generateContent({
         model: researchModel,
@@ -166,8 +186,25 @@ Format cleanly as bulleted factual notes.`;
           tools: [{ googleSearch: {} }],
         },
       });
-      rawFacts = (researchRes.text || "").trim().slice(0, 6500);
+      rawFacts = (researchRes.text || "").trim().slice(0, 5000);
+
+      const rPromptTokens = researchRes.usageMetadata?.promptTokenCount || 500;
+      const rCandTokens = researchRes.usageMetadata?.candidatesTokenCount || 700;
+      const rEntry = recordServerAiUsage({
+        userId: job.userId,
+        model: researchModel,
+        taskType: "research",
+        source: "bulk_worker",
+        promptTokens: rPromptTokens,
+        candidatesTokens: rCandTokens,
+        hasCustomKey,
+      });
+      totalCallCost += rEntry.estimatedCost;
     } catch (e: any) {
+      const msg = String(e?.message || e || "").toLowerCase();
+      if (msg.includes("402") || msg.includes("prepayment credits")) {
+        markServerCreditDepleted();
+      }
       console.warn(`[BG Bulk] Research pre-pass skipped for "${topic}":`, e?.message || e);
     }
   }
@@ -194,15 +231,49 @@ Format cleanly as bulleted factual notes.`;
     responseSchema: EDITORIAL_RESPONSE_SCHEMA,
   };
 
-  if (!opts.strictRawFacts && !opts.evergreenResearch && job.optimization?.enableSearchGrounding) {
+  if (writerModel.startsWith("gemini-4-")) {
+    config.thinkingConfig = {
+      thinkingLevel:
+        writerSelection.thinkingLevel === "MEDIUM"
+          ? ThinkingLevel.MEDIUM
+          : ThinkingLevel.LOW,
+    };
+  }
+
+  if (!opts.strictRawFacts && !opts.evergreenResearch && opt.enableSearchGrounding && !writerSelection.disableOptionalGrounding) {
     config.tools = [{ googleSearch: {} }];
   }
 
-  const response = await genAI.models.generateContent({
-    model: writerModel,
-    contents: userPrompt,
-    config,
-  });
+  let effectiveWriterModel = writerModel;
+  let response;
+  try {
+    response = await genAI.models.generateContent({
+      model: effectiveWriterModel,
+      contents: userPrompt,
+      config,
+    });
+  } catch (err: any) {
+    const errLower = String(err?.message || "").toLowerCase();
+    const isQuotaOrCredit =
+      errLower.includes("402") ||
+      errLower.includes("prepayment credits") ||
+      errLower.includes("429") ||
+      errLower.includes("resource_exhausted");
+    if (isQuotaOrCredit && (effectiveWriterModel !== "gemini-3.1-flash-lite" || Boolean(config.tools))) {
+      if (errLower.includes("402") || errLower.includes("prepayment credits")) {
+        markServerCreditDepleted();
+      }
+      effectiveWriterModel = "gemini-3.1-flash-lite";
+      const { thinkingConfig: _t, tools: _g, ...fallbackConfig } = config;
+      response = await genAI.models.generateContent({
+        model: effectiveWriterModel,
+        contents: userPrompt,
+        config: fallbackConfig,
+      });
+    } else {
+      throw err;
+    }
+  }
 
   const text = response.text || "";
   if (!text.trim()) {
@@ -243,8 +314,16 @@ Format cleanly as bulleted factual notes.`;
 
   const promptTokens = response.usageMetadata?.promptTokenCount || 1500;
   const candidateTokens = response.usageMetadata?.candidatesTokenCount || Math.round(opts.targetWordCount * 1.4);
-  const estCost =
-    (promptTokens * (isQuality ? 3.5 : 0.075) + candidateTokens * (isQuality ? 10.5 : 0.3)) / 1_000_000;
+  const wEntry = recordServerAiUsage({
+    userId: job.userId,
+    model: effectiveWriterModel,
+    taskType: opts.targetWordCount <= 750 ? "article_short" : "article_long",
+    source: "bulk_worker",
+    promptTokens,
+    candidatesTokens: candidateTokens,
+    hasCustomKey,
+  });
+  const estCost = Number((totalCallCost + wEntry.estimatedCost).toFixed(6));
 
   return {
     estCost,

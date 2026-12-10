@@ -24,6 +24,7 @@ import { auth, db, handleFirestoreError, OperationType, sanitizeForFirestore } f
 import { analyzeCompetitorGap } from "../lib/gemini";
 import { logActivity } from "../lib/activity";
 import { useSecurityPin } from "../context/SecurityPinContext";
+import { formatWpSiteOptionLabel } from "../lib/editorialConfig";
 import {
   ApiOptimizationSettings,
   ArticleDraft,
@@ -49,7 +50,16 @@ function inferSiteName(url: string, label?: string): string {
   const combined = `${url} ${label || ""}`.toLowerCase();
   if (combined.includes("teacher.ac")) return "Teacher.ac";
   if (combined.includes("education.co.ke")) return "Education.co.ke";
-  return "Teacher.co.ke";
+  if (combined.includes("careermap.co.ke")) return "CareerMap.co.ke";
+  if (combined.includes("teacher.co.ke")) return "Teacher.co.ke";
+  try {
+    const norm = /^https?:\/\//i.test(url) ? url : `https://${url}`;
+    const host = new URL(norm).hostname.replace(/^www\./i, "");
+    if (host) return host;
+  } catch {
+    // ignore
+  }
+  return (label || "").trim() || "Teacher.co.ke";
 }
 
 function normalizeUrlList(urls: string[]): string[] {
@@ -75,22 +85,24 @@ export default function CompetitorGapAnalysis({
   const userId = auth.currentUser?.uid || "";
 
   const siteOptions = useMemo(() => {
-    const seen = new Set<string>();
+    const seenIds = new Set<string>();
+    const seenUrls = new Set<string>();
     const options: { id: string; label: string; url: string; name: string }[] = [];
 
     for (const s of sites) {
       const cleanUrl = (s.wpUrl || "").trim().replace(/\/$/, "");
-      if (!cleanUrl || seen.has(cleanUrl.toLowerCase())) continue;
-      seen.add(cleanUrl.toLowerCase());
+      if (!cleanUrl || seenIds.has(s.id)) continue;
+      seenIds.add(s.id);
+      seenUrls.add(cleanUrl.toLowerCase());
       options.push({
         id: s.id,
-        label: s.name ? `${s.name} (${cleanUrl.replace(/^https?:\/\//i, "")})` : cleanUrl,
+        label: formatWpSiteOptionLabel(s, sites),
         url: cleanUrl,
         name: s.name || inferSiteName(cleanUrl),
       });
     }
 
-    if (siteUrl && !seen.has(siteUrl.trim().replace(/\/$/, "").toLowerCase())) {
+    if (siteUrl && !seenUrls.has(siteUrl.trim().replace(/\/$/, "").toLowerCase())) {
       const clean = siteUrl.trim().replace(/\/$/, "");
       options.unshift({
         id: "primary-site",
@@ -377,10 +389,17 @@ export default function CompetitorGapAnalysis({
     const selectedItems = activeReport.gaps.filter((g) => selectedTopicIds.includes(g.id));
     if (selectedItems.length === 0) return;
 
+    const matchedSite = sites.find(
+      (s) =>
+        s.wpUrl.trim().replace(/\/$/, "").toLowerCase() ===
+        (activeReport.targetSiteUrl || "").trim().replace(/\/$/, "").toLowerCase()
+    );
+
     // Hand off to Bulk Generator; topics are marked "In Bulk" once the job is actually queued/started.
     onSendToBulk({
       topics: selectedItems.map((i) => i.topic),
       siteName: activeReport.targetSiteName || inferSiteName(activeReport.targetSiteUrl),
+      targetSiteId: matchedSite?.id,
       sourceGapReportId: activeReport.id,
       sourceGapIds: selectedItems.map((i) => i.id),
     });

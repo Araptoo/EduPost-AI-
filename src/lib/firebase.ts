@@ -8,14 +8,19 @@ import {
   getDocFromServer,
   disableNetwork,
   enableNetwork,
+  setLogLevel,
 } from "firebase/firestore";
 import { getStorage } from "firebase/storage";
 import firebaseConfig from "../../firebase-applet-config.json";
 
+// Suppress noisy internal SDK transient 10s offline/timeout console.error logs;
+// real permission, quota, and query errors are surfaced via handleFirestoreError.
+setLogLevel("silent");
+
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 export const db = initializeFirestore(app, {
-  experimentalForceLongPolling: true,
+  experimentalAutoDetectLongPolling: true,
   localCache: persistentLocalCache({
     tabManager: persistentMultipleTabManager()
   })
@@ -34,6 +39,11 @@ if (typeof window !== "undefined") {
   window.addEventListener("online", () => {
     enableNetwork(db).catch(() => {});
   });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && navigator.onLine) {
+      enableNetwork(db).catch(() => {});
+    }
+  });
 }
 
 async function testConnection() {
@@ -47,7 +57,10 @@ async function testConnection() {
     if (
       error instanceof Error &&
       (error.message.includes("the client is offline") ||
-        error.message.includes("auth/network-request-failed"))
+        error.message.includes("auth/network-request-failed") ||
+        error.message.includes("Could not reach Cloud Firestore backend") ||
+        error.message.includes("Backend didn't respond") ||
+        error.message.includes("unavailable"))
     ) {
       console.warn("Firestore connection check: client appears offline or unreachable.");
     }
@@ -104,7 +117,10 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
   const isOffline =
     (typeof navigator !== "undefined" && !navigator.onLine) ||
     message.includes("auth/network-request-failed") ||
-    message.includes("the client is offline");
+    message.includes("the client is offline") ||
+    message.includes("Could not reach Cloud Firestore backend") ||
+    message.includes("Backend didn't respond") ||
+    message.includes("code=unavailable");
 
   const errInfo: FirestoreErrorInfo = {
     error: isOffline ? "Your device appears to be offline or network was interrupted. Firestore will sync when you reconnect." : message,

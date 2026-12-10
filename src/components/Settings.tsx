@@ -37,6 +37,7 @@ import { WPSettings, WPSite, SocialMediaConfig, BackupSettings, BrandAssets, Com
 import UsageBillingView from "./UsageBillingView";
 import PublisherManagerModal from "./PublisherManagerModal";
 import { DEFAULT_PUBLISHER_ID, loadPublishers } from "../lib/publishers";
+import { formatWpSiteOptionLabel } from "../lib/editorialConfig";
 import { auth, db, handleFirestoreError, OperationType, sanitizeForFirestore } from "../lib/firebase";
 import { collection, query, where, getDocs, doc, setDoc, collectionGroup } from "firebase/firestore";
 import { handleExportDatabase } from "../lib/dbExport";
@@ -77,15 +78,21 @@ export default function Settings({
   const sitesDirtyRef = useRef(false);
   const [brandVoice, setBrandVoice] = useState<string>(settings.brandVoice || "");
   const [apiOptimization, setApiOptimization] = useState<"quality" | "balanced" | "cost">(settings.apiOptimization || "balanced");
-  const [optSettings, setOptSettings] = useState<ApiOptimizationSettings>(settings.apiOptimizationSettings || {
+  const [optSettings, setOptSettings] = useState<ApiOptimizationSettings>({
     level: settings.apiOptimization || "balanced",
     dailyTokenBudget: 0,
     autoFlashForUtilities: true,
     enableCaching: true,
-    maxArticleTokens: 1500,
-    maxUtilityTokens: 300,
-    contextLimit: 2000,
+    maxArticleTokens: 4000,
+    maxUtilityTokens: 600,
+    contextLimit: 2200,
     enableSearchGrounding: false,
+    preferFreeDailyLimit: true,
+    freeDailyTokenLimit: 250000,
+    freeDailyRequestLimit: 250,
+    creditBalanceUsd: 0,
+    creditLimitUsd: 0,
+    conserveCredits: true,
     aiProviders: [
       {
         id: "gemini-default",
@@ -98,7 +105,8 @@ export default function Settings({
       }
     ],
     activeProviderId: "gemini-default",
-    fallbackToNextProvider: true
+    fallbackToNextProvider: true,
+    ...(settings.apiOptimizationSettings || {}),
   });
 
   const [newProvider, setNewProvider] = useState<Partial<AiProvider>>({
@@ -485,6 +493,19 @@ export default function Settings({
         publishers,
         defaultPublisherId,
       });
+
+      // Keep server-side quota & credit availability ledger synced with user settings
+      fetch("/api/ai/credit-config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          creditBalanceUsd: optSettings.creditBalanceUsd ?? 0,
+          creditLimitUsd: optSettings.creditLimitUsd ?? optSettings.creditBalanceUsd ?? 0,
+          freeDailyTokenLimit: optSettings.freeDailyTokenLimit ?? 250000,
+          freeDailyRequestLimit: optSettings.freeDailyRequestLimit ?? 250,
+          preferFreeDailyLimit: optSettings.preferFreeDailyLimit ?? true,
+        }),
+      }).catch(() => {});
 
       if (isSuperAdmin && (sitesDirtyRef.current || removedSiteIds.length > 0)) {
         const { setDoc, doc, deleteDoc, getDocs, collection } = await import("firebase/firestore");
@@ -1390,12 +1411,41 @@ export default function Settings({
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                 <div className="space-y-4">
+                  <div className="flex items-center justify-between p-4 bg-emerald-500/5 rounded-xl border border-emerald-500/20">
+                    <div>
+                      <p className="font-bold text-foreground text-sm">Use Free Daily Limits First</p>
+                      <p className="text-[10px] text-muted-foreground">Exhaust daily free allowance (Flash Lite &amp; free providers) before spending credit</p>
+                    </div>
+                    <button 
+                      type="button"
+                      onClick={() => setOptSettings({...optSettings, preferFreeDailyLimit: !(optSettings.preferFreeDailyLimit ?? true)})}
+                      className={`w-10 h-5 rounded-full relative transition-all ${(optSettings.preferFreeDailyLimit ?? true) ? "bg-emerald-500" : "bg-muted-foreground/30"}`}
+                    >
+                      <div className={`absolute top-1 w-3 h-3 bg-card rounded-full transition-all ${(optSettings.preferFreeDailyLimit ?? true) ? "right-1" : "left-1"}`} />
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between p-4 bg-background rounded-xl border border-border">
+                    <div>
+                      <p className="font-bold text-foreground text-sm">Conserve Credits &amp; Thinking Tokens</p>
+                      <p className="text-[10px] text-muted-foreground">Strip HTML bloat, use ThinkingLevel.LOW, and use 0-token fallbacks where safe</p>
+                    </div>
+                    <button 
+                      type="button"
+                      onClick={() => setOptSettings({...optSettings, conserveCredits: !(optSettings.conserveCredits ?? true)})}
+                      className={`w-10 h-5 rounded-full relative transition-all ${(optSettings.conserveCredits ?? true) ? "bg-emerald-500" : "bg-muted-foreground/30"}`}
+                    >
+                      <div className={`absolute top-1 w-3 h-3 bg-card rounded-full transition-all ${(optSettings.conserveCredits ?? true) ? "right-1" : "left-1"}`} />
+                    </button>
+                  </div>
+
                   <div className="flex items-center justify-between p-4 bg-background rounded-xl border border-border">
                     <div>
                       <p className="font-bold text-foreground text-sm">Auto-Flash for Utilities</p>
-                      <p className="text-[10px] text-muted-foreground">Force Flash for SEO, tags, and research</p>
+                      <p className="text-[10px] text-muted-foreground">Force Flash Lite for SEO, audits, tags, and research</p>
                     </div>
                     <button 
+                      type="button"
                       onClick={() => setOptSettings({...optSettings, autoFlashForUtilities: !optSettings.autoFlashForUtilities})}
                       className={`w-10 h-5 rounded-full relative transition-all ${optSettings.autoFlashForUtilities ? "bg-emerald-500" : "bg-muted-foreground/30"}`}
                     >
@@ -1409,6 +1459,7 @@ export default function Settings({
                       <p className="text-[10px] text-muted-foreground">Use Google Search to ground article generation (Costs extra per request)</p>
                     </div>
                     <button 
+                      type="button"
                       onClick={() => setOptSettings({...optSettings, enableSearchGrounding: !optSettings.enableSearchGrounding})}
                       className={`w-10 h-5 rounded-full relative transition-all ${optSettings.enableSearchGrounding ? "bg-emerald-500" : "bg-muted-foreground/30"}`}
                     >
@@ -1419,9 +1470,10 @@ export default function Settings({
                   <div className="flex items-center justify-between p-4 bg-background rounded-xl border border-border">
                     <div>
                       <p className="font-bold text-foreground text-sm">Response Caching</p>
-                      <p className="text-[10px] text-muted-foreground">Cache results to avoid duplicate calls</p>
+                      <p className="text-[10px] text-muted-foreground">Cache results for 24h to avoid duplicate calls</p>
                     </div>
                     <button 
+                      type="button"
                       onClick={() => setOptSettings({...optSettings, enableCaching: !optSettings.enableCaching})}
                       className={`w-10 h-5 rounded-full relative transition-all ${optSettings.enableCaching ? "bg-emerald-500" : "bg-muted-foreground/30"}`}
                     >
@@ -1432,7 +1484,39 @@ export default function Settings({
 
                 <div className="space-y-4">
                   <div className="space-y-2">
-                    <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Daily Token Budget</label>
+                    <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Free Daily Token Allowance</label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        value={optSettings.freeDailyTokenLimit ?? 250000}
+                        onChange={(e) => setOptSettings({ ...optSettings, freeDailyTokenLimit: Math.max(0, parseInt(e.target.value) || 0) })}
+                        className="w-full bg-background border border-border rounded-xl px-4 py-2 text-sm outline-none"
+                      />
+                      <span className="text-[10px] text-muted-foreground font-bold">FREE/DAY</span>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Available AI Credit Balance ($ USD)</label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        step="0.5"
+                        min="0"
+                        value={optSettings.creditBalanceUsd ?? 0}
+                        onChange={(e) => {
+                          const val = Math.max(0, parseFloat(e.target.value) || 0);
+                          setOptSettings({ ...optSettings, creditBalanceUsd: val, creditLimitUsd: Math.max(optSettings.creditLimitUsd || 0, val) });
+                        }}
+                        className="w-full bg-background border border-border rounded-xl px-4 py-2 text-sm outline-none"
+                        placeholder="0.00"
+                      />
+                      <span className="text-[10px] text-muted-foreground font-bold">USD</span>
+                    </div>
+                  </div>
+
+                  <div className="space-y-2">
+                    <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Hard Daily Token Cap</label>
                     <div className="flex items-center gap-2">
                       <input
                         type="number"
@@ -1446,12 +1530,12 @@ export default function Settings({
                   </div>
 
                   <div className="space-y-2">
-                    <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Context Window Limit</label>
+                    <label className="block text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Utility Context Window Limit</label>
                     <div className="flex items-center gap-2">
                       <input
                         type="number"
                         value={optSettings.contextLimit}
-                        onChange={(e) => setOptSettings({ ...optSettings, contextLimit: parseInt(e.target.value) || 2000 })}
+                        onChange={(e) => setOptSettings({ ...optSettings, contextLimit: parseInt(e.target.value) || 2200 })}
                         className="w-full bg-background border border-border rounded-xl px-4 py-2 text-sm outline-none"
                       />
                       <span className="text-[10px] text-muted-foreground font-bold">CHARS</span>
@@ -1466,7 +1550,7 @@ export default function Settings({
                   <input
                     type="number"
                     value={optSettings.maxArticleTokens}
-                    onChange={(e) => setOptSettings({ ...optSettings, maxArticleTokens: parseInt(e.target.value) || 1500 })}
+                    onChange={(e) => setOptSettings({ ...optSettings, maxArticleTokens: parseInt(e.target.value) || 4000 })}
                     className="w-full bg-background border border-border rounded-xl px-4 py-2 text-sm outline-none"
                   />
                 </div>
@@ -1475,7 +1559,7 @@ export default function Settings({
                   <input
                     type="number"
                     value={optSettings.maxUtilityTokens}
-                    onChange={(e) => setOptSettings({ ...optSettings, maxUtilityTokens: parseInt(e.target.value) || 300 })}
+                    onChange={(e) => setOptSettings({ ...optSettings, maxUtilityTokens: parseInt(e.target.value) || 600 })}
                     className="w-full bg-background border border-border rounded-xl px-4 py-2 text-sm outline-none"
                   />
                 </div>
@@ -1658,7 +1742,7 @@ export default function Settings({
                 >
                   <option value="global">Global Default Brand</option>
                   {sites.map(site => (
-                    <option key={site.id} value={site.id}>{site.name} Brand</option>
+                    <option key={site.id} value={site.id}>{formatWpSiteOptionLabel(site, sites)} Brand</option>
                   ))}
                 </select>
               </div>
@@ -1888,6 +1972,73 @@ export default function Settings({
                         onChange={(e) => handleUpdateSite(site.id, { appPassword: e.target.value })}
                       />
                     </div>
+                    <div className="p-3.5 bg-background rounded-xl border border-border space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-foreground flex items-center gap-1.5">
+                          <Zap className="w-3.5 h-3.5 text-emerald-500" /> IndexNow, Sitemap &amp; Quality Gate
+                        </span>
+                        <label className="inline-flex items-center gap-2 text-xs font-semibold text-foreground cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={site.defaultQualityGate ?? false}
+                            onChange={(e) => handleUpdateSite(site.id, { defaultQualityGate: e.target.checked })}
+                            className="rounded border-border text-primary focus:ring-primary"
+                          />
+                          Enforce Quality Gate on Publish
+                        </label>
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        <div className="space-y-1">
+                          <label className="text-[11px] font-semibold text-muted-foreground">IndexNow Key (32-char hex)</label>
+                          <div className="flex gap-1.5">
+                            <input
+                              type="text"
+                              placeholder="e.g. a1b2c3d4..."
+                              className="flex-1 px-3 py-1.5 bg-card border border-border rounded-lg text-xs font-mono outline-none"
+                              value={site.indexNowKey || ""}
+                              onChange={(e) => handleUpdateSite(site.id, { indexNowKey: e.target.value.trim() })}
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const bytes = new Uint8Array(16);
+                                crypto.getRandomValues(bytes);
+                                const hex = Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
+                                handleUpdateSite(site.id, { indexNowKey: hex, autoIndexNow: true });
+                              }}
+                              className="px-2.5 py-1.5 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 rounded-lg text-[11px] font-bold shrink-0"
+                            >
+                              Generate
+                            </button>
+                          </div>
+                          {site.indexNowKey && (
+                            <p className="text-[10px] text-muted-foreground">
+                              Host <code className="px-1 bg-muted rounded">{site.indexNowKey}.txt</code> containing only this key at your site root.
+                            </p>
+                          )}
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[11px] font-semibold text-muted-foreground">XML Sitemap URL (optional)</label>
+                          <input
+                            type="url"
+                            placeholder={`${(site.wpUrl || "https://example.com").replace(/\/+$/, "")}/wp-sitemap.xml`}
+                            className="w-full px-3 py-1.5 bg-card border border-border rounded-lg text-xs outline-none"
+                            value={site.sitemapUrl || ""}
+                            onChange={(e) => handleUpdateSite(site.id, { sitemapUrl: e.target.value.trim() })}
+                          />
+                          <label className="inline-flex items-center gap-2 text-[11px] font-semibold text-foreground cursor-pointer pt-1">
+                            <input
+                              type="checkbox"
+                              checked={site.autoIndexNow ?? Boolean(site.indexNowKey)}
+                              onChange={(e) => handleUpdateSite(site.id, { autoIndexNow: e.target.checked })}
+                              className="rounded border-border text-emerald-600 focus:ring-emerald-500"
+                            />
+                            Auto-ping IndexNow immediately on live WordPress publish
+                          </label>
+                        </div>
+                      </div>
+                    </div>
+
                     <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
                       <button
                         type="button"

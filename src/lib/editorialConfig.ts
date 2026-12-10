@@ -1,4 +1,4 @@
-import { AiType as Type, PostPurpose } from "../types";
+import { AiType as Type, PostPurpose, WPSite } from "../types";
 
 export const PUBLICATION_SITES = [
   {
@@ -16,7 +16,140 @@ export const PUBLICATION_SITES = [
     label: "Education.co.ke",
     audience: "Parents, students & public (MoE policies, KUCCPS, HELB/HEF & exams)",
   },
+  {
+    id: "CareerMap.co.ke",
+    label: "CareerMap.co.ke",
+    audience: "Students, parents & job seekers (career pathways, KUCCPS clusters, degrees, TVET & scholarships)",
+  },
 ] as const;
+
+export interface UnifiedSiteVoiceOption {
+  value: string;
+  siteId?: string;
+  siteName: string;
+  label: string;
+  wpUrl?: string;
+  audience: string;
+}
+
+function normalizeHostPathForSite(rawUrl?: string | null): { host: string; hostAndPath: string } {
+  if (!rawUrl) return { host: "", hostAndPath: "" };
+  try {
+    const normalized = /^https?:\/\//i.test(rawUrl.trim()) ? rawUrl.trim() : `https://${rawUrl.trim()}`;
+    const parsed = new URL(normalized);
+    const host = parsed.hostname.replace(/^www\./i, "").toLowerCase();
+    const path = parsed.pathname.replace(/\/+$/, "");
+    return { host, hostAndPath: path && path !== "/" ? `${host}${path}` : host };
+  } catch {
+    const cleaned = String(rawUrl)
+      .trim()
+      .replace(/^https?:\/\/(?:www\.)?/i, "")
+      .replace(/\/+$/, "")
+      .toLowerCase();
+    return { host: cleaned.split("/")[0] || "", hostAndPath: cleaned };
+  }
+}
+
+export function formatWpSiteOptionLabel(
+  site: Pick<WPSite, "id" | "name" | "wpUrl" | "username">,
+  allSites: Pick<WPSite, "id" | "name" | "wpUrl" | "username">[] = []
+): string {
+  const { host, hostAndPath } = normalizeHostPathForSite(site.wpUrl);
+  const name = (site.name || "").trim();
+  const baseLabel = name || hostAndPath || "WordPress Site";
+
+  const hasSubpath = Boolean(hostAndPath && hostAndPath !== host);
+  const nameMatchesHost = Boolean(host && name.toLowerCase() === host);
+
+  const duplicateNameOrHost = allSites.filter((other) => {
+    const otherName = (other.name || "").trim().toLowerCase();
+    const { hostAndPath: otherHp } = normalizeHostPathForSite(other.wpUrl);
+    return (
+      (name && otherName === name.toLowerCase()) ||
+      (hostAndPath && otherHp === hostAndPath)
+    );
+  }).length > 1;
+
+  const details: string[] = [];
+  if (hasSubpath || (hostAndPath && !nameMatchesHost && name)) {
+    details.push(hostAndPath);
+  }
+  if (duplicateNameOrHost && site.username?.trim()) {
+    details.push(`@${site.username.trim()}`);
+  }
+
+  return details.length > 0 ? `${baseLabel} (${details.join(" · ")})` : baseLabel;
+}
+
+export function resolveSiteVoiceAudience(siteName?: string | null, wpUrl?: string | null): string {
+  const hay = `${siteName || ""} ${wpUrl || ""}`.toLowerCase();
+  const builtin = PUBLICATION_SITES.find((p) => hay.includes(p.id.toLowerCase()));
+  if (builtin) return builtin.audience;
+  const cleanName = (siteName || "").trim() || normalizeHostPathForSite(wpUrl).host || "this site";
+  return `Tailored Kenyan education & career editorial voice for ${cleanName} readers.`;
+}
+
+export function buildUnifiedSiteOptions(sites: WPSite[] = []): UnifiedSiteVoiceOption[] {
+  const options: UnifiedSiteVoiceOption[] = [];
+  const coveredTokens = new Set<string>();
+
+  for (const site of sites) {
+    if (!site?.id) continue;
+    const { host, hostAndPath } = normalizeHostPathForSite(site.wpUrl);
+    const siteName = (site.name || "").trim() || host || "WordPress Site";
+    if (siteName) coveredTokens.add(siteName.toLowerCase());
+    if (host) coveredTokens.add(host);
+    if (hostAndPath) coveredTokens.add(hostAndPath);
+
+    options.push({
+      value: site.id,
+      siteId: site.id,
+      siteName,
+      label: formatWpSiteOptionLabel(site, sites),
+      wpUrl: site.wpUrl,
+      audience: resolveSiteVoiceAudience(siteName, site.wpUrl),
+    });
+  }
+
+  for (const builtin of PUBLICATION_SITES) {
+    const token = builtin.id.toLowerCase();
+    if (!coveredTokens.has(token)) {
+      options.push({
+        value: `voice:${builtin.id}`,
+        siteId: undefined,
+        siteName: builtin.id,
+        label: builtin.label,
+        audience: builtin.audience,
+      });
+    }
+  }
+
+  return options;
+}
+
+export function resolveUnifiedSiteSelection(
+  options: UnifiedSiteVoiceOption[],
+  targetSiteId?: string | null,
+  siteName?: string | null
+): UnifiedSiteVoiceOption | undefined {
+  if (!options || options.length === 0) return undefined;
+  if (targetSiteId) {
+    const byId = options.find((o) => o.siteId === targetSiteId || o.value === targetSiteId);
+    if (byId) return byId;
+  }
+  const cleanName = (siteName || "").trim().toLowerCase();
+  if (cleanName) {
+    const exactName = options.find((o) => o.siteName.toLowerCase() === cleanName);
+    if (exactName) return exactName;
+    const partial = options.find(
+      (o) =>
+        o.siteName.toLowerCase().includes(cleanName) ||
+        (o.wpUrl && o.wpUrl.toLowerCase().includes(cleanName))
+    );
+    if (partial) return partial;
+  }
+  return options[0];
+}
 
 export type EditorialPostType = "news" | "how_to" | "evergreen";
 
@@ -84,7 +217,7 @@ export function normalizeContentScores(rawScores?: {
   };
 }
 
-export const EDITORIAL_SYSTEM_INSTRUCTION = `You are the editorial generation engine for **Eduauto Post**, powering three Kenyan education publications: Teacher.co.ke, Teacher.ac, and Education.co.ke.
+export const EDITORIAL_SYSTEM_INSTRUCTION = `You are the editorial generation engine for **Eduauto Post**, powering Kenyan education and career publications including Teacher.co.ke, Teacher.ac, Education.co.ke, CareerMap.co.ke, and connected partner portals.
 
 Generate factual, mobile-optimized, human-sounding content that ranks on Google and gets cited by AI Overviews. Strictly follow all grounding, voice, and formatting rules.
 
@@ -97,6 +230,8 @@ You are writing on behalf of a seasoned Kenyan education practitioner and editor
 - **Teacher.co.ke**: Peer-to-peer for Kenyan teachers. Practical, direct, familiar with TSC circulars, T-Scale grades, TPAD, transfers, and school administration.
 - **Teacher.ac**: Academic and instructional for teachers, TTC trainees, and learners. Focus on CBC/CBE curriculum designs, KNEC assessment formats, revision notes, and pedagogy.
 - **Education.co.ke**: Clear and accessible for parents, students, and the public. Explain MoE policies, KUCCPS placement, HELB/HEF funding, and exam updates without bureaucratic jargon.
+- **CareerMap.co.ke**: Practical career, university, and college advisory for Kenyan students, parents, and job seekers. Focus on KUCCPS cluster subjects, degree/diploma/TVET pathways, scholarships, internships, and employability.
+- **Other Configured Portals**: Adapt tone cleanly to fit \`SITE_NAME\` and the Kenyan education/career audience implied by the topic.
 
 ### 3. STRICT GROUNDING & ANTI-HALLUCINATION
 - If \`RAW_FACTS\` is empty or lacks substantive details, set the \`error\` field to "Insufficient raw facts provided. Please supply specific dates, figures, or circular details." and set all other string fields to "" and \`faqs\` to [].

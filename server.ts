@@ -1,13 +1,21 @@
 import express from "express";
 console.log("SERVER BOOTING...");
 import http from "http";
-import { createServer as createViteServer } from "vite";
 import path from "path";
 
-import { google } from "googleapis";
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel } from "@google/genai";
+import {
+  getQuotaStatus,
+  getUsageSummary,
+  markServerCreditDepleted,
+  markServerRateLimited,
+  recordServerAiUsage,
+  updateCreditConfig,
+} from "./server/aiUsageLedger";
+import { normalizeGeminiModelName } from "./src/lib/aiOptimization";
 import {
   getPinStatus,
+  isValidUserId,
   removeUserPin,
   setupOrUpdatePin,
   updatePinPolicy,
@@ -47,6 +55,35 @@ import {
   resolveWpEndpointsForDestination,
   slugifyCurriculumText,
 } from "./src/lib/curriculumHierarchy";
+import {
+  deletePublishedCatalogEntry,
+  isLivePublishedPermalink,
+  listPublishedCatalog,
+  normalizeCatalogHost,
+  syncWpSiteToCatalog,
+  upsertPublishedCatalogEntries,
+} from "./server/publishedCatalog";
+import {
+  applyReverseInterlinks,
+  auditWpSiteLinks,
+  buildPrimarySchemaNode,
+  fetchGscAnalytics,
+  generateCrossSiteRewrite,
+  refreshArticleForTargetYear,
+  repairWpPostIssues,
+  scanReverseInterlinkCandidates,
+  submitIndexNowAndPingSitemap,
+} from "./server/seoOperations";
+import {
+  cancelUploadSession,
+  completeUploadSession,
+  createUploadSession,
+  getUploadSession,
+  listUploadSessions,
+  resumePendingUploadJobs,
+  uploadBufferToWordPress,
+  writeUploadChunk,
+} from "./server/uploadManager";
 
 async function startServer() {
   const app = express();
@@ -86,27 +123,43 @@ async function startServer() {
     }
 
     try {
-      const auth = new google.auth.OAuth2();
-      auth.setCredentials({ access_token: token });
-      const drive = google.drive({ version: "v3", auth });
-
       const fileMetadata = {
         name: fileName || `eduauto-backup-${Date.now()}.json`,
-        parents: [], // Can specify a folder ID here if needed
-      };
-      
-      const media = {
         mimeType: "application/json",
-        body: JSON.stringify(data, null, 2),
       };
+      const jsonContent = JSON.stringify(data, null, 2);
+      const boundary = `eduauto_boundary_${Date.now().toString(36)}`;
+      const multipartBody = [
+        `--${boundary}`,
+        "Content-Type: application/json; charset=UTF-8",
+        "",
+        JSON.stringify(fileMetadata),
+        `--${boundary}`,
+        "Content-Type: application/json; charset=UTF-8",
+        "",
+        jsonContent,
+        `--${boundary}--`,
+        "",
+      ].join("\r\n");
 
-      const driveRes = await drive.files.create({
-        requestBody: fileMetadata,
-        media: media,
-        fields: "id",
-      });
+      const driveRes = await fetch(
+        "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": `multipart/related; boundary=${boundary}`,
+          },
+          body: multipartBody,
+        }
+      );
 
-      res.json({ success: true, fileId: driveRes.data.id });
+      const driveData: any = await driveRes.json().catch(() => ({}));
+      if (!driveRes.ok || !driveData?.id) {
+        throw new Error(driveData?.error?.message || `Failed to upload to Google Drive (HTTP ${driveRes.status})`);
+      }
+
+      res.json({ success: true, fileId: driveData.id });
     } catch (error: any) {
       console.error("Drive API Error:", error);
       res.status(500).json({ error: error.message || "Failed to upload to Google Drive" });
@@ -187,6 +240,12 @@ async function startServer() {
       featuredImageUrl,
       slug,
       seoTitle,
+      focusKeyword,
+      seoKeywords,
+      schemaType,
+      indexNowKey,
+      autoIndexNow,
+      sitemapUrl,
       faqs,
       authorId,
       destination,
@@ -718,6 +777,30 @@ async function startServer() {
         }
       }
 
+      // Append LearningResource / Course schema if selected and not already present
+      if (cleanContent && (schemaType === "LearningResource" || schemaType === "Course")) {
+        const typeToken = `"@type":"${schemaType}"`;
+        const typeTokenSpaced = `"@type": "${schemaType}"`;
+        if (!cleanContent.includes(typeToken) && !cleanContent.includes(typeTokenSpaced)) {
+          const schemaNode = buildPrimarySchemaNode({
+            schemaType,
+            title: String(title || ""),
+            seoTitle: seoTitle ? String(seoTitle) : undefined,
+            excerpt: excerpt ? String(excerpt) : undefined,
+            content: cleanContent,
+            focusKeyword: focusKeyword ? String(focusKeyword) : undefined,
+            seoKeywords: Array.isArray(seoKeywords) ? seoKeywords : undefined,
+            featuredImageUrl: featuredImageUrl ? String(featuredImageUrl) : undefined,
+            siteName: req.body.siteName ? String(req.body.siteName) : undefined,
+            grade: hierarchy?.grade || undefined,
+            resourceCategory: hierarchy?.resourceType || undefined,
+          });
+          if (schemaNode) {
+            cleanContent = `${cleanContent}\n\n<script type="application/ld+json">\n${JSON.stringify(schemaNode, null, 2)}\n</script>`;
+          }
+        }
+      }
+
       // Append FAQPage JSON-LD script if valid FAQs were provided and not already present
       if (cleanContent && Array.isArray(faqs) && faqs.length > 0 && !cleanContent.includes('"@type":"FAQPage"') && !cleanContent.includes('"@type": "FAQPage"')) {
         const validFaqs = faqs.filter((f: any) => f?.question && f?.answer);
@@ -788,7 +871,11 @@ async function startServer() {
           .replace(/^-+|-+$/g, "");
       }
 
-      if (seoTitle || excerpt) {
+      const effectiveFocusKw =
+        (typeof focusKeyword === "string" && focusKeyword.trim()) ||
+        (Array.isArray(seoKeywords) && typeof seoKeywords[0] === "string" ? seoKeywords[0].trim() : "");
+
+      if (seoTitle || excerpt || effectiveFocusKw) {
         const seoMeta: Record<string, string> = {};
         if (seoTitle) {
           seoMeta._yoast_wpseo_title = String(seoTitle);
@@ -797,6 +884,10 @@ async function startServer() {
         if (excerpt) {
           seoMeta._yoast_wpseo_metadesc = String(excerpt);
           seoMeta.rank_math_description = String(excerpt);
+        }
+        if (effectiveFocusKw) {
+          seoMeta._yoast_wpseo_focuskw = effectiveFocusKw;
+          seoMeta.rank_math_focus_keyword = effectiveFocusKw;
         }
         postData.meta = seoMeta;
       }
@@ -958,7 +1049,64 @@ async function startServer() {
         }
       }
 
-      res.json({ success: true, postUrl: data.link, wpPostId: data.id != null ? String(data.id) : null });
+      if (
+        (postData.status === "publish" || status === "publish") &&
+        !req.body.scheduledAt &&
+        isLivePublishedPermalink(data.link) &&
+        req.body.userId &&
+        isValidUserId(String(req.body.userId))
+      ) {
+        try {
+          const siteHost = normalizeCatalogHost(cleanUrl);
+          upsertPublishedCatalogEntries([
+            {
+              userId: String(req.body.userId),
+              siteId: String(req.body.siteId || siteHost),
+              siteName: String(req.body.siteName || siteHost),
+              siteHost,
+              wpPostId: data.id != null ? String(data.id) : null,
+              postType: wpEndpoints.type === "docs" ? "doc" : wpEndpoints.type === "pages" ? "page" : "post",
+              title: String(title || ""),
+              url: String(data.link),
+              excerpt: String(excerpt || ""),
+              categories: Array.isArray(categories) ? categories : [],
+              tags: Array.isArray(tags) ? tags : [],
+              grade: req.body.hierarchy?.grade || undefined,
+              source: req.body.catalogSource || "eduauto_publish",
+              publishedAt: Date.now(),
+            },
+          ]);
+        } catch (catErr) {
+          console.warn("Catalog upsert notice after WP publish:", catErr);
+        }
+      }
+
+      let indexNowResult: any = null;
+      if (
+        (postData.status === "publish" || status === "publish") &&
+        !req.body.scheduledAt &&
+        isLivePublishedPermalink(data.link) &&
+        indexNowKey &&
+        autoIndexNow !== false
+      ) {
+        try {
+          indexNowResult = await submitIndexNowAndPingSitemap({
+            urls: [String(data.link)],
+            siteUrl: cleanUrl,
+            indexNowKey: String(indexNowKey),
+            sitemapUrl: sitemapUrl ? String(sitemapUrl) : undefined,
+          });
+        } catch (idxErr: any) {
+          console.warn("IndexNow auto-ping notice:", idxErr?.message || idxErr);
+        }
+      }
+
+      res.json({
+        success: true,
+        postUrl: data.link,
+        wpPostId: data.id != null ? String(data.id) : null,
+        indexNow: indexNowResult,
+      });
     } catch (error: any) {
       console.warn("WP Publish Error:", error?.message || error);
       let errorMessage = error.message || "Internal server error";
@@ -977,21 +1125,15 @@ async function startServer() {
     }
 
     try {
-      const cleanUrl = String(wpUrl).trim().replace(/\/$/, "");
-      const cleanUser = String(username).trim();
-      const cleanPass = String(password).trim();
-      const auth = Buffer.from(`${cleanUser}:${cleanPass}`).toString("base64");
-      
       let base64Data = fileData;
       let finalMimeType = mimeType || "application/octet-stream";
-      
+
       if (fileData.startsWith("data:")) {
         const matches = fileData.match(/^data:([^;]+);base64,(.+)$/);
         if (matches) {
           finalMimeType = matches[1];
           base64Data = matches[2];
         } else {
-          // Fallback if regex fails but starts with data:
           base64Data = fileData.includes(',') ? fileData.split(',')[1] : fileData;
         }
       } else if (fileData.includes(',')) {
@@ -999,87 +1141,299 @@ async function startServer() {
       }
 
       const buffer = Buffer.from(base64Data, "base64");
-
-      const safeUploadFileName = path.basename(String(fileName || "file.bin")).replace(/["\r\n]/g, "_");
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 120000);
-      
-      const uploadRes = await fetch(`${cleanUrl}/wp-json/wp/v2/media`, {
-        method: "POST",
-        signal: controller.signal,
-        headers: {
-          "Authorization": `Basic ${auth}`,
-          "Content-Disposition": `attachment; filename="${safeUploadFileName}"`,
-          "Content-Type": finalMimeType,
-        },
-        body: buffer,
+      const result = await uploadBufferToWordPress({
+        wpUrl: String(wpUrl),
+        username: String(username),
+        appPassword: String(password),
+        buffer,
+        fileName: String(fileName || "file.bin"),
+        mimeType: finalMimeType,
+        meta: { title, alt_text, caption, description, tags },
       });
-      clearTimeout(timeoutId);
 
-      let data;
-      const contentType = uploadRes.headers.get("content-type");
-      if (contentType && contentType.includes("application/json")) {
-        data = await uploadRes.json();
-      } else {
-        const text = await uploadRes.text();
-        console.error("Non-JSON Response from WP Media Upload:", text);
-        if (uploadRes.status === 403) {
-          throw new Error("WordPress returned 403 Forbidden. Check your Application Password and security settings.");
-        }
-        throw new Error(`WordPress returned status ${uploadRes.status}: ${text.slice(0, 100)}`);
-      }
-      
-      if (!uploadRes.ok) {
-        let errMsg = data?.message || "Failed to upload to WordPress";
-        if (uploadRes.status === 401 || uploadRes.status === 403) {
-          errMsg = `${errMsg} (HTTP ${uploadRes.status}). Check that "${cleanUser}" uses a valid WordPress Application Password, has the Author/Editor/Administrator role (upload_files capability), and that REST API Basic Auth is not blocked.`;
-        }
-        const err: any = new Error(errMsg);
-        err.statusCode = uploadRes.status;
-        throw err;
-      }
-
-      // Update media details (title, alt_text, caption, description + tags) if provided
-      const tagList = Array.isArray(tags) ? tags.map((t: any) => String(t).trim()).filter(Boolean) : [];
-      const tagSuffix = tagList.length > 0 ? `Tags: ${tagList.join(", ")}` : "";
-      const fullDescription = description
-        ? (tagSuffix && !String(description).toLowerCase().includes("tags:") ? `${description}\n\n${tagSuffix}` : description)
-        : tagSuffix;
-
-      if (title || alt_text || caption || fullDescription) {
-        const updateData: any = {};
-        if (title) updateData.title = title;
-        else if (alt_text) updateData.title = alt_text;
-        if (alt_text) updateData.alt_text = alt_text;
-        if (caption) updateData.caption = caption;
-        if (fullDescription) updateData.description = fullDescription;
-
-        const updateController = new AbortController();
-        const updateTimeoutId = setTimeout(() => updateController.abort(), 60000);
-        
-        await fetch(`${cleanUrl}/wp-json/wp/v2/media/${data.id}`, {
-          method: "POST",
-          signal: updateController.signal,
-          headers: {
-            "Authorization": `Basic ${auth}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify(updateData),
-        }).catch(err => console.warn("Failed to update media details:", err?.message || err));
-        
-        clearTimeout(updateTimeoutId);
-      }
-
-      res.json({ url: data.source_url, id: data.id });
+      res.json(result);
     } catch (error: any) {
       console.warn("WP Upload Error:", error?.message || error);
-      let errorMessage = error.message || "Failed to upload image to WordPress";
-      if (errorMessage.toLowerCase().includes("fetch failed") || error.name === "TypeError") {
-        errorMessage = "WordPress server is unreachable. Please verify your WordPress URL and ensure your site is online.";
-      }
       const statusCode = error?.statusCode && error.statusCode >= 400 && error.statusCode < 600 ? error.statusCode : 500;
-      res.status(statusCode).json({ error: errorMessage });
+      res.status(statusCode).json({ error: error.message || "Failed to upload to WordPress", errorCode: error?.errorCode });
     }
+  });
+
+  // ===============================================================
+  // Resumable Chunked Upload Sessions & Background Sync Worker
+  // ===============================================================
+  app.get("/api/upload-sessions", (req, res) => {
+    const userId = typeof req.query.userId === "string" ? req.query.userId.trim() : "";
+    if (!userId || !isValidUserId(userId)) {
+      return res.status(400).json({ error: "Missing or invalid userId." });
+    }
+    res.json({ sessions: listUploadSessions(userId) });
+  });
+
+  app.post("/api/upload-sessions", (req, res) => {
+    try {
+      const {
+        sessionId,
+        userId,
+        siteId,
+        siteName,
+        fileName,
+        mimeType,
+        fileSize,
+        chunkSize,
+        totalChunks,
+        wpUrl,
+        username,
+        appPassword,
+        meta,
+      } = req.body || {};
+
+      const session = createUploadSession({
+        sessionId,
+        userId,
+        siteId,
+        siteName,
+        fileName,
+        mimeType,
+        fileSize: Number(fileSize),
+        chunkSize: Number(chunkSize || 1536 * 1024),
+        totalChunks: Number(totalChunks || 1),
+        wpUrl,
+        username,
+        appPassword,
+        meta,
+      });
+      res.status(201).json({ session });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Failed to initialize upload session." });
+    }
+  });
+
+  app.get("/api/upload-sessions/:sessionId", (req, res) => {
+    const userId = typeof req.query.userId === "string" ? req.query.userId.trim() : undefined;
+    const session = getUploadSession(req.params.sessionId, userId);
+    if (!session) return res.status(404).json({ error: "Upload session not found." });
+    res.json({ session });
+  });
+
+  app.put(
+    "/api/upload-sessions/:sessionId/chunk/:index",
+    express.raw({ type: "*/*", limit: "5mb" }),
+    (req, res) => {
+      try {
+        const chunkIndex = Number(req.params.index);
+        const bodyBuffer = Buffer.isBuffer(req.body)
+          ? req.body
+          : Buffer.from(req.body || "");
+        if (!bodyBuffer || bodyBuffer.length === 0) {
+          return res.status(400).json({ error: "Empty upload chunk." });
+        }
+        const session = writeUploadChunk({
+          sessionId: req.params.sessionId,
+          chunkIndex,
+          data: bodyBuffer,
+        });
+        res.json({ ok: true, session });
+      } catch (err: any) {
+        res.status(400).json({ error: err?.message || "Failed to write upload chunk." });
+      }
+    }
+  );
+
+  app.post("/api/upload-sessions/:sessionId/complete", async (req, res) => {
+    try {
+      const wait = Boolean(req.body?.wait);
+      const session = await completeUploadSession(req.params.sessionId, { wait });
+      res.json({ session });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Failed to finalize upload session." });
+    }
+  });
+
+  app.delete("/api/upload-sessions/:sessionId", (req, res) => {
+    const userId = typeof req.query.userId === "string" ? req.query.userId.trim() : "";
+    if (!userId || !isValidUserId(userId)) {
+      return res.status(400).json({ error: "Missing or invalid userId." });
+    }
+    const ok = cancelUploadSession(req.params.sessionId, userId);
+    if (!ok) return res.status(404).json({ error: "Upload session not found." });
+    res.json({ success: true });
+  });
+
+  app.get("/api/upload-sync-sw.js", (_req, res) => {
+    res.setHeader("Content-Type", "application/javascript; charset=utf-8");
+    res.setHeader("Service-Worker-Allowed", "/api/upload-sessions/");
+    res.setHeader("Cache-Control", "no-store");
+    res.send(`
+self.addEventListener("install", (event) => {
+  self.skipWaiting();
+});
+
+self.addEventListener("activate", (event) => {
+  event.waitUntil(self.clients.claim());
+});
+
+function openUploadDb() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open("eduauto_bg_uploads", 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains("uploads")) {
+        db.createObjectStore("uploads", { keyPath: "id" });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function getAllUploads(db) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("uploads", "readonly");
+    const req = tx.objectStore("uploads").getAll();
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function putUpload(db, item) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction("uploads", "readwrite");
+    const req = tx.objectStore("uploads").put(item);
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function processBackgroundUploadQueue() {
+  const db = await openUploadDb();
+  const items = await getAllUploads(db);
+  const pending = items.filter((item) =>
+    item &&
+    item.fileBlob &&
+    (item.status === "queued" ||
+      item.status === "uploading" ||
+      item.status === "paused_bg" ||
+      item.status === "retrying" ||
+      item.status === "queued_wp" ||
+      item.status === "uploading_wp")
+  );
+
+  let completedCount = 0;
+
+  for (const item of pending) {
+    try {
+      let sessionId = item.sessionId;
+      if (!sessionId) {
+        const createRes = await fetch("/api/upload-sessions", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            userId: item.userId,
+            siteId: item.siteId,
+            siteName: item.siteName,
+            fileName: item.fileName,
+            mimeType: item.mimeType,
+            fileSize: item.fileSize,
+            chunkSize: item.chunkSize,
+            totalChunks: item.totalChunks,
+            wpUrl: item.wpSite && item.wpSite.wpUrl,
+            username: item.wpSite && item.wpSite.username,
+            appPassword: item.wpSite && item.wpSite.appPassword,
+          }),
+        });
+        if (!createRes.ok) throw new Error("Session creation failed");
+        const created = await createRes.json();
+        sessionId = created.session && created.session.id;
+        item.sessionId = sessionId;
+        item.uploadedChunks = (created.session && created.session.uploadedChunks) || [];
+        await putUpload(db, item);
+      }
+
+      const uploadedSet = new Set(item.uploadedChunks || []);
+      const chunkSize = item.chunkSize || 1536 * 1024;
+      const totalChunks = item.totalChunks || 1;
+
+      if (item.status !== "queued_wp" && item.status !== "uploading_wp") {
+        item.status = "uploading";
+        await putUpload(db, item);
+
+        for (let idx = 0; idx < totalChunks; idx++) {
+          if (uploadedSet.has(idx)) continue;
+          const start = idx * chunkSize;
+          const end = Math.min(item.fileSize, start + chunkSize);
+          const slice = item.fileBlob.slice(start, end);
+
+          const chunkRes = await fetch("/api/upload-sessions/" + encodeURIComponent(sessionId) + "/chunk/" + idx, {
+            method: "PUT",
+            headers: { "Content-Type": "application/octet-stream" },
+            body: slice,
+          });
+          if (!chunkRes.ok) throw new Error("Chunk " + idx + " failed");
+          const chunkData = await chunkRes.json();
+          uploadedSet.add(idx);
+          item.uploadedChunks = Array.from(uploadedSet);
+          item.uploadedBytes = (chunkData.session && chunkData.session.uploadedBytes) || end;
+          item.progressPct = Math.min(95, Math.round((item.uploadedBytes / Math.max(1, item.fileSize)) * 95));
+          item.updatedAt = Date.now();
+          await putUpload(db, item);
+        }
+
+        const completeRes = await fetch("/api/upload-sessions/" + encodeURIComponent(sessionId) + "/complete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ wait: true }),
+        });
+        const compData = await completeRes.json().catch(() => ({}));
+        if (!completeRes.ok || !compData.session) {
+          throw new Error((compData && compData.error) || "Finalize failed");
+        }
+
+        if (compData.session.status === "completed" && compData.session.wpUrl) {
+          item.status = "completed";
+          item.wpUrl = compData.session.wpUrl;
+          item.progressPct = 100;
+          item.uploadedBytes = item.fileSize;
+          item.fileBlob = null;
+          item.updatedAt = Date.now();
+          await putUpload(db, item);
+          completedCount++;
+        } else if (compData.session.status === "failed") {
+          item.status = "failed";
+          item.error = compData.session.error || "WordPress transfer failed";
+          item.errorCode = compData.session.errorCode;
+          item.updatedAt = Date.now();
+          await putUpload(db, item);
+        } else {
+          item.status = compData.session.status || "queued_wp";
+          item.progressPct = 97;
+          item.updatedAt = Date.now();
+          await putUpload(db, item);
+        }
+      }
+    } catch (err) {
+      item.status = "paused_bg";
+      item.error = err && err.message ? err.message : "Background upload paused — will retry";
+      item.updatedAt = Date.now();
+      await putUpload(db, item);
+      throw err;
+    }
+  }
+
+  if (completedCount > 0 && self.registration && self.registration.showNotification && typeof Notification !== "undefined" && Notification.permission === "granted") {
+    await self.registration.showNotification("EduAuto Upload Complete", {
+      body: completedCount === 1 ? "1 resource file finished uploading in the background." : completedCount + " resource files finished uploading in the background.",
+      icon: "/pwa-192x192.png",
+    });
+  }
+}
+
+self.addEventListener("sync", (event) => {
+  if (event.tag === "eduauto-bg-upload") {
+    event.waitUntil(processBackgroundUploadQueue());
+  }
+});
+    `.trim());
   });
 
   app.post("/api/wp-posts", async (req, res) => {
@@ -1274,36 +1628,71 @@ async function startServer() {
     }
   });
 
+  app.get("/api/ai/usage-summary", (req, res) => {
+    try {
+      const timeframeRaw = typeof req.query.timeframe === "string" ? req.query.timeframe : "7d";
+      const timeframe = (["24h", "7d", "30d", "all"].includes(timeframeRaw) ? timeframeRaw : "7d") as "24h" | "7d" | "30d" | "all";
+      const userId = typeof req.query.userId === "string" && req.query.userId.trim() ? req.query.userId.trim() : undefined;
+      res.json(getUsageSummary({ timeframe, userId }));
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || "Failed to load AI usage summary." });
+    }
+  });
+
+  app.get("/api/ai/check-allowance", (_req, res) => {
+    try {
+      res.json(getQuotaStatus());
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || "Failed to check AI quota." });
+    }
+  });
+
+  app.post("/api/ai/credit-config", (req, res) => {
+    try {
+      const {
+        creditBalanceUsd,
+        creditLimitUsd,
+        freeDailyTokenLimit,
+        freeDailyRequestLimit,
+        preferFreeDailyLimit,
+        clearDepletedFlag,
+      } = req.body || {};
+
+      const updated = updateCreditConfig({
+        ...(typeof creditBalanceUsd === "number" ? { creditBalanceUsd } : {}),
+        ...(typeof creditLimitUsd === "number" ? { creditLimitUsd } : {}),
+        ...(typeof freeDailyTokenLimit === "number" ? { freeDailyTokenLimit } : {}),
+        ...(typeof freeDailyRequestLimit === "number" ? { freeDailyRequestLimit } : {}),
+        ...(typeof preferFreeDailyLimit === "boolean" ? { preferFreeDailyLimit } : {}),
+        ...(clearDepletedFlag ? { clearDepletedFlag: true } : {}),
+      });
+      res.json({ creditState: updated, quotaStatus: getQuotaStatus() });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Invalid credit configuration." });
+    }
+  });
+
   app.post("/api/ai", async (req, res) => {
-    const { provider, contents, model: requestedModel, config } = req.body;
-    console.log(`POST /api/ai - Provider: ${provider?.type}, Model: ${requestedModel}`);
+    const {
+      provider,
+      contents,
+      model: requestedModel,
+      config,
+      taskType = "utility",
+      thinkingLevel: requestedThinkingLevel,
+      userId,
+      userEmail,
+    } = req.body;
+    console.log(`POST /api/ai - Provider: ${provider?.type}, Model: ${requestedModel}, Task: ${taskType}`);
     
     if (!provider) {
       console.error("AI API: No provider specified.");
       return res.status(400).json({ error: "No AI provider specified." });
     }
 
-    let modelName = requestedModel || (provider.models?.[0] || "gemini-4-hydrogen");
+    let modelName = requestedModel || (provider.models?.[0] || "gemini-3.1-flash-lite");
     if (provider.type === "gemini") {
-      // Normalize legacy, preview, or deprecated model aliases to valid Gemini models
-      const deprecatedOrAliasModels = new Set([
-        "default",
-        "gemini-flash",
-        "gemini-pro",
-        "gemini-1.5-flash",
-        "gemini-1.5-pro",
-        "gemini-2.0-flash",
-        "gemini-2.0-pro",
-        "gemini-2.0-flash-thinking",
-        "gemini-3-flash-preview",
-        "gemini-3.1-pro-preview",
-        "gemini-3.8-flash",
-      ]);
-      if (deprecatedOrAliasModels.has(modelName)) {
-        modelName = "gemini-4-hydrogen";
-      } else if (modelName === "gemini-2.5-flash-image" || modelName === "gemini-flash-image") {
-        modelName = "gemini-3.1-flash-lite-image";
-      }
+      modelName = normalizeGeminiModelName(modelName);
     }
     console.log(`AI API: Using model ${modelName}`);
 
@@ -1315,7 +1704,6 @@ async function startServer() {
           throw new Error("Gemini API key is missing on the server.");
         }
         
-        console.log("AI API: Gemini provider, API key present, initiating call...");
         const genAI = new GoogleGenAI({
           apiKey,
           httpOptions: {
@@ -1326,7 +1714,6 @@ async function startServer() {
         });
         
         let formattedContents = contents;
-        // The @google/genai library expects specific structure
         if (typeof contents === 'string') {
           formattedContents = contents;
         } else if (contents.parts) {
@@ -1334,7 +1721,6 @@ async function startServer() {
         } else if (Array.isArray(contents)) {
           formattedContents = contents;
         } else {
-          // Fallback
           formattedContents = [{ role: "user", parts: [{ text: JSON.stringify(contents) }] }];
         }
 
@@ -1349,6 +1735,25 @@ async function startServer() {
           // Gemini 3/4 models count thinking tokens toward maxOutputTokens; remove tiny caps that starve output
           if (typeof sanitizedConfig.maxOutputTokens === "number" && sanitizedConfig.maxOutputTokens < 2048) {
             delete sanitizedConfig.maxOutputTokens;
+          }
+        }
+
+        // Prevent gemini-4-hydrogen from defaulting to expensive ThinkingLevel.HIGH
+        if (modelName.startsWith("gemini-4-")) {
+          if (!sanitizedConfig) sanitizedConfig = {};
+          const desiredLevel =
+            requestedThinkingLevel === "MEDIUM"
+              ? ThinkingLevel.MEDIUM
+              : requestedThinkingLevel === "HIGH"
+                ? ThinkingLevel.HIGH
+                : ThinkingLevel.LOW;
+          if (!sanitizedConfig.thinkingConfig?.thinkingLevel) {
+            sanitizedConfig.thinkingConfig = {
+              ...(sanitizedConfig.thinkingConfig || {}),
+              thinkingLevel: desiredLevel,
+            };
+          } else if (sanitizedConfig.thinkingConfig.thinkingLevel === "MINIMAL") {
+            sanitizedConfig.thinkingConfig.thinkingLevel = ThinkingLevel.LOW;
           }
         }
 
@@ -1381,15 +1786,38 @@ async function startServer() {
           });
         }
 
+        const promptTokens = response.usageMetadata?.promptTokenCount || 0;
+        const candidatesTokens = response.usageMetadata?.candidatesTokenCount || 0;
+        const totalTokens = promptTokens + candidatesTokens;
+
+        const ledgerEntry = recordServerAiUsage({
+          userId: typeof userId === "string" ? userId : undefined,
+          userEmail: typeof userEmail === "string" ? userEmail : undefined,
+          providerId: provider.id,
+          providerName: provider.name,
+          model: modelName,
+          taskType: typeof taskType === "string" ? taskType : "utility",
+          source: "server_proxy",
+          promptTokens,
+          candidatesTokens,
+          totalTokens,
+          hasCustomKey: Boolean(provider.apiKey && provider.apiKey.trim().length > 0),
+        });
+
         return res.json({
           text: responseText,
           candidates: hasInlineData ? (response.candidates || []) : [],
           groundingMetadata: response.candidates?.[0]?.groundingMetadata || null,
+          model: modelName,
           usage: {
-            promptTokens: response.usageMetadata?.promptTokenCount || 0,
-            candidatesTokens: response.usageMetadata?.candidatesTokenCount || 0,
-            totalTokens: (response.usageMetadata?.promptTokenCount || 0) + (response.usageMetadata?.candidatesTokenCount || 0),
-          }
+            promptTokens,
+            candidatesTokens,
+            totalTokens,
+            estimatedCost: ledgerEntry.estimatedCost,
+            listCost: ledgerEntry.listCost,
+            billableTier: ledgerEntry.billableTier,
+          },
+          quotaStatus: getQuotaStatus(),
         });
       }
 
@@ -1418,13 +1846,35 @@ async function startServer() {
         }
 
         const result = await response.json();
+        const promptTokens = result.usage?.input_tokens || 0;
+        const candidatesTokens = result.usage?.output_tokens || 0;
+        const totalTokens = promptTokens + candidatesTokens;
+        const ledgerEntry = recordServerAiUsage({
+          userId: typeof userId === "string" ? userId : undefined,
+          userEmail: typeof userEmail === "string" ? userEmail : undefined,
+          providerId: provider.id,
+          providerName: provider.name,
+          model: modelName,
+          taskType: typeof taskType === "string" ? taskType : "utility",
+          source: "server_proxy",
+          promptTokens,
+          candidatesTokens,
+          totalTokens,
+          hasCustomKey: true,
+        });
+
         return res.json({
           text: result.content?.[0]?.text || "",
+          model: modelName,
           usage: {
-            promptTokens: result.usage?.input_tokens || 0,
-            candidatesTokens: result.usage?.output_tokens || 0,
-            totalTokens: (result.usage?.input_tokens || 0) + (result.usage?.output_tokens || 0),
-          }
+            promptTokens,
+            candidatesTokens,
+            totalTokens,
+            estimatedCost: ledgerEntry.estimatedCost,
+            listCost: ledgerEntry.listCost,
+            billableTier: ledgerEntry.billableTier,
+          },
+          quotaStatus: getQuotaStatus(),
         });
       }
 
@@ -1462,13 +1912,36 @@ async function startServer() {
         }
 
         const result = await response.json();
+        const promptTokens = result.usage?.prompt_tokens || 0;
+        const candidatesTokens = result.usage?.completion_tokens || 0;
+        const totalTokens = result.usage?.total_tokens || (promptTokens + candidatesTokens);
+        const ledgerEntry = recordServerAiUsage({
+          userId: typeof userId === "string" ? userId : undefined,
+          userEmail: typeof userEmail === "string" ? userEmail : undefined,
+          providerId: provider.id,
+          providerName: provider.name,
+          model: modelName,
+          taskType: typeof taskType === "string" ? taskType : "utility",
+          source: "server_proxy",
+          promptTokens,
+          candidatesTokens,
+          totalTokens,
+          hasCustomKey: Boolean(provider.apiKey),
+          forcedTier: provider.type === "groq" || modelName.includes(":free") ? "free_daily" : undefined,
+        });
+
         return res.json({
           text: result.choices[0]?.message?.content || "",
+          model: modelName,
           usage: {
-            promptTokens: result.usage?.prompt_tokens || 0,
-            candidatesTokens: result.usage?.completion_tokens || 0,
-            totalTokens: result.usage?.total_tokens || 0,
-          }
+            promptTokens,
+            candidatesTokens,
+            totalTokens,
+            estimatedCost: ledgerEntry.estimatedCost,
+            listCost: ledgerEntry.listCost,
+            billableTier: ledgerEntry.billableTier,
+          },
+          quotaStatus: getQuotaStatus(),
         });
       }
 
@@ -1479,7 +1952,6 @@ async function startServer() {
       let isCreditDepleted = false;
       let isRateLimited = false;
 
-      // Unpack stringified JSON error message if present
       try {
         if (typeof errorMessage === "string" && (errorMessage.startsWith("{") || errorMessage.includes('{"error"'))) {
           const jsonStart = errorMessage.indexOf('{');
@@ -1501,12 +1973,16 @@ async function startServer() {
       const lower = String(errorMessage).toLowerCase();
       if (lower.includes("prepayment credits are depleted") || lower.includes("code\":402") || lower.includes("402")) {
         isCreditDepleted = true;
+        if (!provider?.apiKey) {
+          markServerCreditDepleted();
+        }
         errorMessage = "Your prepayment credits are depleted. Please go to AI Studio at https://ai.studio/projects to manage your project and billing. Learn more at https://ai.google.dev/gemini-api/docs/billing#prepay.";
       } else if (lower.includes("resource_exhausted") || lower.includes("quota") || lower.includes("rate limit") || lower.includes("429")) {
         isRateLimited = true;
+        markServerRateLimited();
       }
 
-      res.status(isCreditDepleted ? 402 : 500).json({ 
+      res.status(isCreditDepleted ? 402 : isRateLimited ? 429 : 500).json({ 
         error: errorMessage, 
         isCreditDepleted, 
         isRateLimited,
@@ -1875,6 +2351,240 @@ async function startServer() {
     }
   });
 
+  // ===============================================================
+  // Published Catalog (Verified WordPress URLs for Internal Linking)
+  // ===============================================================
+  app.get("/api/catalog", (req, res) => {
+    const userId = typeof req.query.userId === "string" ? req.query.userId : "";
+    const isSuperAdmin = req.query.all === "true";
+    if (!userId || !isValidUserId(userId)) {
+      return res.status(400).json({ error: "Missing or invalid userId query parameter." });
+    }
+    const entries = listPublishedCatalog({
+      userId,
+      isSuperAdmin,
+      siteHost: typeof req.query.siteHost === "string" ? req.query.siteHost : undefined,
+      siteId: typeof req.query.siteId === "string" ? req.query.siteId : undefined,
+      category: typeof req.query.category === "string" ? req.query.category : undefined,
+      tag: typeof req.query.tag === "string" ? req.query.tag : undefined,
+      grade: typeof req.query.grade === "string" ? req.query.grade : undefined,
+      postType: typeof req.query.postType === "string" ? req.query.postType : undefined,
+      search: typeof req.query.search === "string" ? req.query.search : undefined,
+    });
+    res.json({ entries });
+  });
+
+  app.post("/api/catalog/upsert", (req, res) => {
+    try {
+      const { userId, entries, entry } = req.body || {};
+      if (!userId || !isValidUserId(String(userId))) {
+        return res.status(400).json({ error: "Missing or invalid userId." });
+      }
+      const list = Array.isArray(entries) ? entries : entry ? [entry] : [];
+      const stamped = list.map((item: any) => ({
+        ...item,
+        userId: String(userId),
+      }));
+      const saved = upsertPublishedCatalogEntries(stamped);
+      res.json({ entries: saved });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Failed to update published catalog." });
+    }
+  });
+
+  app.post("/api/catalog/sync-wp", async (req, res) => {
+    try {
+      const { userId, wpSite, maxPerType } = req.body || {};
+      if (!userId || !isValidUserId(String(userId)) || !wpSite?.wpUrl) {
+        return res.status(400).json({ error: "Missing valid userId or WordPress site details." });
+      }
+      const result = await syncWpSiteToCatalog({
+        userId: String(userId),
+        wpSite,
+        maxPerType: typeof maxPerType === "number" ? maxPerType : 80,
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Failed to sync WordPress catalog." });
+    }
+  });
+
+  app.delete("/api/catalog/:id", (req, res) => {
+    try {
+      const { id } = req.params;
+      const userId = typeof req.query.userId === "string" ? req.query.userId : "";
+      const isSuperAdmin = req.query.isSuperAdmin === "true";
+      if (!userId || !isValidUserId(userId)) {
+        return res.status(400).json({ error: "Missing or invalid userId." });
+      }
+      const ok = deletePublishedCatalogEntry(id, userId, isSuperAdmin);
+      if (!ok) return res.status(404).json({ error: "Catalog entry not found." });
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(err?.message === "Forbidden" ? 403 : 400).json({
+        error: err?.message || "Failed to delete catalog entry.",
+      });
+    }
+  });
+
+  // ===============================================================
+  // Advanced SEO, Indexing, GSC Analytics & Maintenance Routes
+  // ===============================================================
+  app.post("/api/seo/ping-index", async (req, res) => {
+    try {
+      const { urls, siteUrl, indexNowKey, sitemapUrl } = req.body || {};
+      if (!siteUrl || !Array.isArray(urls) || urls.length === 0) {
+        return res.status(400).json({ error: "Missing siteUrl or urls array." });
+      }
+      const result = await submitIndexNowAndPingSitemap({
+        urls: urls.map((u: any) => String(u)),
+        siteUrl: String(siteUrl),
+        indexNowKey: indexNowKey ? String(indexNowKey) : undefined,
+        sitemapUrl: sitemapUrl ? String(sitemapUrl) : undefined,
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Failed to submit IndexNow ping." });
+    }
+  });
+
+  app.post("/api/seo/reverse-interlink-scan", async (req, res) => {
+    try {
+      const { wpSite, targetTitle, targetUrl, keywords, maxResults } = req.body || {};
+      if (!wpSite?.wpUrl || !targetTitle || !targetUrl) {
+        return res.status(400).json({ error: "Missing wpSite, targetTitle, or targetUrl." });
+      }
+      const candidates = await scanReverseInterlinkCandidates({
+        wpSite,
+        targetTitle: String(targetTitle),
+        targetUrl: String(targetUrl),
+        keywords: Array.isArray(keywords) ? keywords : [],
+        maxResults: typeof maxResults === "number" ? maxResults : 8,
+      });
+      res.json({ candidates });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Failed to scan reverse interlink candidates." });
+    }
+  });
+
+  app.post("/api/seo/reverse-interlink-apply", async (req, res) => {
+    try {
+      const { wpSite, targetTitle, targetUrl, items, calloutHeading } = req.body || {};
+      if (!wpSite?.wpUrl || !targetTitle || !targetUrl || !Array.isArray(items) || items.length === 0) {
+        return res.status(400).json({ error: "Missing wpSite, targetTitle, targetUrl, or items." });
+      }
+      const result = await applyReverseInterlinks({
+        wpSite,
+        targetTitle: String(targetTitle),
+        targetUrl: String(targetUrl),
+        items,
+        calloutHeading: calloutHeading ? String(calloutHeading) : undefined,
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Failed to apply reverse internal links." });
+    }
+  });
+
+  app.post("/api/seo/wp-audit-links", async (req, res) => {
+    try {
+      const { wpSite, maxPosts } = req.body || {};
+      if (!wpSite?.wpUrl || !wpSite?.username || !wpSite?.appPassword) {
+        return res.status(400).json({ error: "Missing WordPress site credentials." });
+      }
+      const report = await auditWpSiteLinks({
+        wpSite,
+        maxPosts: typeof maxPosts === "number" ? maxPosts : 20,
+      });
+      res.json(report);
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Failed to audit WordPress links." });
+    }
+  });
+
+  app.post("/api/seo/wp-repair-post", async (req, res) => {
+    try {
+      const { wpSite, wpPostId, restBase, catalogEntries } = req.body || {};
+      if (!wpSite?.wpUrl || !wpPostId) {
+        return res.status(400).json({ error: "Missing wpSite or wpPostId." });
+      }
+      const result = await repairWpPostIssues({
+        wpSite,
+        wpPostId: String(wpPostId),
+        restBase: String(restBase || "posts"),
+        catalogEntries: Array.isArray(catalogEntries) ? catalogEntries : undefined,
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Failed to repair WordPress post." });
+    }
+  });
+
+  app.post("/api/gsc/analytics", async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization || "";
+      const bearerToken = authHeader.toLowerCase().startsWith("bearer ")
+        ? authHeader.slice(7).trim()
+        : "";
+      const accessToken = bearerToken || String(req.body?.accessToken || "").trim();
+      const siteUrl = String(req.body?.siteUrl || "").trim();
+      const periodDays = typeof req.body?.periodDays === "number" ? req.body.periodDays : 28;
+
+      if (!accessToken || !siteUrl) {
+        return res.status(400).json({ error: "Missing Google Search Console OAuth access token or siteUrl." });
+      }
+      const report = await fetchGscAnalytics({
+        accessToken,
+        siteUrl,
+        periodDays,
+      });
+      res.json(report);
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Failed to fetch Google Search Console analytics." });
+    }
+  });
+
+  app.post("/api/seo/cross-site-rewrite", async (req, res) => {
+    try {
+      const { title, content, excerpt, seoKeywords, targetSiteName, customGeminiApiKey } = req.body || {};
+      if (!title || !content || !targetSiteName) {
+        return res.status(400).json({ error: "Missing title, content, or targetSiteName." });
+      }
+      const rewritten = await generateCrossSiteRewrite({
+        title: String(title),
+        content: String(content),
+        excerpt: excerpt ? String(excerpt) : "",
+        seoKeywords: Array.isArray(seoKeywords) ? seoKeywords : [],
+        targetSiteName: String(targetSiteName),
+        apiKey: customGeminiApiKey ? String(customGeminiApiKey) : undefined,
+      });
+      res.json(rewritten);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || "Cross-site rewrite failed." });
+    }
+  });
+
+  app.post("/api/seo/annual-refresh", async (req, res) => {
+    try {
+      const { title, content, excerpt, seoTitle, urlSlug, targetYear, customGeminiApiKey } = req.body || {};
+      if (!title || !content || !targetYear) {
+        return res.status(400).json({ error: "Missing title, content, or targetYear." });
+      }
+      const refreshed = await refreshArticleForTargetYear({
+        title: String(title),
+        content: String(content),
+        excerpt: excerpt ? String(excerpt) : "",
+        seoTitle: seoTitle ? String(seoTitle) : undefined,
+        urlSlug: urlSlug ? String(urlSlug) : undefined,
+        targetYear: String(targetYear),
+        apiKey: customGeminiApiKey ? String(customGeminiApiKey) : undefined,
+      });
+      res.json(refreshed);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || "Annual content refresh failed." });
+    }
+  });
+
   // Global Error Handler
   app.use((err: any, req: any, res: any, next: any) => {
     console.error("GLOBAL SERVER ERROR:", err);
@@ -1887,6 +2597,7 @@ async function startServer() {
   // Vite middleware for development
   if (process.env.NODE_ENV !== "production") {
     try {
+      const { createServer: createViteServer } = await import("vite");
       const vite = await createViteServer({
         server: {
           middlewareMode: true,
@@ -1983,6 +2694,7 @@ async function startServer() {
     console.log(`Server running on http://localhost:${PORT}`);
     resumePendingBackgroundJobs();
     resumePendingNotesJobs();
+    resumePendingUploadJobs();
   });
 
   server.on("error", (err: any) => {

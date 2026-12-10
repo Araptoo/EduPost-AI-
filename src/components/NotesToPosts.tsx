@@ -44,7 +44,7 @@ import {
   PublisherProfile,
   WPSettings,
 } from "../types";
-import { PUBLICATION_SITES } from "../lib/editorialConfig";
+import { buildUnifiedSiteOptions, formatWpSiteOptionLabel } from "../lib/editorialConfig";
 import {
   DEFAULT_NOTES_DESTINATION,
   GRADE_OPTIONS,
@@ -125,12 +125,24 @@ function extractWpDomain(wpUrl?: string | null): string {
   }
 }
 
-function formatWpSiteLabel(site: { name?: string; wpUrl?: string; username?: string }): string {
-  const domain = extractWpDomain(site.wpUrl);
-  const name = (site.name || "").trim();
-  if (!domain) return name || "WordPress Site";
-  if (!name || name.toLowerCase() === domain) return domain;
-  return `${name} (${domain})`;
+function formatWpSiteLabel(
+  site: { id?: string; name?: string; wpUrl?: string; username?: string },
+  allSites: { id?: string; name?: string; wpUrl?: string; username?: string }[] = []
+): string {
+  return formatWpSiteOptionLabel(
+    {
+      id: site.id || site.wpUrl || site.name || "site",
+      name: site.name || "",
+      wpUrl: site.wpUrl || "",
+      username: site.username || "",
+    },
+    allSites.map((s) => ({
+      id: s.id || s.wpUrl || s.name || "site",
+      name: s.name || "",
+      wpUrl: s.wpUrl || "",
+      username: s.username || "",
+    }))
+  );
 }
 
 export default function NotesToPosts({
@@ -1432,9 +1444,16 @@ export default function NotesToPosts({
                       onChange={(e) => setSiteName(e.target.value)}
                       className="w-full px-3 py-2 text-xs bg-background border border-border rounded-lg text-foreground"
                     >
-                      {PUBLICATION_SITES.map((s) => (
-                        <option key={s.id} value={s.id}>
-                          {s.label}
+                      {Array.from(
+                        new Map(
+                          buildUnifiedSiteOptions(settings?.sites || []).map((opt) => [
+                            opt.siteName.toLowerCase(),
+                            opt.siteName,
+                          ])
+                        ).values()
+                      ).map((portalName) => (
+                        <option key={portalName} value={portalName}>
+                          {portalName}
                         </option>
                       ))}
                     </select>
@@ -1446,13 +1465,20 @@ export default function NotesToPosts({
                     </label>
                     <select
                       value={targetSiteId}
-                      onChange={(e) => setTargetSiteId(e.target.value)}
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        setTargetSiteId(nextId);
+                        const chosen = settings?.sites?.find((s) => s.id === nextId);
+                        if (chosen?.name?.trim()) {
+                          setSiteName(chosen.name.trim());
+                        }
+                      }}
                       className="w-full px-3 py-2 text-xs bg-background border border-border rounded-lg text-foreground"
                     >
                       {settings?.sites?.length ? (
                         settings.sites.map((s) => (
                           <option key={s.id} value={s.id}>
-                            {formatWpSiteLabel(s)}
+                            {formatWpSiteLabel(s, settings.sites)}
                           </option>
                         ))
                       ) : (
@@ -1660,13 +1686,22 @@ export default function NotesToPosts({
                                 )}
                                 <span aria-hidden="true">·</span>
                                 <span className="tabular-nums">~{formatNumber(unit.estimatedInputTokens)} tok</span>
-                                {unit.isFrontMatter && (
+                                {unit.subStrandCode === "0.0" ? (
                                   <>
                                     <span aria-hidden="true">·</span>
-                                    <span className="text-amber-600 dark:text-amber-400 font-medium">
-                                      Front Matter / Intro
+                                    <span className="text-primary font-semibold">
+                                      Subject Hub (Term 1–3 Index)
                                     </span>
                                   </>
+                                ) : (
+                                  unit.isFrontMatter && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="text-amber-600 dark:text-amber-400 font-medium">
+                                        Front Matter / Intro
+                                      </span>
+                                    </>
+                                  )
                                 )}
                               </div>
 
@@ -2185,6 +2220,11 @@ export default function NotesToPosts({
                                 <span className="font-semibold text-foreground truncate">
                                   {u.title}
                                 </span>
+                                {u.subStrandCode === "0.0" && (
+                                  <span className="px-2 py-0.5 text-[10px] font-semibold bg-primary/10 text-primary rounded border border-primary/20">
+                                    Subject Hub
+                                  </span>
+                                )}
                                 {u.status === "pending" && (
                                   <span className="inline-flex items-center gap-1 text-muted-foreground">
                                     <Clock className="w-3 h-3" /> Queued
@@ -2306,6 +2346,28 @@ export default function NotesToPosts({
                                   )}
                                   {u.wpPostId ? "Republish" : "Publish"}
                                 </button>
+                                {u.subStrandCode === "0.0" && u.wpPostId && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handlePublishSeriesToWp(
+                                        job,
+                                        u.publishedUrl &&
+                                          !u.publishedUrl.includes("?p=") &&
+                                          !u.publishedUrl.includes("&preview=true")
+                                          ? "publish"
+                                          : "draft",
+                                        [u.unitId]
+                                      )
+                                    }
+                                    disabled={isUnitBusy}
+                                    className="px-2.5 py-1.5 text-xs font-semibold bg-emerald-600/10 hover:bg-emerald-600/20 text-emerald-700 dark:text-emerald-300 rounded-lg border border-emerald-500/25 flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+                                    title="Rewrite & push live WordPress URLs for every sub-strand inside this 0.0 Subject Hub"
+                                  >
+                                    <RefreshCw className="w-3.5 h-3.5" />
+                                    Re-sync Hub Links
+                                  </button>
+                                )}
                               </div>
                             )}
                           </div>

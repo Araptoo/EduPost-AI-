@@ -26,10 +26,15 @@ export interface ApiUsage {
   userId: string;
   userEmail?: string;
   model: string;
+  providerId?: string;
+  taskType?: string;
+  billableTier?: "free_daily" | "paid_credit" | "cached";
+  source?: string;
   promptTokens: number;
   candidatesTokens: number;
   totalTokens: number;
   estimatedCost?: number;
+  listCost?: number;
   timestamp: number;
 }
 
@@ -42,7 +47,12 @@ export type PostPurpose =
   | "how_to_guide"
   | "policy_analysis";
 
-export type PublicationSiteName = "Teacher.co.ke" | "Teacher.ac" | "Education.co.ke";
+export type PublicationSiteName =
+  | "Teacher.co.ke"
+  | "Teacher.ac"
+  | "Education.co.ke"
+  | "CareerMap.co.ke"
+  | (string & {});
 
 export interface FaqItem {
   question: string;
@@ -66,11 +76,14 @@ export interface ArticleGenerationOptions {
   includeFaq?: boolean;
   includeKeyTakeaways?: boolean;
   siteName?: PublicationSiteName | string;
+  targetSiteId?: string;
   targetKeyword?: string;
   rawFacts?: string;
   strictRawFacts?: boolean;
   publisherId?: string;
 }
+
+export type SchemaMarkupType = "Article" | "LearningResource" | "Course";
 
 export interface ArticleVersion {
   id: string;
@@ -81,6 +94,8 @@ export interface ArticleVersion {
   content: string;
   excerpt: string;
   seoKeywords: string[];
+  focusKeyword?: string | null;
+  schemaType?: SchemaMarkupType | null;
   tags: string[];
   categories: string[];
   scores: {
@@ -220,6 +235,10 @@ export interface WPSite {
   appPassword: string;
   allowedUserIds?: string[]; // IDs of users allowed to publish to this site
   brandAssets?: BrandAssets;
+  indexNowKey?: string;
+  autoIndexNow?: boolean;
+  sitemapUrl?: string;
+  defaultQualityGate?: boolean;
 }
 
 export interface SocialMediaConfig {
@@ -341,6 +360,12 @@ export interface ApiOptimizationSettings {
   maxUtilityTokens: number;
   contextLimit: number;
   enableSearchGrounding?: boolean;
+  preferFreeDailyLimit?: boolean;
+  freeDailyTokenLimit?: number;
+  freeDailyRequestLimit?: number;
+  creditBalanceUsd?: number;
+  creditLimitUsd?: number;
+  conserveCredits?: boolean;
   aiProviders?: AiProvider[];
   activeProviderId?: string;
   fallbackToNextProvider?: boolean;
@@ -433,6 +458,7 @@ export interface CompetitorGapReport {
 export interface BulkPrefillPayload {
   topics: string[];
   siteName?: string;
+  targetSiteId?: string;
   sourceGapReportId?: string;
   sourceGapIds?: string[];
 }
@@ -636,6 +662,7 @@ export interface NotesGenerationUnitResult {
   wpSiteUrl?: string;
   wpPostId?: string;
   publishedUrl?: string;
+  lastWpSyncAt?: number;
   wordCount?: number;
   sourceWordCount?: number;
   promptTokens?: number;
@@ -693,4 +720,159 @@ export interface NotesGenerationJob {
   error?: string;
 }
 
+export type PublishedCatalogPostType = "post" | "page" | "doc";
+
+export type PublishedCatalogSource =
+  | "wordpress_sync"
+  | "eduauto_publish"
+  | "notes_pipeline"
+  | "resource_hub";
+
+export interface PublishedCatalogEntry {
+  id: string;
+  userId: string;
+  siteId: string;
+  siteName: string;
+  siteHost: string;
+  wpPostId?: string | null;
+  postType: PublishedCatalogPostType;
+  title: string;
+  url: string;
+  excerpt?: string | null;
+  categories: string[];
+  tags: string[];
+  grade?: string | null;
+  term?: string | null;
+  year?: string | null;
+  source: PublishedCatalogSource;
+  publishedAt: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type RelatedLinksOrganizationStyle = "grouped" | "list" | "grid";
+
+export interface QualityGateIssue {
+  id: string;
+  severity: "blocker" | "warning";
+  label: string;
+  detail: string;
+}
+
+export interface QualityGateReport {
+  passed: boolean;
+  score: number;
+  issues: QualityGateIssue[];
+  stats: {
+    wordCount: number;
+    headingCount: number;
+    hasFeaturedImage: boolean;
+    slugLength: number;
+    unverifiedLinkCount: number;
+    missingAltCount: number;
+  };
+}
+
+export interface CannibalizationMatch {
+  source: "catalog" | "draft";
+  id: string;
+  title: string;
+  url?: string | null;
+  slug?: string | null;
+  overlapScore: number;
+  reason: string;
+  status?: string;
+}
+
+export interface IndexNowPingResult {
+  ok: boolean;
+  indexNowSubmitted: boolean;
+  indexNowStatus?: number;
+  indexNowMessage?: string;
+  sitemapChecked?: boolean;
+  sitemapUrl?: string;
+  sitemapStatus?: number;
+  urlsSubmitted: string[];
+}
+
+export interface ReverseInterlinkCandidate {
+  wpPostId: string;
+  restBase: string;
+  title: string;
+  url: string;
+  score: number;
+  matchedKeywords: string[];
+  snippet?: string;
+}
+
+export interface BrokenLinkIssue {
+  kind: "broken_link" | "placeholder_link" | "broken_media" | "missing_alt";
+  url?: string;
+  anchorText?: string;
+  statusCode?: number;
+  detail: string;
+}
+
+export interface BrokenLinkPostAudit {
+  wpPostId: string;
+  restBase: string;
+  title: string;
+  url: string;
+  issues: BrokenLinkIssue[];
+}
+
+export interface SiteBrokenLinkAuditReport {
+  siteHost: string;
+  scannedPosts: number;
+  postsWithIssues: number;
+  totalIssues: number;
+  auditedAt: number;
+  posts: BrokenLinkPostAudit[];
+}
+
+export interface GscPageMetric {
+  page: string;
+  clicks: number;
+  impressions: number;
+  ctr: number;
+  position: number;
+  prevClicks: number;
+  prevImpressions: number;
+  prevPosition: number;
+  clickDeltaPct: number;
+  bucket: "striking_distance" | "decaying" | "top";
+  topQuery?: string;
+}
+
+export interface GscQueryMetric {
+  query: string;
+  clicks: number;
+  impressions: number;
+  ctr: number;
+  position: number;
+}
+
+export interface GscAnalyticsReport {
+  siteUrl: string;
+  fetchedAt: number;
+  periodDays: number;
+  totalClicks: number;
+  totalImpressions: number;
+  avgCtr: number;
+  avgPosition: number;
+  strikingDistancePages: GscPageMetric[];
+  decayingPages: GscPageMetric[];
+  topPages: GscPageMetric[];
+  topQueries: GscQueryMetric[];
+}
+
+export interface AnnualRefreshTarget {
+  draftId: string;
+  title: string;
+  detectedYears: string[];
+  publishedUrl?: string | null;
+  targetSiteId?: string | null;
+  wpPostId?: string | null;
+  status: string;
+}
 

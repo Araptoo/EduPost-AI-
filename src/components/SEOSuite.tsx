@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { Sparkles, Loader2, Search, Target, Link, ShoppingBag, Gift, Briefcase, RefreshCw, Code, AlertCircle, X } from "lucide-react";
 import { 
   generateSEOAnalysis, 
@@ -10,10 +10,24 @@ import {
   findSponsoredOpportunities,
   suggestContentRefresh
 } from "../lib/gemini";
-import { generateSchemaMarkup } from "../lib/seoUtils";
-import { ApiOptimizationSettings, ArticleVersion } from "../types";
+import { generateSchemaMarkup, resolveEffectiveSchemaType } from "../lib/seoUtils";
+import { ApiOptimizationSettings, ArticleVersion, SchemaMarkupType } from "../types";
 
-export default function SEOSuite({ title, content, createdAt, optimization, activeVersion }: { title: string; content: string; createdAt?: number; optimization?: ApiOptimizationSettings; activeVersion?: ArticleVersion }) {
+export default function SEOSuite({
+  title,
+  content,
+  createdAt,
+  optimization,
+  activeVersion,
+  onSchemaTypeChange,
+}: {
+  title: string;
+  content: string;
+  createdAt?: number;
+  optimization?: ApiOptimizationSettings;
+  activeVersion?: ArticleVersion;
+  onSchemaTypeChange?: (schemaType: SchemaMarkupType) => void;
+}) {
   const [analysis, setAnalysis] = useState<any>(null);
   const [keywords, setKeywords] = useState<any[]>([]);
   const [intent, setIntent] = useState<any>(null);
@@ -22,6 +36,9 @@ export default function SEOSuite({ title, content, createdAt, optimization, acti
   const [leadMagnet, setLeadMagnet] = useState<any>(null);
   const [sponsored, setSponsored] = useState<any[]>([]);
   const [refreshSuggestions, setRefreshSuggestions] = useState<any[]>([]);
+  const [selectedSchemaType, setSelectedSchemaType] = useState<SchemaMarkupType>(() =>
+    activeVersion ? resolveEffectiveSchemaType(activeVersion) : "Article"
+  );
   const [schema, setSchema] = useState<any>(null);
   const [copiedSchema, setCopiedSchema] = useState(false);
   const [suiteError, setSuiteError] = useState("");
@@ -35,16 +52,24 @@ export default function SEOSuite({ title, content, createdAt, optimization, acti
       const result = await fn();
       setter(result);
     } catch (err: any) {
-      console.error(`Failed to ${action}`, err);
-      setSuiteError(err?.message || `Failed to run ${action}. Please try again.`);
+      const msg = err?.message || `Failed to run ${action}. Please try again.`;
+      console.warn(`SEO Suite ${action} notice:`, msg);
+      setSuiteError(msg);
     } finally {
       setLoading(prev => ({ ...prev, [action]: false }));
     }
   };
 
-  const handleGenerateSchema = () => {
+  useEffect(() => {
     if (activeVersion) {
-      const markup = generateSchemaMarkup(activeVersion);
+      setSelectedSchemaType(resolveEffectiveSchemaType(activeVersion));
+    }
+  }, [activeVersion?.id, activeVersion?.schemaType, activeVersion?.title]);
+
+  const handleGenerateSchema = (override?: SchemaMarkupType) => {
+    if (activeVersion) {
+      const targetType = override || selectedSchemaType;
+      const markup = generateSchemaMarkup(activeVersion, targetType);
       setSchema(markup);
     }
   };
@@ -68,7 +93,29 @@ export default function SEOSuite({ title, content, createdAt, optimization, acti
         <div className="p-3 rounded-xl bg-destructive/10 border border-destructive/20 text-destructive text-xs flex items-start justify-between gap-2">
           <div className="flex items-start gap-2">
             <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-            <span>{suiteError}</span>
+            <div className="space-y-1">
+              <span>{suiteError}</span>
+              {(suiteError.toLowerCase().includes("prepayment credits") || suiteError.toLowerCase().includes("billing")) && (
+                <div className="flex flex-wrap items-center gap-3 pt-1 font-semibold">
+                  <a
+                    href="https://ai.studio/projects"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="underline hover:opacity-80"
+                  >
+                    Open AI Studio Billing
+                  </a>
+                  <a
+                    href="https://ai.google.dev/gemini-api/docs/billing#prepay"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="underline hover:opacity-80"
+                  >
+                    Prepay Guide
+                  </a>
+                </div>
+              )}
+            </div>
           </div>
           <button type="button" onClick={() => setSuiteError("")} className="p-0.5 hover:opacity-70" aria-label="Dismiss error">
             <X className="w-3.5 h-3.5" />
@@ -134,12 +181,12 @@ export default function SEOSuite({ title, content, createdAt, optimization, acti
           Sponsored
         </button>
         <button
-          onClick={handleGenerateSchema}
+          onClick={() => handleGenerateSchema()}
           disabled={!activeVersion}
           className="flex items-center justify-center gap-2 px-3 py-2 bg-muted text-foreground rounded-lg text-xs font-bold hover:bg-muted/80 transition-all disabled:opacity-50"
         >
           <Code className="w-3 h-3" />
-          Schema
+          Schema ({selectedSchemaType})
         </button>
         {createdAt && (
           <button
@@ -157,17 +204,35 @@ export default function SEOSuite({ title, content, createdAt, optimization, acti
         {schema && (
           <div className="p-3 bg-muted/50 rounded-xl space-y-2">
             <div className="font-bold text-foreground flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2"><Code className="w-3 h-3" /> JSON-LD Schema</div>
-              <button 
-                onClick={() => {
-                  navigator.clipboard?.writeText(JSON.stringify(schema, null, 2)).catch(() => {});
-                  setCopiedSchema(true);
-                  setTimeout(() => setCopiedSchema(false), 2000);
-                }}
-                className="text-[10px] bg-card border border-border px-1.5 py-0.5 rounded hover:bg-muted transition-colors"
-              >
-                {copiedSchema ? "Copied" : "Copy"}
-              </button>
+              <div className="flex items-center gap-2">
+                <Code className="w-3 h-3" /> JSON-LD Schema
+              </div>
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={selectedSchemaType}
+                  onChange={(e) => {
+                    const nextType = e.target.value as SchemaMarkupType;
+                    setSelectedSchemaType(nextType);
+                    onSchemaTypeChange?.(nextType);
+                    handleGenerateSchema(nextType);
+                  }}
+                  className="text-[10px] bg-card border border-border px-1.5 py-0.5 rounded text-foreground"
+                >
+                  <option value="Article">Article</option>
+                  <option value="LearningResource">LearningResource</option>
+                  <option value="Course">Course</option>
+                </select>
+                <button 
+                  onClick={() => {
+                    navigator.clipboard?.writeText(JSON.stringify(schema, null, 2)).catch(() => {});
+                    setCopiedSchema(true);
+                    setTimeout(() => setCopiedSchema(false), 2000);
+                  }}
+                  className="text-[10px] bg-card border border-border px-1.5 py-0.5 rounded hover:bg-muted transition-colors"
+                >
+                  {copiedSchema ? "Copied" : "Copy"}
+                </button>
+              </div>
             </div>
             <pre className="text-[10px] text-muted-foreground bg-background p-2 rounded border border-border overflow-x-auto">
               {JSON.stringify(schema, null, 2)}

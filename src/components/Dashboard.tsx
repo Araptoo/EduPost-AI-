@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import { 
   Plus, 
   RefreshCw, 
@@ -22,15 +22,22 @@ import {
   Target,
   Trash2,
   AlertCircle,
+  AlertTriangle,
   X,
   BookOpen,
   SlidersHorizontal,
   UserCheck
 } from "lucide-react";
-import { ArticleDraft, TrendingTopic, Competitor, ApiOptimizationSettings, Persona, WPSite, ArticleGenerationOptions, UploadedImageMetadata, PublisherProfile, WPSettings } from "../types";
+import { ArticleDraft, TrendingTopic, Competitor, ApiOptimizationSettings, Persona, WPSite, ArticleGenerationOptions, UploadedImageMetadata, PublisherProfile, WPSettings, PublishedCatalogEntry } from "../types";
 import { generateEducationArticle, getTrendingTopics, generateArticleFromUrl, getCompetitorAlerts, generateArticleFromImage, generateArticleFromText, generateArticleFromDocument, generateAutoImageMetadata } from "../lib/gemini";
+import { estimateGenerationUsage } from "../lib/aiOptimization";
+import { getCachedQuotaSnapshot, refreshQuotaSnapshot } from "../lib/ai";
 import { DEFAULT_GENERATION_OPTIONS, POST_PURPOSE_PRESETS, WORD_LENGTH_PRESETS, countWordsFromHtml, estimateReadingMinutes, getPurposeLabel } from "../lib/articlePresets";
-import { PUBLICATION_SITES } from "../lib/editorialConfig";
+import {
+  buildUnifiedSiteOptions,
+  resolveSiteVoiceAudience,
+  resolveUnifiedSiteSelection,
+} from "../lib/editorialConfig";
 import { DEFAULT_PUBLISHER_ID, getSelectedPublisherId, loadPublishers, resolvePublisherById, saveSelectedPublisherId } from "../lib/publishers";
 import PublisherManagerModal from "./PublisherManagerModal";
 import { doc, setDoc, getDoc, deleteDoc } from "firebase/firestore";
@@ -40,6 +47,8 @@ import localforage from "localforage";
 import { optimizeImage, readFileAsDataURL, slugifySeoFileName } from "../lib/imageUtils";
 import { saveDraftsLocally } from "../lib/storage";
 import { useSecurityPin } from "../context/SecurityPinContext";
+import { findCannibalizationMatches } from "../lib/seoUtils";
+import { loadPublishedCatalog } from "../lib/publishedCatalog";
 
 export default function Dashboard({
   drafts,
@@ -52,6 +61,7 @@ export default function Dashboard({
   sites = [],
   settings,
   onSaveSettings,
+  lastEditedDraftId,
 }: {
   drafts: ArticleDraft[];
   setDrafts: (d: ArticleDraft[]) => void;
@@ -63,6 +73,7 @@ export default function Dashboard({
   sites?: WPSite[];
   settings?: WPSettings;
   onSaveSettings?: (s: WPSettings) => void;
+  lastEditedDraftId?: string | null;
 }) {
   const { requirePinConfirmation } = useSecurityPin();
   const [topic, setTopic] = useState("");
@@ -81,18 +92,17 @@ export default function Dashboard({
   });
 
   const getEstimatedCost = () => {
-    const isPro = optimization?.level === "quality";
-    const inputRate = isPro ? 3.5 / 1000000 : 0.075 / 1000000;
-    const outputRate = isPro ? 10.5 / 1000000 : 0.30 / 1000000;
-    
-    let estInputTokens = 1500 + (generationOptions.evergreenResearch ? 1800 : 0);
-    if (genMode === "url") estInputTokens += urls.length * 500;
-    if (genMode === "image") estInputTokens += imageFiles.length * 1000;
-    if (genMode === "document") estInputTokens += documentFiles.length * 2000;
-
-    // ~1.4 tokens per word + HTML/JSON structure
-    const estOutputTokens = Math.round(generationOptions.targetWordCount * 1.45) + 400;
-    return (estInputTokens * inputRate) + (estOutputTokens * outputRate);
+    const estimate = estimateGenerationUsage({
+      optimization,
+      targetWordCount: generationOptions.targetWordCount,
+      evergreenResearch: generationOptions.evergreenResearch,
+      extraInputChars: (generationOptions.rawFacts?.length || 0) + (textSnippet?.length || 0),
+      hasUrl: genMode === "url",
+      imageCount: genMode === "image" ? imageFiles.length : 0,
+      documentCount: genMode === "document" ? documentFiles.length : 0,
+      quota: getCachedQuotaSnapshot() || undefined,
+    });
+    return estimate.expectedPaidCostUsd;
   };
   const [selectedPersonaId, setSelectedPersonaId] = useState<string>("");
   const [publishers, setPublishers] = useState<PublisherProfile[]>(() => loadPublishers(settings?.publishers));
@@ -132,6 +142,61 @@ export default function Dashboard({
   const [alertsError, setAlertsError] = useState("");
   const [isSyncing, setIsSyncing] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [publishedCatalog, setPublishedCatalog] = useState<PublishedCatalogEntry[]>([]);
+
+  useEffect(() => {
+    const uid = auth.currentUser?.uid;
+    if (!uid) return;
+    let cancelled = false;
+    loadPublishedCatalog({ userId: uid, isSuperAdmin, drafts, sites })
+      .then((entries) => {
+        if (!cancelled) setPublishedCatalog(entries);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [drafts, sites, isSuperAdmin]);
+
+  const siteVoiceOptions = useMemo(() => buildUnifiedSiteOptions(sites), [sites]);
+
+  const selectedSiteOption = useMemo(
+    () =>
+      resolveUnifiedSiteSelection(
+        siteVoiceOptions,
+        generationOptions.targetSiteId,
+        generationOptions.siteName
+      ),
+    [siteVoiceOptions, generationOptions.targetSiteId, generationOptions.siteName]
+  );
+
+  const matchedSiteForVoice = useMemo(() => {
+    if (selectedSiteOption?.siteId) {
+      const exact = sites.find((s) => s.id === selectedSiteOption.siteId);
+      if (exact) return exact;
+    }
+    const voice = (selectedSiteOption?.siteName || generationOptions.siteName || "").toLowerCase();
+    return (
+      sites.find(
+        (s) =>
+          s.name.toLowerCase().includes(voice) ||
+          s.wpUrl.toLowerCase().includes(voice)
+      ) || sites[0]
+    );
+  }, [sites, selectedSiteOption, generationOptions.siteName]);
+
+  const topicCannibalizationMatches = useMemo(() => {
+    const probeTitle = topic.trim() || (generationOptions.targetKeyword || "").trim();
+    if (!probeTitle || probeTitle.length < 4) return [];
+    return findCannibalizationMatches({
+      title: probeTitle,
+      focusKeyword: generationOptions.targetKeyword || "",
+      targetSiteId: matchedSiteForVoice?.id,
+      targetSiteUrl: matchedSiteForVoice?.wpUrl,
+      catalog: publishedCatalog,
+      drafts,
+    });
+  }, [topic, generationOptions.targetKeyword, matchedSiteForVoice, publishedCatalog, drafts]);
 
   useEffect(() => {
     loadCachedData();
@@ -232,45 +297,49 @@ export default function Dashboard({
 
   const loadCachedData = async () => {
     if (!auth.currentUser) return;
+    void refreshQuotaSnapshot(false);
 
-    // Load Trending Cache
+    // Passive cache load ONLY — never silently burn AI tokens on Dashboard mount
     try {
       const trendingRef = doc(db, "cache", "trending");
       const trendingSnap = await getDoc(trendingRef);
-      if (trendingSnap.exists()) {
-        const data = trendingSnap.data();
-        // Cache valid for 12 hours
-        if (Date.now() - data.timestamp < 12 * 60 * 60 * 1000) {
-          setTrending(data.topics);
-        } else {
-          fetchTrending();
-        }
+      if (trendingSnap.exists() && Array.isArray(trendingSnap.data()?.topics) && trendingSnap.data().topics.length > 0) {
+        setTrending(trendingSnap.data().topics);
       } else {
-        fetchTrending();
+        setTrending([
+          {
+            title: "TSC Teacher Recruitment & JSS Deployment",
+            platform: "News",
+            relevance: "High",
+            description: "Latest updates on Teachers Service Commission recruitment and Junior School staffing.",
+          },
+          {
+            title: "CBC Grade 9 Assessment Guidelines",
+            platform: "Google Trends",
+            relevance: "High",
+            description: "KNEC guidelines on Junior School projects and national assessments.",
+          },
+          {
+            title: "HEF University & TVET Funding Model",
+            platform: "Portal",
+            relevance: "Medium",
+            description: "Application windows, bands, and HELB upkeep disbursement timelines.",
+          },
+        ]);
       }
     } catch (err) {
-      console.warn("Could not load trending cache from firestore (client might be offline):", err);
-      // Fallback: we could also attempt to retrieve or generate if online, but if offline we just fail silently or do nothing
+      console.warn("Could not load trending cache from firestore:", err);
     }
 
-    // Load Alerts Cache
     if (competitors && competitors.length > 0) {
       try {
         const alertsRef = doc(db, "cache", "alerts");
         const alertsSnap = await getDoc(alertsRef);
-        if (alertsSnap.exists()) {
-          const data = alertsSnap.data();
-          // Cache valid for 6 hours
-          if (Date.now() - data.timestamp < 6 * 60 * 60 * 1000) {
-            setCompetitorAlerts(data.alerts);
-          } else {
-            fetchCompetitorAlerts();
-          }
-        } else {
-          fetchCompetitorAlerts();
+        if (alertsSnap.exists() && Array.isArray(alertsSnap.data()?.alerts)) {
+          setCompetitorAlerts(alertsSnap.data().alerts);
         }
       } catch (err) {
-        console.warn("Could not load alerts cache from firestore (client might be offline):", err);
+        console.warn("Could not load alerts cache from firestore:", err);
       }
     }
   };
@@ -361,7 +430,7 @@ export default function Dashboard({
           for (let i = 0; i < imageFiles.length; i++) {
             const file = imageFiles[i];
             const imageId = crypto.randomUUID();
-            const targetSite = sites?.[0];
+            const targetSite = matchedSiteForVoice || sites?.[0];
             const previewDataUrl = imagePreviews[i];
 
             const optimized = await optimizeImage(file, settings?.imageOptimization, previewDataUrl);
@@ -475,12 +544,17 @@ export default function Dashboard({
       const draftId = crypto.randomUUID();
       const generatedWordCount = countWordsFromHtml(result.content);
       
+      const effectiveSiteName =
+        result.siteName || selectedSiteOption?.siteName || generationOptions.siteName || "Teacher.co.ke";
+      const resolvedTargetSiteId = matchedSiteForVoice?.id || generationOptions.targetSiteId || null;
+
       const newDraft: ArticleDraft = {
         id: draftId,
         userId: auth.currentUser?.uid || "",
         activeVersionId: versionId,
         type: "article",
         status: "draft",
+        targetSiteId: resolvedTargetSiteId,
         versions: [
           {
             id: versionId,
@@ -490,7 +564,8 @@ export default function Dashboard({
             title: result.title,
             seoTitle: result.seoTitle || null,
             urlSlug: result.urlSlug || null,
-            siteName: result.siteName || generationOptions.siteName || "Teacher.co.ke",
+            siteName: effectiveSiteName,
+            targetSiteId: resolvedTargetSiteId,
             faqs: result.faqs || [],
             content: result.content,
             articleMarkdown: result.articleMarkdown || null,
@@ -625,13 +700,21 @@ export default function Dashboard({
                     <label className="block text-[10px] font-black text-foreground uppercase tracking-widest mb-2 ml-1">Site Voice</label>
                     <div className="relative">
                       <select
-                        value={generationOptions.siteName || "Teacher.co.ke"}
-                        onChange={(e) => setGenerationOptions((prev) => ({ ...prev, siteName: e.target.value }))}
+                        value={selectedSiteOption?.value || ""}
+                        onChange={(e) => {
+                          const opt = siteVoiceOptions.find((o) => o.value === e.target.value);
+                          if (!opt) return;
+                          setGenerationOptions((prev) => ({
+                            ...prev,
+                            siteName: opt.siteName,
+                            targetSiteId: opt.siteId || undefined,
+                          }));
+                        }}
                         disabled={isGenerating}
                         className="w-full px-4 py-4 bg-muted/50 border border-border rounded-2xl focus:ring-4 focus:ring-primary/10 focus:border-primary outline-none transition-all font-bold text-sm appearance-none cursor-pointer hover:bg-muted/70 text-foreground"
                       >
-                        {PUBLICATION_SITES.map((s) => (
-                          <option key={s.id} value={s.id}>{s.label}</option>
+                        {siteVoiceOptions.map((s) => (
+                          <option key={s.value} value={s.value}>{s.label}</option>
                         ))}
                       </select>
                       <div className="absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none text-primary">
@@ -866,7 +949,7 @@ export default function Dashboard({
                       className="w-full px-4 py-3 bg-muted/50 border border-border rounded-xl focus:ring-2 focus:ring-primary/15 focus:border-primary outline-none transition-all font-semibold text-sm placeholder:text-muted-foreground/60 text-foreground"
                     />
                     <p className="text-xs text-muted-foreground ml-1">
-                      {PUBLICATION_SITES.find((s) => s.id === (generationOptions.siteName || "Teacher.co.ke"))?.audience}
+                      {selectedSiteOption?.audience || resolveSiteVoiceAudience(generationOptions.siteName, matchedSiteForVoice?.wpUrl)}
                     </p>
                   </div>
 
@@ -1030,6 +1113,43 @@ export default function Dashboard({
                   </div>
                 </div>
 
+                {topicCannibalizationMatches.length > 0 && (
+                  <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-2">
+                    <div className="flex items-center gap-2 text-xs font-bold text-amber-800 dark:text-amber-200">
+                      <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
+                      Possible Cannibalization on {matchedSiteForVoice?.name || generationOptions.siteName || "Target Site"} ({topicCannibalizationMatches.length})
+                    </div>
+                    <div className="space-y-1.5">
+                      {topicCannibalizationMatches.slice(0, 3).map((m, idx) => (
+                        <div key={idx} className="flex flex-wrap items-center justify-between gap-2 text-xs bg-card/80 px-3 py-1.5 rounded-lg border border-amber-500/20">
+                          <span className="font-semibold text-foreground truncate max-w-md">
+                            {m.title} <span className="text-[10px] text-muted-foreground">({m.source === "catalog" ? "Live WP" : "Draft"} · {m.overlapScore}% overlap)</span>
+                          </span>
+                          <div className="flex items-center gap-2">
+                            {m.url && (
+                              <a href={m.url} target="_blank" rel="noreferrer" className="text-[11px] font-bold text-info hover:underline inline-flex items-center gap-1">
+                                View Live <ExternalLink className="w-3 h-3" />
+                              </a>
+                            )}
+                            {m.source === "draft" && m.id && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const found = drafts.find((d) => d.id === m.id);
+                                  if (found) onEdit(found);
+                                }}
+                                className="text-[11px] font-bold text-primary hover:underline"
+                              >
+                                Open Draft
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 <div className="flex flex-col sm:flex-row items-center justify-between gap-6 pt-6 border-t border-border">
                   <div className="flex items-center gap-4">
                     <div className="flex -space-x-3">
@@ -1071,8 +1191,10 @@ export default function Dashboard({
                           <Zap className="w-5 h-5 text-white/70 group-hover/btn:text-white transition-colors group-hover/btn:animate-pulse" />
                           Initiate Research
                         </div>
-                        <span className="text-[10px] opacity-70 font-bold normal-case tracking-normal">
-                          Est. Cost: ${getEstimatedCost().toFixed(4)}
+                        <span className="text-[10px] opacity-75 font-bold normal-case tracking-normal">
+                          {getEstimatedCost() === 0
+                            ? "Free Daily Limit ($0.0000)"
+                            : `Est. Cost: $${getEstimatedCost().toFixed(4)}`}
                         </span>
                       </>
                     )}
@@ -1369,12 +1491,24 @@ export default function Dashboard({
                     return (
                       <div
                         key={draft.id}
-                        className="bg-card rounded-3xl shadow-sm border border-border p-6 sm:p-8 flex flex-col gap-5 hover:shadow-2xl hover:shadow-black/5 hover:border-primary/40 transition-all cursor-pointer group relative overflow-hidden"
+                        data-draft-id={draft.id}
+                        className={`bg-card rounded-3xl shadow-sm border p-6 sm:p-8 flex flex-col gap-5 hover:shadow-2xl hover:shadow-black/5 hover:border-primary/40 transition-all cursor-pointer group relative overflow-hidden ${
+                          lastEditedDraftId === draft.id
+                            ? "border-primary ring-2 ring-primary/30"
+                            : "border-border"
+                        }`}
                         onClick={() => onEdit(draft)}
                       >
-                        <div className="absolute top-0 left-0 w-1.5 h-full bg-primary opacity-0 group-hover:opacity-100 transition-opacity" />
+                        <div className={`absolute top-0 left-0 w-1.5 h-full bg-primary transition-opacity ${
+                          lastEditedDraftId === draft.id ? "opacity-100" : "opacity-0 group-hover:opacity-100"
+                        }`} />
                         <div className="flex-1 min-w-0">
                           <div className="flex flex-wrap items-center gap-2.5 mb-3">
+                            {lastEditedDraftId === draft.id && (
+                              <div className="flex items-center gap-1 text-[10px] font-black text-primary bg-primary/10 px-2.5 py-1 rounded-lg uppercase tracking-widest border border-primary/25">
+                                Last opened
+                              </div>
+                            )}
                             {((activeVersion as any)?.status || (draft as any)?.status || "draft") === "published" ? (
                               <div className="flex items-center gap-1.5 text-[10px] font-black text-emerald-700 dark:text-emerald-300 bg-emerald-500/15 px-3 py-1 rounded-lg uppercase tracking-widest border border-emerald-500/30">
                                 <CheckCircle className="w-3 h-3" /> Live

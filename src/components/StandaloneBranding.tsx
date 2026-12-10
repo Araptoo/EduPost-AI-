@@ -4,6 +4,7 @@ import ImageBranding from "./ImageBranding";
 import { BrandingPreset, WPSettings } from "../types";
 import { optimizeBase64Image, readFileAsDataURL, slugifySeoFileName } from "../lib/imageUtils";
 import { generateAutoImageMetadata } from "../lib/gemini";
+import { formatWpSiteOptionLabel } from "../lib/editorialConfig";
 import { collection, addDoc, query, where, onSnapshot } from "firebase/firestore";
 import { db, auth } from "../lib/firebase";
 
@@ -87,7 +88,7 @@ export default function StandaloneBranding({ settings, onSaveSettings }: Standal
           >
             <option value="">Select Target Site...</option>
             {settings.sites.map(site => (
-              <option key={site.id} value={site.id}>{site.name}</option>
+              <option key={site.id} value={site.id}>{formatWpSiteOptionLabel(site, settings.sites)}</option>
             ))}
           </select>
           <button

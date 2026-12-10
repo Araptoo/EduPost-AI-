@@ -1,14 +1,35 @@
-import React, { useState, useEffect } from 'react';
-import { FilePlus, Trash2, Sparkles, Globe, Save, FileText, CheckCircle, AlertCircle, Loader2, History, Clock, ArrowRight } from 'lucide-react';
-import { ResourceData, ResourceFile, ArticleDraft, ArticleVersion, WPSettings } from '../types';
+import React, { useState, useEffect, useMemo } from 'react';
+import { FilePlus, Trash2, Sparkles, Globe, Save, FileText, CheckCircle, AlertCircle, AlertTriangle, Loader2, History, Clock, ArrowRight, Link2, RefreshCw, Search, Check, Wrench, Calendar, ExternalLink, CloudUpload, RotateCcw, X } from 'lucide-react';
+import { ResourceData, ResourceFile, ArticleDraft, ArticleVersion, WPSettings, PublishedCatalogEntry, RelatedLinksOrganizationStyle } from '../types';
 import { generateResourceContent } from '../lib/gemini';
-import { db, auth, storage, handleFirestoreError, OperationType } from '../lib/firebase';
+import { db, auth, handleFirestoreError, OperationType } from '../lib/firebase';
 import { collection, setDoc, doc, deleteDoc } from 'firebase/firestore';
-import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
-import localforage from "localforage";
 import { saveDraftsLocally } from "../lib/storage";
-import { readFileAsDataURL } from "../lib/imageUtils";
 import { useSecurityPin } from "../context/SecurityPinContext";
+import { findCannibalizationMatches } from "../lib/seoUtils";
+import { formatWpSiteOptionLabel } from "../lib/editorialConfig";
+import {
+  cancelUploadItem,
+  clearFinishedUploads,
+  enableBackgroundContinuation,
+  enqueueBulkUploads,
+  formatBytes,
+  formatEta,
+  formatSpeed,
+  markUploadsAttached,
+  retryUploadItem,
+  retryWithCloudFallback,
+  useBackgroundUploads,
+} from "../lib/backgroundUploadManager";
+import {
+  buildOrganizedRelatedLinksHtml,
+  detectUnverifiedRelatedLinks,
+  findSmartRelatedCatalogLinks,
+  loadPublishedCatalog,
+  normalizeCatalogHost,
+  replaceOrInjectRelatedLinksHtml,
+  syncWordPressCatalog,
+} from "../lib/publishedCatalog";
 
 const sanitizeForFirestore = (obj: any): any => {
   if (obj === undefined) return null;
@@ -31,6 +52,7 @@ interface ResourceGeneratorProps {
   setDrafts: (d: ArticleDraft[]) => void;
   onComplete: (draft: ArticleDraft) => void;
   onEdit: (draft: ArticleDraft) => void;
+  lastEditedDraftId?: string | null;
 }
 
 const GRADE_GROUPS = [
@@ -73,13 +95,16 @@ const EXAM_TYPES = ['Term Opener', 'Mid Term', 'End Term', 'End Year', 'CAT', 'J
 const DEFAULT_CATEGORIES = ['Assessments', 'Notes', 'Schemes of Work', 'Lesson Plans', 'Revision Materials'];
 const YEARS = ['2024', '2025', '2026', '2027'];
 
-const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts, setDrafts, onComplete, onEdit }) => {
+const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts, setDrafts, onComplete, onEdit, lastEditedDraftId }) => {
   const { requirePinConfirmation } = useSecurityPin();
   const categories = settings.categories && settings.categories.length > 0 ? settings.categories : DEFAULT_CATEGORIES;
   const [loading, setLoading] = useState(false);
-  const [isUploadingFiles, setIsUploadingFiles] = useState(false);
+  const [allowCloudFallback, setAllowCloudFallback] = useState(true);
+  const [bgBannerNotice, setBgBannerNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const uploadBatch = useBackgroundUploads(auth.currentUser?.uid);
+  const isUploadingFiles = uploadBatch.activeCount > 0;
   const [data, setData] = useState<ResourceData>({
     grade: 'Grade 10',
     term: 'Term 1',
@@ -116,94 +141,325 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
 
   const [selectedSiteId, setSelectedSiteId] = useState<string>(settings.sites[0]?.id || '');
 
+  // Published Catalog & Smart Related Links State
+  const [catalog, setCatalog] = useState<PublishedCatalogEntry[]>([]);
+  const [isSyncingCatalog, setIsSyncingCatalog] = useState(false);
+  const [catalogStatusMsg, setCatalogStatusMsg] = useState<string | null>(null);
+  const [autoAddRelatedLinks, setAutoAddRelatedLinks] = useState(true);
+  const [linkStyle, setLinkStyle] = useState<RelatedLinksOrganizationStyle>("grouped");
+  const [maxRelatedLinks, setMaxRelatedLinks] = useState<number>(4);
+  const [customSelectedUrls, setCustomSelectedUrls] = useState<string[]>([]);
+  const [useManualLinkSelection, setUseManualLinkSelection] = useState(false);
+  const [showCatalogBrowser, setShowCatalogBrowser] = useState(false);
+  const [catalogSearch, setCatalogSearch] = useState("");
+  const [catalogCategoryFilter, setCatalogCategoryFilter] = useState("all");
+  const [catalogTagFilter, setCatalogTagFilter] = useState("all");
+  const [catalogDateFilter, setCatalogDateFilter] = useState<"all" | "30d" | "90d">("all");
+  const [catalogSiteScope, setCatalogSiteScope] = useState<"selected" | "all">("selected");
+  const [fixingDraftId, setFixingDraftId] = useState<string | null>(null);
+
   useEffect(() => {
     if ((!selectedSiteId || !settings.sites.some(s => s.id === selectedSiteId)) && settings.sites.length > 0) {
       setSelectedSiteId(settings.sites[0].id);
     }
   }, [settings.sites, selectedSiteId]);
 
-  const handleBulkUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files.length > 0) {
-      if (!selectedSiteId) {
-        setError("Please select a WordPress site first.");
-        return;
-      }
-      const site = settings.sites.find(s => s.id === selectedSiteId);
-      if (!site) {
-        setError("Selected WordPress site not found.");
-        return;
-      }
+  useEffect(() => {
+    const uid = auth.currentUser?.uid;
+    if (!uid) return;
+    let cancelled = false;
+    loadPublishedCatalog({ userId: uid, drafts, sites: settings.sites })
+      .then((entries) => {
+        if (!cancelled) setCatalog(entries);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [drafts, settings.sites]);
 
-      setIsUploadingFiles(true);
-      setError(null);
-      try {
-        const user = auth.currentUser;
-        if (!user) throw new Error("User not authenticated");
-        
-        if (!navigator.onLine) {
-          throw new Error("You are currently offline. Please check your internet connection.");
-        }
+  const selectedSite = useMemo(
+    () => settings.sites.find((s) => s.id === selectedSiteId),
+    [settings.sites, selectedSiteId]
+  );
 
-        const uploadPromises = Array.from(e.target.files).map(async (file) => {
-          // Check file size (e.g. 20MB limit for safe transfer)
-          if (file.size > 20 * 1024 * 1024) {
-            throw new Error(`File ${file.name} is too large (${(file.size / 1024 / 1024).toFixed(1)}MB). Please keep files under 20MB for reliable uploading.`);
-          }
+  const selectedSiteHost = useMemo(
+    () => normalizeCatalogHost(selectedSite?.wpUrl),
+    [selectedSite?.wpUrl]
+  );
 
-          const extension = file.name.split('.').pop()?.toLowerCase() || 'pdf';
-          const format = ['pdf', 'docx', 'pptx', 'zip'].includes(extension) ? extension as any : 'pdf';
-          const id = Math.random().toString(36).substr(2, 9);
-          
-          // Convert file to base64
-          const base64Data = await readFileAsDataURL(file);
+  const resourceCannibalizationMatches = useMemo(() => {
+    const probeTitle = [data.grade, data.term, data.examType, data.year, data.category].filter(Boolean).join(" ");
+    if (!probeTitle.trim()) return [];
+    return findCannibalizationMatches({
+      title: probeTitle,
+      focusKeyword: `${data.grade} ${data.term} ${data.category} ${data.year}`.trim(),
+      targetSiteId: selectedSiteId,
+      targetSiteUrl: selectedSite?.wpUrl,
+      catalog,
+      drafts,
+    });
+  }, [data.grade, data.term, data.examType, data.year, data.category, selectedSiteId, selectedSite?.wpUrl, catalog, drafts]);
 
-          // Upload to WordPress
-          let response;
-          try {
-            response = await fetch('/api/wp-upload', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                wpUrl: site.wpUrl,
-                username: site.username,
-                password: site.appPassword,
-                fileData: base64Data,
-                fileName: file.name,
-                mimeType: file.type || 'application/octet-stream'
-              })
-            });
-          } catch (fetchErr: any) {
-            console.error("Fetch error:", fetchErr);
-            throw new Error(`Network error while uploading ${file.name}. The file might be too large.`);
-          }
+  const verifiedUrlSet = useMemo(
+    () => new Set(catalog.map((c) => c.url)),
+    [catalog]
+  );
 
-          if (!response.ok) {
-            const errData = await response.json();
-            throw new Error(errData.error || `Failed to upload ${file.name} to WordPress`);
-          }
+  const smartSuggestedLinks = useMemo(
+    () =>
+      findSmartRelatedCatalogLinks({
+        catalog,
+        drafts,
+        sites: settings.sites,
+        userId: auth.currentUser?.uid || "",
+        targetSiteId: selectedSiteId,
+        targetSiteHost: selectedSiteHost,
+        grade: data.grade,
+        term: data.term,
+        category: data.category,
+        keywords: data.files.map((f) => f.subject || f.name).filter(Boolean),
+        maxLinks: maxRelatedLinks,
+      }),
+    [catalog, drafts, settings.sites, selectedSiteId, selectedSiteHost, data.grade, data.term, data.category, data.files, maxRelatedLinks]
+  );
 
-          const wpData = await response.json();
+  const activeRelatedLinks = useMemo(() => {
+    if (!autoAddRelatedLinks) return [];
+    if (!useManualLinkSelection) return smartSuggestedLinks;
+    const chosenSet = new Set(customSelectedUrls);
+    return catalog.filter((entry) => chosenSet.has(entry.url)).slice(0, maxRelatedLinks);
+  }, [autoAddRelatedLinks, useManualLinkSelection, smartSuggestedLinks, customSelectedUrls, catalog, maxRelatedLinks]);
 
-          return {
-            id,
-            name: file.name.replace(/\.[^/.]+$/, ""), // Remove extension
-            url: wpData.url,
-            subject: "",
-            format: format
-          };
-        });
-
-        const newFiles = await Promise.all(uploadPromises);
-        setData(prevData => ({ ...prevData, files: [...prevData.files, ...newFiles] }));
-      } catch (err: any) {
-        console.error("Error uploading files:", err);
-        setError(err.message || "Failed to upload some files. Please try again.");
-      } finally {
-        setIsUploadingFiles(false);
-        // Reset input so the same files can be selected again if needed
-        e.target.value = '';
-      }
+  const catalogFacets = useMemo(() => {
+    const cats = new Set<string>();
+    const tags = new Set<string>();
+    for (const c of catalog) {
+      for (const cat of c.categories || []) cats.add(cat);
+      for (const t of c.tags || []) tags.add(t);
     }
+    return {
+      categories: Array.from(cats).sort(),
+      tags: Array.from(tags).sort(),
+    };
+  }, [catalog]);
+
+  const filteredCatalogEntries = useMemo(() => {
+    const q = catalogSearch.trim().toLowerCase();
+    const now = Date.now();
+    const minTs =
+      catalogDateFilter === "30d"
+        ? now - 30 * 86400000
+        : catalogDateFilter === "90d"
+        ? now - 90 * 86400000
+        : 0;
+
+    return catalog.filter((entry) => {
+      if (catalogSiteScope === "selected" && selectedSiteHost && entry.siteHost !== selectedSiteHost) {
+        return false;
+      }
+      if (catalogCategoryFilter !== "all" && !entry.categories.includes(catalogCategoryFilter)) {
+        return false;
+      }
+      if (catalogTagFilter !== "all" && !entry.tags.includes(catalogTagFilter)) {
+        return false;
+      }
+      if (minTs > 0 && (entry.publishedAt || 0) < minTs) {
+        return false;
+      }
+      if (q) {
+        const hay = `${entry.title} ${entry.url} ${entry.categories.join(" ")} ${entry.tags.join(" ")} ${entry.grade || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [catalog, catalogSiteScope, selectedSiteHost, catalogCategoryFilter, catalogTagFilter, catalogDateFilter, catalogSearch]);
+
+  const handleSyncCatalogFromWp = async () => {
+    const uid = auth.currentUser?.uid;
+    if (!uid || !selectedSite) {
+      setError("Select a WordPress site before syncing published URLs.");
+      return;
+    }
+    setIsSyncingCatalog(true);
+    setCatalogStatusMsg(null);
+    setError(null);
+    try {
+      const res = await syncWordPressCatalog({
+        userId: uid,
+        wpSite: selectedSite,
+        existingCatalog: catalog,
+      });
+      const reloaded = await loadPublishedCatalog({ userId: uid, drafts, sites: settings.sites });
+      setCatalog(reloaded);
+      setCatalogStatusMsg(
+        `Synced ${res.counts.posts} posts, ${res.counts.pages} pages, and ${res.counts.docs} docs from ${selectedSite.name}.`
+      );
+    } catch (err: any) {
+      setError(err?.message || "Failed to sync live WordPress links.");
+    } finally {
+      setIsSyncingCatalog(false);
+    }
+  };
+
+  const toggleManualLink = (url: string) => {
+    setUseManualLinkSelection(true);
+    setCustomSelectedUrls((prev) => {
+      const base = useManualLinkSelection ? prev : smartSuggestedLinks.map((s) => s.url);
+      return base.includes(url) ? base.filter((u) => u !== url) : [...base, url];
+    });
+  };
+
+  const handleAutoRepairDraftLinks = async (draftToFix: ArticleDraft) => {
+    const uid = auth.currentUser?.uid;
+    if (!uid) return;
+    setFixingDraftId(draftToFix.id);
+    try {
+      const activeVer = (draftToFix.versions || []).find((v) => v.id === draftToFix.activeVersionId) || (draftToFix.versions || [])[0];
+      if (!activeVer) return;
+      const targetSite = settings.sites.find((s) => s.id === (activeVer.targetSiteId || draftToFix.targetSiteId || selectedSiteId));
+      const siteHost = normalizeCatalogHost(targetSite?.wpUrl) || selectedSiteHost;
+      const verifiedMatches = findSmartRelatedCatalogLinks({
+        catalog,
+        drafts,
+        sites: settings.sites,
+        userId: uid,
+        targetSiteId: targetSite?.id || selectedSiteId,
+        targetSiteHost: siteHost,
+        grade: activeVer.resourceData?.grade || draftToFix.notesHierarchy?.grade,
+        term: activeVer.resourceData?.term,
+        category: activeVer.resourceData?.category || activeVer.categories?.[0],
+        keywords: activeVer.seoKeywords || [],
+        currentTitle: activeVer.title,
+        currentUrl: activeVer.publishedUrl || draftToFix.publishedUrl,
+        maxLinks: maxRelatedLinks,
+      });
+
+      const gradeLabel = activeVer.resourceData?.grade || "";
+      const relatedHtml = verifiedMatches.length > 0
+        ? buildOrganizedRelatedLinksHtml({
+            links: verifiedMatches,
+            heading: `Related ${gradeLabel ? `${gradeLabel} ` : ""}CBC Teaching Resources`,
+            style: linkStyle,
+          })
+        : "";
+      const repairedHtml = replaceOrInjectRelatedLinksHtml(activeVer.content, relatedHtml);
+
+      const updatedVer: ArticleVersion = {
+        ...activeVer,
+        content: repairedHtml,
+      };
+      const updatedDraft: ArticleDraft = {
+        ...draftToFix,
+        versions: (draftToFix.versions || []).map((v) => (v.id === activeVer.id ? updatedVer : v)),
+      };
+      const nextDrafts = drafts.map((d) => (d.id === draftToFix.id ? updatedDraft : d));
+      setDrafts(nextDrafts);
+      saveDraftsLocally(uid, nextDrafts);
+      await setDoc(doc(db, "drafts", updatedDraft.id), sanitizeForFirestore(updatedDraft));
+    } catch (err: any) {
+      setError(err?.message || "Failed to repair resource links.");
+    } finally {
+      setFixingDraftId(null);
+    }
+  };
+
+  useEffect(() => {
+    const newlyCompleted = uploadBatch.items.filter(
+      (it) => it.status === "completed" && it.wpUrl && !it.attachedToResource
+    );
+    if (newlyCompleted.length === 0) return;
+
+    const guessSubject = (name: string): string => {
+      const upper = name.toUpperCase();
+      const subjects = [
+        ["AGRICULTURE", "Agriculture"],
+        ["AGRIC", "Agriculture"],
+        ["ARABIC", "Arabic"],
+        ["MATHEMATICS", "Mathematics"],
+        ["MATH", "Mathematics"],
+        ["ENGLISH", "English"],
+        ["KISWAHILI", "Kiswahili"],
+        ["BIOLOGY", "Biology"],
+        ["CHEMISTRY", "Chemistry"],
+        ["PHYSICS", "Physics"],
+        ["CRE", "CRE"],
+        ["IRE", "IRE"],
+        ["GEOGRAPHY", "Geography"],
+        ["HISTORY", "History"],
+        ["BUSINESS", "Business Studies"],
+        ["COMPUTER", "Computer Studies"],
+        ["HOMESCIENCE", "Home Science"],
+        ["HOME SCIENCE", "Home Science"],
+        ["INTEGRATED SCIENCE", "Integrated Science"],
+        ["SOCIAL STUDIES", "Social Studies"],
+        ["CREATIVE ARTS", "Creative Arts"],
+      ];
+      for (const [needle, label] of subjects) {
+        if (upper.includes(needle)) return label;
+      }
+      return "";
+    };
+
+    setData((prev) => {
+      const existingUrls = new Set(prev.files.map((f) => f.url).filter(Boolean));
+      const toAppend: ResourceFile[] = [];
+      for (const item of newlyCompleted) {
+        if (!item.wpUrl || existingUrls.has(item.wpUrl)) continue;
+        existingUrls.add(item.wpUrl);
+        toAppend.push({
+          id: item.id,
+          name: item.fileName.replace(/\.[^/.]+$/, ""),
+          url: item.wpUrl,
+          subject: guessSubject(item.fileName),
+          format: item.format,
+        });
+      }
+      if (toAppend.length === 0) return prev;
+      return { ...prev, files: [...prev.files, ...toAppend] };
+    });
+
+    void markUploadsAttached(newlyCompleted.map((x) => x.id));
+  }, [uploadBatch.items]);
+
+  const handleBulkUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const pickedFiles = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    if (pickedFiles.length === 0) return;
+
+    if (!selectedSiteId) {
+      setError("Please select a WordPress site first.");
+      return;
+    }
+    const site = settings.sites.find(s => s.id === selectedSiteId);
+    if (!site) {
+      setError("Selected WordPress site not found.");
+      return;
+    }
+
+    const user = auth.currentUser;
+    if (!user) {
+      setError("User not authenticated");
+      return;
+    }
+
+    setError(null);
+    setBgBannerNotice(null);
+    enqueueBulkUploads({
+      files: pickedFiles,
+      userId: user.uid,
+      site,
+      allowCloudFallback,
+    });
+  };
+
+  const handleContinueInBackground = async () => {
+    const res = await enableBackgroundContinuation();
+    setBgBannerNotice(
+      res.syncRegistered
+        ? "Background Sync enabled — queued chunks & WordPress transfers will keep running even if you switch tabs or close the app."
+        : "Saved to browser queue & server worker — feel free to switch tabs. Reopen anytime to resume from the exact uploaded chunk."
+    );
   };
 
   const removeFile = (id: string) => {
@@ -227,7 +483,12 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
     setError(null);
 
     try {
-      const generated = await generateResourceContent(data, settings.apiOptimizationSettings);
+      const generated = await generateResourceContent(data, settings.apiOptimizationSettings, {
+        verifiedRelatedLinks: activeRelatedLinks,
+        autoAddRelatedLinks,
+        linkOrganizationStyle: linkStyle,
+        siteName: selectedSite?.name,
+      });
       
       const user = auth.currentUser;
       if (!user) throw new Error("User not authenticated");
@@ -249,6 +510,8 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
         scores: generated.scores,
         createdAt: Date.now(),
         status: 'draft',
+        targetSiteId: selectedSiteId || undefined,
+        siteName: selectedSite?.name || undefined,
         resourceData: data,
         socialMediaSnippets: generated.socialMediaSnippets || []
       };
@@ -259,6 +522,7 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
         activeVersionId: versionId,
         type: 'resource',
         status: 'draft',
+        targetSiteId: selectedSiteId || null,
         versions: [version],
         imageSuggestions: [],
         uploadedImages: [],
@@ -288,23 +552,23 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
   };
 
   return (
-    <div className="max-w-4xl mx-auto p-6">
+    <div className="max-w-4xl mx-auto p-3 sm:p-6">
       <div className="bg-card rounded-3xl shadow-xl border border-border overflow-hidden">
-        <div className="bg-info p-8 text-white">
+        <div className="bg-info p-5 sm:p-8 text-white">
           <div className="flex items-center gap-3 mb-2">
             <div className="p-2 bg-card/20 rounded-lg">
               <Sparkles className="w-6 h-6" />
             </div>
-            <h2 className="text-2xl font-bold">Resource Hub Generator</h2>
+            <h2 className="text-xl sm:text-2xl font-bold">Resource Hub Generator</h2>
           </div>
-          <p className="text-info-foreground">
+          <p className="text-info-foreground text-sm">
             Fill in the details below to generate a perfectly SEO-optimized resource page.
           </p>
         </div>
 
-        <div className="p-8 space-y-8">
+        <div className="p-4 sm:p-8 space-y-8">
           {/* Basic Info Grid */}
-          <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-6 gap-6">
+          <div className="grid grid-cols-1 md:grid-cols-3 lg:grid-cols-6 gap-4 sm:gap-6">
             <div className="space-y-2">
               <label className="text-sm font-bold text-muted-foreground uppercase tracking-wider">Target Site</label>
               <select
@@ -313,7 +577,7 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
                 onChange={(e) => setSelectedSiteId(e.target.value)}
               >
                 {settings.sites.map(site => (
-                  <option key={site.id} value={site.id}>{site.name}</option>
+                  <option key={site.id} value={site.id}>{formatWpSiteOptionLabel(site, settings.sites)}</option>
                 ))}
               </select>
             </div>
@@ -428,46 +692,314 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
             </div>
           </div>
 
+          {resourceCannibalizationMatches.length > 0 && (
+            <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 space-y-2">
+              <div className="flex items-center gap-2 text-xs font-bold text-amber-800 dark:text-amber-200">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
+                Similar Resource Already Exists on {selectedSite?.name || "Target Site"} ({resourceCannibalizationMatches.length})
+              </div>
+              <div className="space-y-1.5">
+                {resourceCannibalizationMatches.slice(0, 3).map((m, idx) => (
+                  <div key={idx} className="flex flex-wrap items-center justify-between gap-2 text-xs bg-card/80 px-3 py-1.5 rounded-lg border border-amber-500/20">
+                    <span className="font-semibold text-foreground truncate max-w-md">
+                      {m.title} <span className="text-[10px] text-muted-foreground">({m.source === "catalog" ? "Live WP" : "Draft"} · {m.overlapScore}% overlap)</span>
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {m.url && (
+                        <a href={m.url} target="_blank" rel="noreferrer" className="text-[11px] font-bold text-info hover:underline inline-flex items-center gap-1">
+                          View Live <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
+                      {m.source === "draft" && m.id && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const found = drafts.find((d) => d.id === m.id);
+                            if (found) onEdit(found);
+                          }}
+                          className="text-[11px] font-bold text-primary hover:underline"
+                        >
+                          Open Draft
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           {/* Files Section */}
           <div className="space-y-4">
-            <div className="flex items-center justify-between">
-              <h3 className="text-lg font-bold text-foreground flex items-center gap-2">
-                <FileText className="w-5 h-5 text-info" />
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+              <h3 className="text-lg font-bold text-foreground flex items-center gap-2 shrink-0">
+                <FileText className="w-5 h-5 text-info shrink-0" />
                 Resource Files
               </h3>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 w-full sm:w-auto min-w-0">
                 <select
                   value={selectedSiteId}
                   onChange={(e) => setSelectedSiteId(e.target.value)}
-                  className="bg-background border border-border rounded-xl px-3 py-2 text-sm focus:ring-2 focus:ring-indigo-500 outline-none"
+                  className="w-full sm:w-auto min-w-0 max-w-full bg-background border border-border rounded-xl px-3 py-2 text-sm focus:ring-2 focus:ring-indigo-500 outline-none"
                 >
                   <option value="" disabled>Select Site for Uploads</option>
                   {settings.sites.map(site => (
-                    <option key={site.id} value={site.id}>{site.name}</option>
+                    <option key={site.id} value={site.id}>{formatWpSiteOptionLabel(site, settings.sites)}</option>
                   ))}
                 </select>
-                <label className={`flex items-center gap-2 px-4 py-2 bg-muted text-muted-foreground rounded-xl font-bold transition-all ${isUploadingFiles ? 'opacity-50 cursor-not-allowed' : 'hover:bg-muted-hover cursor-pointer'}`}>
-                  {isUploadingFiles ? <Loader2 className="w-4 h-4 animate-spin" /> : <FilePlus className="w-4 h-4" />}
-                  {isUploadingFiles ? 'Uploading...' : 'Bulk Add Files'}
-                  <input 
-                    type="file" 
-                    multiple 
-                    className="hidden" 
-                    onChange={handleBulkUpload}
-                    disabled={isUploadingFiles}
-                  />
-                </label>
-                <button
-                  onClick={addFile}
-                  className="flex items-center gap-2 px-4 py-2 bg-info/10 text-info rounded-xl font-bold hover:bg-info/20 transition-all"
-                >
-                  <FilePlus className="w-4 h-4" /> Add File
-                </button>
+                <div className="flex items-center gap-2 w-full sm:w-auto">
+                  <label className="flex-1 sm:flex-none flex items-center justify-center gap-2 px-3 sm:px-4 py-2.5 sm:py-2 bg-muted hover:bg-muted-hover text-foreground rounded-xl text-xs sm:text-sm font-bold whitespace-nowrap transition-all cursor-pointer">
+                    {isUploadingFiles ? <Loader2 className="w-4 h-4 animate-spin shrink-0 text-info" /> : <FilePlus className="w-4 h-4 shrink-0" />}
+                    {isUploadingFiles ? `Uploading (${uploadBatch.overallPct}%)...` : 'Bulk Add Files'}
+                    <input 
+                      type="file" 
+                      multiple 
+                      className="hidden" 
+                      onChange={handleBulkUpload}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={addFile}
+                    className="flex-1 sm:flex-none flex items-center justify-center gap-2 px-3 sm:px-4 py-2.5 sm:py-2 bg-info/10 text-info rounded-xl text-xs sm:text-sm font-bold whitespace-nowrap hover:bg-info/20 transition-all"
+                  >
+                    <FilePlus className="w-4 h-4 shrink-0" /> Add File
+                  </button>
+                </div>
               </div>
             </div>
 
+            <label className="inline-flex items-center gap-2 text-xs text-muted-foreground cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={allowCloudFallback}
+                onChange={(e) => setAllowCloudFallback(e.target.checked)}
+                className="w-3.5 h-3.5 rounded accent-info"
+              />
+              Auto-fallback to Cloud Storage if WordPress rejects large files (HTTP 413)
+            </label>
+
+            {/* Live Resumable Bulk Upload Queue & Progress Card */}
+            {uploadBatch.items.length > 0 && (
+              <div className="p-4 sm:p-5 rounded-2xl bg-card border border-info/30 shadow-sm space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <CloudUpload className="w-4 h-4 text-info shrink-0" />
+                      <span className="text-sm font-bold text-foreground">
+                        {uploadBatch.activeCount > 0
+                          ? `Uploading ${uploadBatch.completedCount + 1} of ${uploadBatch.items.length} files`
+                          : uploadBatch.failedCount > 0
+                            ? `Finished with ${uploadBatch.failedCount} failed upload${uploadBatch.failedCount > 1 ? "s" : ""}`
+                            : `All ${uploadBatch.completedCount} file${uploadBatch.completedCount === 1 ? "" : "s"} uploaded`}
+                      </span>
+                      <span className="px-2 py-0.5 rounded-md bg-info/15 text-info text-xs font-extrabold tabular-nums">
+                        {uploadBatch.overallPct}%
+                      </span>
+                      {uploadBatch.backgroundActive && (
+                        <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold">
+                          Background Sync Active
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground tabular-nums">
+                      <span>
+                        <strong className="text-foreground">{formatBytes(uploadBatch.uploadedBytes)}</strong> / {formatBytes(uploadBatch.totalBytes)}
+                      </span>
+                      <span>&bull;</span>
+                      <span>
+                        <strong className="text-foreground">{formatBytes(uploadBatch.remainingBytes)}</strong> remaining
+                      </span>
+                      {uploadBatch.activeCount > 0 && (
+                        <>
+                          <span>&bull;</span>
+                          <span className={uploadBatch.isSlowSpeed ? "text-amber-600 dark:text-amber-400 font-semibold" : "text-emerald-600 dark:text-emerald-400 font-semibold"}>
+                            {formatSpeed(uploadBatch.combinedSpeedBps)}
+                          </span>
+                          {uploadBatch.etaSeconds !== null && (
+                            <>
+                              <span>&bull;</span>
+                              <span>{formatEta(uploadBatch.etaSeconds)}</span>
+                            </>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {uploadBatch.activeCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={handleContinueInBackground}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all ${
+                          uploadBatch.backgroundActive
+                            ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30"
+                            : uploadBatch.isSlowSpeed || uploadBatch.isLargeUpload
+                              ? "bg-amber-500 text-white hover:bg-amber-600 shadow-sm"
+                              : "bg-info/10 text-info hover:bg-info/20"
+                        }`}
+                      >
+                        <Clock className="w-3.5 h-3.5" />
+                        {uploadBatch.backgroundActive ? "Continuing in Background" : "Continue in Background"}
+                      </button>
+                    )}
+                    {uploadBatch.activeCount === 0 && uploadBatch.completedCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void clearFinishedUploads()}
+                        className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-muted hover:bg-muted-hover text-muted-foreground transition-colors"
+                      >
+                        Clear Completed
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Overall Batch Progress Bar */}
+                <div className="w-full h-3 bg-muted rounded-full overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-300 ${
+                      uploadBatch.failedCount > 0 && uploadBatch.activeCount === 0
+                        ? "bg-amber-500"
+                        : uploadBatch.overallPct === 100
+                          ? "bg-emerald-500"
+                          : "bg-gradient-to-r from-info to-emerald-500"
+                    }`}
+                    style={{ width: `${uploadBatch.overallPct}%` }}
+                  />
+                </div>
+
+                {(uploadBatch.isSlowSpeed || uploadBatch.isLargeUpload) && uploadBatch.activeCount > 0 && !bgBannerNotice && (
+                  <div className="px-3 py-2 rounded-xl bg-amber-500/10 border border-amber-500/25 text-xs text-amber-800 dark:text-amber-200 flex items-center justify-between gap-2 flex-wrap">
+                    <span>
+                      {uploadBatch.isSlowSpeed
+                        ? "Slow upload speed detected. Chunked resume is active—click Continue in Background to work safely or close the app."
+                        : "Large files queued (chunked 1.5MB binary transfer). You can click Continue in Background to switch tabs or close the app."}
+                    </span>
+                  </div>
+                )}
+
+                {bgBannerNotice && (
+                  <div className="px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-700 dark:text-emerald-300 font-medium">
+                    {bgBannerNotice}
+                  </div>
+                )}
+
+                {/* Per-File Upload Progress List */}
+                <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                  {uploadBatch.items.map((it) => {
+                    const remaining = Math.max(0, it.fileSize - (it.status === "completed" ? it.fileSize : it.uploadedBytes));
+                    const statusLabel =
+                      it.status === "completed"
+                        ? it.storageFallbackUsed ? "Cloud Backup Ready" : "Uploaded"
+                        : it.status === "uploading_wp" || it.status === "queued_wp"
+                          ? "Saving to WordPress..."
+                          : it.status === "uploading_cloud_fallback"
+                            ? "Cloud Fallback..."
+                            : it.status === "retrying"
+                              ? "Retrying chunk..."
+                              : it.status === "paused_bg"
+                                ? "Paused (Will Resume)"
+                                : it.status === "failed"
+                                  ? "Failed"
+                                  : it.status === "uploading"
+                                    ? `Chunk ${Math.min(it.totalChunks, it.uploadedChunks.length + 1)}/${it.totalChunks}`
+                                    : "Queued";
+
+                    return (
+                      <div key={it.id} className="p-3 rounded-xl bg-background border border-border space-y-2">
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-xs font-bold text-foreground truncate max-w-[220px] sm:max-w-sm">
+                                {it.fileName}
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase ${
+                                  it.status === "completed"
+                                    ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                    : it.status === "failed"
+                                      ? "bg-destructive/15 text-destructive"
+                                      : it.status === "paused_bg" || it.status === "retrying"
+                                        ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                                        : "bg-info/15 text-info"
+                                }`}
+                              >
+                                {statusLabel}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-muted-foreground mt-0.5 tabular-nums">
+                              {formatBytes(it.status === "completed" ? it.fileSize : it.uploadedBytes)} / {formatBytes(it.fileSize)}
+                              {it.status !== "completed" && ` · ${formatBytes(remaining)} left`}
+                              {it.status === "uploading" && it.speedBps > 0 && ` · ${formatSpeed(it.speedBps)}`}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span className="text-xs font-extrabold tabular-nums text-foreground">
+                              {it.progressPct}%
+                            </span>
+                            {it.status === "failed" && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => retryUploadItem(it.id)}
+                                  className="px-2 py-1 rounded-lg text-[11px] font-bold bg-info/15 text-info hover:bg-info/25 inline-flex items-center gap-1"
+                                  title="Resume upload from last chunk"
+                                >
+                                  <RotateCcw className="w-3 h-3" /> Retry
+                                </button>
+                                {it.fileBlob && !it.storageFallbackUsed && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void retryWithCloudFallback(it.id)}
+                                    className="px-2 py-1 rounded-lg text-[11px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25"
+                                    title="Upload directly to Cloud Storage instead"
+                                  >
+                                    Cloud Backup
+                                  </button>
+                                )}
+                              </>
+                            )}
+                            {it.status !== "completed" && (
+                              <button
+                                type="button"
+                                onClick={() => void cancelUploadItem(it.id)}
+                                className="p-1 text-muted-foreground hover:text-destructive transition-colors"
+                                title="Cancel & remove"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="w-full h-1.5 bg-muted rounded-full overflow-hidden">
+                          <div
+                            className={`h-full transition-all duration-200 ${
+                              it.status === "failed"
+                                ? "bg-destructive"
+                                : it.status === "completed"
+                                  ? "bg-emerald-500"
+                                  : "bg-info"
+                            }`}
+                            style={{ width: `${it.progressPct}%` }}
+                          />
+                        </div>
+
+                        {it.error && (
+                          <p className="text-[11px] text-destructive font-medium">{it.error}</p>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             <div className="space-y-4">
-              {data.files.map((file, index) => (
+              {data.files.map((file) => (
                 <div key={file.id} className="p-6 bg-background rounded-2xl border border-border relative group animate-in fade-in slide-in-from-top-2">
                   <button
                     onClick={() => removeFile(file.id)}
@@ -526,11 +1058,266 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
               ))}
 
               {data.files.length === 0 && (
-                <div className="text-center py-12 border-2 border-dashed border-border rounded-2xl">
-                  <p className="text-muted-foreground">No files added yet. Click "Add File" to begin.</p>
+                <div className="text-center py-8 px-4 border-2 border-dashed border-border rounded-2xl space-y-4">
+                  <p className="text-sm text-muted-foreground">No files added yet. Upload files in bulk (supports large PDFs &amp; background resume) or add a link manually.</p>
+                  <div className="flex flex-wrap items-center justify-center gap-2">
+                    <label className="inline-flex items-center justify-center gap-2 px-4 py-2 bg-muted hover:bg-muted-hover text-foreground border border-border rounded-xl text-xs font-bold transition-all cursor-pointer">
+                      {isUploadingFiles ? <Loader2 className="w-4 h-4 animate-spin text-info" /> : <FilePlus className="w-4 h-4" />}
+                      {isUploadingFiles ? `Uploading (${uploadBatch.overallPct}%)...` : 'Bulk Add Files'}
+                      <input
+                        type="file"
+                        multiple
+                        className="hidden"
+                        onChange={handleBulkUpload}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      onClick={addFile}
+                      className="inline-flex items-center justify-center gap-2 px-4 py-2 bg-info/10 text-info rounded-xl text-xs font-bold hover:bg-info/20 transition-all"
+                    >
+                      <FilePlus className="w-4 h-4" /> Add File Entry
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
+          </div>
+
+          {/* Published Link Database & Verified Related Links */}
+          <div className="p-5 bg-background rounded-2xl border border-border space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h3 className="text-base font-bold text-foreground flex items-center gap-2">
+                  <Link2 className="w-4 h-4 text-info" />
+                  Published Link Database &amp; Related Resources
+                </h3>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  Only real, indexed WordPress URLs ({catalog.length} cataloged) are inserted—preventing broken or guessed related links.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleSyncCatalogFromWp}
+                  disabled={isSyncingCatalog || !selectedSite}
+                  className="px-3 py-1.5 text-xs font-bold bg-info/10 text-info hover:bg-info/20 rounded-xl flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                >
+                  {isSyncingCatalog ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  )}
+                  Sync Live WP Links
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowCatalogBrowser((v) => !v)}
+                  className="px-3 py-1.5 text-xs font-semibold bg-muted hover:bg-muted-hover text-foreground rounded-xl border border-border transition-colors"
+                >
+                  {showCatalogBrowser ? "Hide Database" : `Browse All (${catalog.length})`}
+                </button>
+              </div>
+            </div>
+
+            {catalogStatusMsg && (
+              <div className="px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-700 dark:text-emerald-300 font-medium">
+                {catalogStatusMsg}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-4 text-xs">
+              <label className="inline-flex items-center gap-2 font-semibold text-foreground cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoAddRelatedLinks}
+                  onChange={(e) => setAutoAddRelatedLinks(e.target.checked)}
+                  className="w-4 h-4 rounded accent-primary"
+                />
+                Auto-add verified related links
+              </label>
+
+              <div className="flex items-center gap-1.5">
+                <span className="text-muted-foreground font-medium">Layout:</span>
+                <select
+                  value={linkStyle}
+                  onChange={(e) => setLinkStyle(e.target.value as RelatedLinksOrganizationStyle)}
+                  className="bg-card border border-border rounded-lg px-2.5 py-1 text-xs text-foreground"
+                >
+                  <option value="grouped">Grouped by Category</option>
+                  <option value="list">Clean List</option>
+                  <option value="grid">Card Grid</option>
+                </select>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                <span className="text-muted-foreground font-medium">Max:</span>
+                <select
+                  value={maxRelatedLinks}
+                  onChange={(e) => setMaxRelatedLinks(Number(e.target.value))}
+                  className="bg-card border border-border rounded-lg px-2 py-1 text-xs text-foreground tabular-nums"
+                >
+                  <option value={3}>3 links</option>
+                  <option value={4}>4 links</option>
+                  <option value={6}>6 links</option>
+                  <option value={8}>8 links</option>
+                </select>
+              </div>
+
+              {useManualLinkSelection && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setUseManualLinkSelection(false);
+                    setCustomSelectedUrls([]);
+                  }}
+                  className="text-info hover:underline font-semibold"
+                >
+                  Reset to Smart Suggestions
+                </button>
+              )}
+            </div>
+
+            {/* Active / Suggested Related Links Preview */}
+            {autoAddRelatedLinks && (
+              <div className="space-y-2">
+                <div className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                  {useManualLinkSelection
+                    ? `Selected Links for This Post (${activeRelatedLinks.length})`
+                    : `Smart Suggested Links (${activeRelatedLinks.length})`}
+                </div>
+                {activeRelatedLinks.length === 0 ? (
+                  <div className="p-3 rounded-xl border border-dashed border-border text-xs text-muted-foreground">
+                    No live published links indexed for {selectedSite?.name || "this site"} yet. Click <strong>Sync Live WP Links</strong> above to index existing Posts, Pages, and Notes—or generate safely without invented URLs.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                    {activeRelatedLinks.map((entry) => (
+                      <div
+                        key={entry.id}
+                        className="p-2.5 rounded-xl bg-card border border-border flex items-start justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="font-semibold text-foreground truncate">{entry.title}</div>
+                          <div className="text-[10px] text-info truncate font-mono">{entry.url}</div>
+                          <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground">
+                            <span className="uppercase font-semibold">{entry.postType}</span>
+                            {entry.categories[0] && <span>· {entry.categories[0]}</span>}
+                            <span>· {new Date(entry.publishedAt).toLocaleDateString()}</span>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => toggleManualLink(entry.url)}
+                          className="text-[10px] text-muted-foreground hover:text-destructive px-1.5 py-0.5 rounded border border-border shrink-0"
+                          title="Remove from related links"
+                        >
+                          Remove
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Expandable Organized Link Database Browser (Category / Tag / Date) */}
+            {showCatalogBrowser && (
+              <div className="pt-3 border-t border-border space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
+                  <div className="relative lg:col-span-2">
+                    <Search className="w-3.5 h-3.5 text-muted-foreground absolute left-2.5 top-2.5" />
+                    <input
+                      type="text"
+                      value={catalogSearch}
+                      onChange={(e) => setCatalogSearch(e.target.value)}
+                      placeholder="Filter by title, URL, grade..."
+                      className="w-full pl-8 pr-3 py-1.5 text-xs bg-card border border-border rounded-lg text-foreground outline-none"
+                    />
+                  </div>
+                  <select
+                    value={catalogSiteScope}
+                    onChange={(e) => setCatalogSiteScope(e.target.value as "selected" | "all")}
+                    className="bg-card border border-border rounded-lg px-2.5 py-1.5 text-xs text-foreground"
+                  >
+                    <option value="selected">Site: {selectedSite?.name || "Selected"}</option>
+                    <option value="all">All Synced Sites</option>
+                  </select>
+                  <select
+                    value={catalogCategoryFilter}
+                    onChange={(e) => setCatalogCategoryFilter(e.target.value)}
+                    className="bg-card border border-border rounded-lg px-2.5 py-1.5 text-xs text-foreground"
+                  >
+                    <option value="all">All Categories</option>
+                    {catalogFacets.categories.map((cat) => (
+                      <option key={cat} value={cat}>{cat}</option>
+                    ))}
+                  </select>
+                  <div className="flex gap-2">
+                    <select
+                      value={catalogTagFilter}
+                      onChange={(e) => setCatalogTagFilter(e.target.value)}
+                      className="flex-1 bg-card border border-border rounded-lg px-2 py-1.5 text-xs text-foreground"
+                    >
+                      <option value="all">All Tags</option>
+                      {catalogFacets.tags.map((tag) => (
+                        <option key={tag} value={tag}>{tag}</option>
+                      ))}
+                    </select>
+                    <select
+                      value={catalogDateFilter}
+                      onChange={(e) => setCatalogDateFilter(e.target.value as "all" | "30d" | "90d")}
+                      className="bg-card border border-border rounded-lg px-2 py-1.5 text-xs text-foreground"
+                    >
+                      <option value="all">Any Date</option>
+                      <option value="30d">30 Days</option>
+                      <option value="90d">90 Days</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="max-h-56 overflow-y-auto border border-border rounded-xl bg-card divide-y divide-border">
+                  {filteredCatalogEntries.length === 0 ? (
+                    <div className="p-4 text-center text-xs text-muted-foreground">
+                      No indexed links match these filters.
+                    </div>
+                  ) : (
+                    filteredCatalogEntries.slice(0, 60).map((entry) => {
+                      const isIncluded = activeRelatedLinks.some((a) => a.url === entry.url);
+                      return (
+                        <label
+                          key={entry.id}
+                          className="flex items-start gap-2.5 p-2.5 text-xs cursor-pointer hover:bg-muted/40"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isIncluded}
+                            onChange={() => toggleManualLink(entry.url)}
+                            className="mt-0.5 w-3.5 h-3.5 accent-primary"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="font-semibold text-foreground truncate">{entry.title}</div>
+                            <div className="text-[10px] text-info truncate font-mono">{entry.url}</div>
+                            <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground mt-0.5">
+                              <span>{entry.siteHost}</span>
+                              <span>·</span>
+                              <span className="uppercase">{entry.postType}</span>
+                              {entry.categories.slice(0, 2).map((c) => (
+                                <span key={c} className="px-1.5 py-0.2 bg-muted rounded">{c}</span>
+                              ))}
+                              <span className="inline-flex items-center gap-0.5">
+                                <Calendar className="w-2.5 h-2.5" />
+                                {new Date(entry.publishedAt).toLocaleDateString()}
+                              </span>
+                            </div>
+                          </div>
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            )}
           </div>
 
           {error && (
@@ -589,14 +1376,35 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
                 });
               const uniquePublishedSites = Array.from(new Set(publishedSites));
 
+              const downloadUrlsSet = new Set(
+                (activeVersion.resourceData?.files || [])
+                  .map((f) => f.url)
+                  .filter(Boolean)
+              );
+              const linkAudit = detectUnverifiedRelatedLinks({
+                html: activeVersion.content || "",
+                verifiedUrls: verifiedUrlSet,
+                downloadUrls: downloadUrlsSet,
+              });
+
               return (
                 <div
                   key={draft.id}
-                  className="bg-card rounded-2xl shadow-sm border border-border p-6 flex items-center justify-between hover:border-info/40 transition-all cursor-pointer group"
+                  data-draft-id={draft.id}
+                  className={`bg-card rounded-2xl shadow-sm border p-6 flex items-center justify-between hover:border-info/40 transition-all cursor-pointer group ${
+                    lastEditedDraftId === draft.id
+                      ? "border-primary ring-2 ring-primary/30"
+                      : "border-border"
+                  }`}
                   onClick={() => onEdit(draft)}
                 >
                   <div className="flex-1 pr-6">
                     <div className="flex flex-wrap items-center gap-3 mb-2">
+                      {lastEditedDraftId === draft.id && (
+                        <span className="flex items-center gap-1 text-[10px] font-bold text-primary bg-primary/10 px-2 py-0.5 rounded uppercase tracking-wider border border-primary/25">
+                          Last opened
+                        </span>
+                      )}
                       {((activeVersion as any)?.status || (draft as any)?.status || "draft") === "published" ? (
                         <span className="flex items-center gap-1 text-[10px] font-bold text-emerald-700 dark:text-emerald-300 bg-emerald-500/15 px-2 py-0.5 rounded uppercase tracking-wider">
                           <CheckCircle className="w-3 h-3" /> Published
@@ -634,6 +1442,25 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
                       <span className="text-[10px] font-bold text-muted-foreground uppercase">
                         {(draft.versions || []).length} {(draft.versions || []).length === 1 ? 'Version' : 'Versions'}
                       </span>
+                      {linkAudit.suspiciousLinks.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleAutoRepairDraftLinks(draft);
+                          }}
+                          disabled={fixingDraftId === draft.id}
+                          className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-700 dark:text-amber-300 bg-amber-500/15 hover:bg-amber-500/25 px-2 py-0.5 rounded border border-amber-500/30 transition-colors"
+                          title="Replace unverified/broken related links with verified live WordPress URLs"
+                        >
+                          {fixingDraftId === draft.id ? (
+                            <Loader2 className="w-3 h-3 animate-spin" />
+                          ) : (
+                            <Wrench className="w-3 h-3" />
+                          )}
+                          Auto-Fix {linkAudit.suspiciousLinks.length} Link{linkAudit.suspiciousLinks.length === 1 ? "" : "s"}
+                        </button>
+                      )}
                     </div>
                     <h4 className="text-lg font-bold text-foreground mb-1 group-hover:text-info transition-colors break-words">
                       {activeVersion.title}

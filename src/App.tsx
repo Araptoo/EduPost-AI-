@@ -22,7 +22,8 @@ import {
   BookOpen,
   HelpCircle,
   Sparkles,
-  AlertCircle
+  AlertCircle,
+  ShieldCheck
 } from "lucide-react";
 import { 
   onAuthStateChanged, 
@@ -63,6 +64,7 @@ import NotesToPosts from "./components/NotesToPosts";
 import { resolvePublisherById, resolveWpAuthorId, savePublishers } from "./lib/publishers";
 import ResourceGenerator from "./components/ResourceGenerator";
 import StandaloneBranding from "./components/StandaloneBranding";
+import SiteMaintenanceHub from "./components/SiteMaintenanceHub";
 import LoadingScreen from "./components/LoadingScreen";
 import Help from "./components/Help";
 import { ArticleDraft, WPSettings, TeamMember, AppUser, ArticleVersion, WPSite, Persona, BulkPrefillPayload } from "./types";
@@ -71,6 +73,7 @@ import localforage from "localforage";
 import { optimizeBase64Image, slugifySeoFileName } from "./lib/imageUtils";
 import { generateAutoImageMetadata } from "./lib/gemini";
 import { saveDraftsLocally, loadDraftsLocally } from "./lib/storage";
+import { resolveEffectiveSchemaType } from "./lib/seoUtils";
 import { ThemeMode, loadThemeMode, applyThemeMode, subscribeSystemThemeChange } from "./lib/theme";
 import ThemeSelector from "./components/ThemeSelector";
 import PWAInstallButton from "./components/PWAInstallButton";
@@ -78,6 +81,11 @@ import OfflineIndicator from "./components/OfflineIndicator";
 import { SecurityPinProvider } from "./context/SecurityPinContext";
 import { syncBackgroundJobsToDrafts } from "./lib/backgroundBulkSync";
 import { syncNotesJobsToDrafts } from "./lib/notesSync";
+import {
+  formatBytes,
+  formatSpeed,
+  useBackgroundUploads,
+} from "./lib/backgroundUploadManager";
 
 // Helper to remove undefined values before saving to Firestore
 const sanitizeForFirestore = (obj: any): any => {
@@ -97,13 +105,50 @@ const sanitizeForFirestore = (obj: any): any => {
 
 // Error handling logic moved to lib/firebase.ts
 
+type AppTab =
+  | "dashboard"
+  | "settings"
+  | "editor"
+  | "calendar"
+  | "competitors"
+  | "team"
+  | "analytics"
+  | "activity"
+  | "usage"
+  | "personas"
+  | "bulk"
+  | "notes"
+  | "branding"
+  | "resources"
+  | "seo-health"
+  | "help";
+
+const TAB_LABELS: Record<AppTab, string> = {
+  dashboard: "Dashboard",
+  settings: "Settings",
+  editor: "Article Editor",
+  calendar: "Schedule",
+  competitors: "Competitors",
+  team: "Team",
+  analytics: "Analytics",
+  activity: "Activity",
+  usage: "API Usage",
+  personas: "Personas",
+  bulk: "Bulk Generator",
+  notes: "Notes to Posts",
+  branding: "Image Branding",
+  resources: "Resource Hub",
+  "seo-health": "SEO & Site Health",
+  help: "Help Center",
+};
+
 export default function App() {
   const [user, setUser] = useState<FirebaseUser | null>(null);
   const [appUser, setAppUser] = useState<AppUser | null>(null);
   const [isAuthReady, setIsAuthReady] = useState(false);
-  const [activeTab, setActiveTab] = useState<
-    "dashboard" | "settings" | "editor" | "calendar" | "competitors" | "team" | "analytics" | "activity" | "usage" | "personas" | "bulk" | "notes" | "branding" | "resources" | "help"
-  >("dashboard");
+  const [activeTab, setActiveTab] = useState<AppTab>("dashboard");
+  const [returnTab, setReturnTab] = useState<AppTab>("dashboard");
+  const [lastOpenedDraftId, setLastOpenedDraftId] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<ArticleDraft[]>([]);
   const [personas, setPersonas] = useState<Persona[]>([]);
   const [settings, setSettings] = useState<WPSettings>({
@@ -124,8 +169,43 @@ export default function App() {
   const isCheckingScheduleRef = useRef(false);
   const [activeBgJobsCount, setActiveBgJobsCount] = useState(0);
   const [activeNotesJobsCount, setActiveNotesJobsCount] = useState(0);
+  const uploadBatch = useBackgroundUploads(user?.uid);
 
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
+
+  const mainScrollRef = useRef<HTMLDivElement>(null);
+  const tabScrollPositionsRef = useRef<Record<string, { top: number; left: number }>>({});
+  const navHistoryRef = useRef<{ tab: AppTab; scrollTop: number; scrollLeft: number }[]>([]);
+  const [navHistoryLength, setNavHistoryLength] = useState(0);
+  const activeTabRef = useRef<AppTab>(activeTab);
+  const returnTabRef = useRef<AppTab>(returnTab);
+  const editingDraftRef = useRef<ArticleDraft | null>(editingDraft);
+  const ignoreNextPopStateRef = useRef(false);
+
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+
+  useEffect(() => {
+    returnTabRef.current = returnTab;
+  }, [returnTab]);
+
+  useEffect(() => {
+    editingDraftRef.current = editingDraft;
+  }, [editingDraft]);
+
+  const restoreScrollPosition = (top: number, left = 0) => {
+    const apply = () => {
+      const el = mainScrollRef.current;
+      if (!el) return;
+      el.scrollTo({ top: Math.max(0, top), left: Math.max(0, left), behavior: "auto" });
+    };
+    requestAnimationFrame(() => {
+      apply();
+      requestAnimationFrame(apply);
+    });
+    setTimeout(apply, 60);
+  };
 
   useEffect(() => {
     draftsRef.current = drafts;
@@ -148,20 +228,158 @@ export default function App() {
     applyThemeMode(mode);
   };
 
-  // Accidental Page Exit Prevention
+  const navigateToTab = (
+    nextTab: AppTab,
+    options?: { skipPushState?: boolean; skipHistoryPush?: boolean; restoreTop?: number; restoreLeft?: number }
+  ) => {
+    const currentTab = activeTabRef.current;
+    const currentTop = mainScrollRef.current?.scrollTop || 0;
+    const currentLeft = mainScrollRef.current?.scrollLeft || 0;
+
+    if (currentTab !== "editor") {
+      tabScrollPositionsRef.current[currentTab] = { top: currentTop, left: currentLeft };
+    }
+
+    if (nextTab === currentTab) {
+      mainScrollRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+      return;
+    }
+
+    if (!options?.skipHistoryPush) {
+      const last = navHistoryRef.current[navHistoryRef.current.length - 1];
+      if (!last || last.tab !== currentTab) {
+        navHistoryRef.current = [
+          ...navHistoryRef.current.slice(-29),
+          { tab: currentTab, scrollTop: currentTop, scrollLeft: currentLeft },
+        ];
+        setNavHistoryLength(navHistoryRef.current.length);
+      }
+    }
+
+    if (!options?.skipPushState) {
+      try {
+        window.history.pushState({ app: "eduauto", tab: nextTab }, "", window.location.pathname);
+      } catch {
+        // ignore sandboxed history errors
+      }
+    }
+
+    if (nextTab !== "editor") {
+      returnTabRef.current = nextTab;
+      setReturnTab(nextTab);
+    }
+
+    activeTabRef.current = nextTab;
+    setActiveTab(nextTab);
+
+    if (typeof options?.restoreTop === "number") {
+      restoreScrollPosition(options.restoreTop, options.restoreLeft || 0);
+    } else if (nextTab !== "editor") {
+      const saved = tabScrollPositionsRef.current[nextTab];
+      restoreScrollPosition(saved?.top || 0, saved?.left || 0);
+    } else {
+      restoreScrollPosition(0, 0);
+    }
+  };
+
+  const handleCloseEditor = (fromPopState = false) => {
+    let targetEntry: { tab: AppTab; scrollTop: number; scrollLeft: number } | undefined;
+    while (navHistoryRef.current.length > 0) {
+      const popped = navHistoryRef.current.pop();
+      if (popped && popped.tab !== "editor") {
+        targetEntry = popped;
+        break;
+      }
+    }
+    setNavHistoryLength(navHistoryRef.current.length);
+
+    const fallbackTab = returnTabRef.current && returnTabRef.current !== "editor" ? returnTabRef.current : "dashboard";
+    const saved = tabScrollPositionsRef.current[fallbackTab];
+    const targetTab = targetEntry?.tab || fallbackTab;
+    const targetTop = targetEntry ? targetEntry.scrollTop : (saved?.top || 0);
+    const targetLeft = targetEntry ? targetEntry.scrollLeft : (saved?.left || 0);
+
+    editingDraftRef.current = null;
+    setEditingDraft(null);
+    returnTabRef.current = targetTab;
+    setReturnTab(targetTab);
+    activeTabRef.current = targetTab;
+    setActiveTab(targetTab);
+    restoreScrollPosition(targetTop, targetLeft);
+
+    if (!fromPopState && window.history.state?.tab === "editor") {
+      try {
+        ignoreNextPopStateRef.current = true;
+        window.history.back();
+      } catch {
+        ignoreNextPopStateRef.current = false;
+      }
+    }
+  };
+
+  const handleGoBack = (fromPopState = false) => {
+    if (activeTabRef.current === "editor") {
+      handleCloseEditor(fromPopState);
+      return;
+    }
+    const prev = navHistoryRef.current.pop();
+    setNavHistoryLength(navHistoryRef.current.length);
+    if (!prev) return;
+
+    const currentHistoryTab = window.history.state?.tab;
+    const prevCurrentTab = activeTabRef.current;
+
+    if (prev.tab === "editor" && !editingDraftRef.current) {
+      const nonEditor = returnTabRef.current && returnTabRef.current !== "editor" ? returnTabRef.current : "dashboard";
+      const saved = tabScrollPositionsRef.current[nonEditor];
+      navigateToTab(nonEditor, {
+        skipHistoryPush: true,
+        skipPushState: true,
+        restoreTop: saved?.top || 0,
+        restoreLeft: saved?.left || 0,
+      });
+    } else {
+      navigateToTab(prev.tab, {
+        skipHistoryPush: true,
+        skipPushState: true,
+        restoreTop: prev.scrollTop,
+        restoreLeft: prev.scrollLeft,
+      });
+    }
+
+    if (!fromPopState && currentHistoryTab === prevCurrentTab) {
+      try {
+        ignoreNextPopStateRef.current = true;
+        window.history.back();
+      } catch {
+        ignoreNextPopStateRef.current = false;
+      }
+    }
+  };
+
+  // Accidental Page Exit Prevention & Browser Back Navigation
   useEffect(() => {
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (editingDraft) {
+      if (editingDraftRef.current) {
         e.preventDefault();
         e.returnValue = "";
       }
     };
 
-    const handlePopState = (e: PopStateEvent) => {
-      if (editingDraft) {
-        // Intercept back button when editing
-        window.history.pushState(null, "", window.location.pathname);
+    const handlePopState = () => {
+      if (ignoreNextPopStateRef.current) {
+        ignoreNextPopStateRef.current = false;
+        return;
+      }
+      if (activeTabRef.current === "editor" && editingDraftRef.current) {
+        try {
+          window.history.pushState({ app: "eduauto", tab: "editor" }, "", window.location.pathname);
+        } catch {}
         setShowExitConfirmation(true);
+        return;
+      }
+      if (navHistoryRef.current.length > 0) {
+        handleGoBack(true);
       }
     };
 
@@ -170,14 +388,16 @@ export default function App() {
 
     // Initial history state to enable popstate interception
     if (window.history.state === null) {
-      window.history.pushState({ app: "eduauto" }, "", window.location.pathname);
+      try {
+        window.history.pushState({ app: "eduauto", tab: activeTabRef.current }, "", window.location.pathname);
+      } catch {}
     }
 
     return () => {
       window.removeEventListener("beforeunload", handleBeforeUnload);
       window.removeEventListener("popstate", handlePopState);
     };
-  }, [editingDraft]);
+  }, []);
 
   const SUPER_ADMIN_EMAIL = "fredaraptoo@gmail.com";
 
@@ -471,6 +691,12 @@ export default function App() {
                     wpPostId: activeVersion.wpPostId,
                     featuredImageUrl: activeVersion.featuredImageUrl,
                     faqs: activeVersion.faqs,
+                    focusKeyword: activeVersion.focusKeyword || activeVersion.seoKeywords?.[0] || undefined,
+                    seoKeywords: activeVersion.seoKeywords || undefined,
+                    schemaType: resolveEffectiveSchemaType(activeVersion),
+                    indexNowKey: targetSite.indexNowKey || undefined,
+                    autoIndexNow: targetSite.autoIndexNow ?? Boolean(targetSite.indexNowKey),
+                    sitemapUrl: targetSite.sitemapUrl || undefined,
                     authorId,
                     socialMedia: currentSettings.socialMedia,
                     socialMediaSnippets: activeVersion.socialMediaSnippets,
@@ -643,8 +869,30 @@ export default function App() {
   };
 
   const handleEditDraft = (draft: ArticleDraft) => {
+    const currentTab = activeTabRef.current;
+    const currentTop = mainScrollRef.current?.scrollTop || 0;
+    const currentLeft = mainScrollRef.current?.scrollLeft || 0;
+
+    if (currentTab !== "editor") {
+      tabScrollPositionsRef.current[currentTab] = { top: currentTop, left: currentLeft };
+      returnTabRef.current = currentTab;
+      setReturnTab(currentTab);
+      navHistoryRef.current = [
+        ...navHistoryRef.current.slice(-29),
+        { tab: currentTab, scrollTop: currentTop, scrollLeft: currentLeft },
+      ];
+      setNavHistoryLength(navHistoryRef.current.length);
+    }
+
+    setLastOpenedDraftId(draft.id);
+    editingDraftRef.current = draft;
     setEditingDraft(draft);
+    try {
+      window.history.pushState({ app: "eduauto", tab: "editor", draftId: draft.id }, "", window.location.pathname);
+    } catch {}
+    activeTabRef.current = "editor";
     setActiveTab("editor");
+    restoreScrollPosition(0, 0);
   };
 
   if (!isAuthReady) {
@@ -705,15 +953,33 @@ export default function App() {
       
       {/* Mobile Header */}
       <div className="md:hidden bg-primary text-white p-4 flex justify-between items-center z-30 shadow-lg border-b border-white/5">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 bg-white/10 rounded-xl flex items-center justify-center backdrop-blur-sm border border-white/10">
-            <LayoutDashboard className="w-6 h-6 text-white" />
+        <div className="flex items-center gap-2.5 min-w-0">
+          {navHistoryLength > 0 && activeTab !== "editor" ? (
+            <button
+              type="button"
+              onClick={() => handleGoBack()}
+              title={`Back to ${TAB_LABELS[navHistoryRef.current[navHistoryRef.current.length - 1]?.tab || "dashboard"]}`}
+              className="w-9 h-9 bg-white/15 hover:bg-white/25 rounded-xl flex items-center justify-center backdrop-blur-sm border border-white/15 shrink-0 transition-colors"
+            >
+              <ChevronLeft className="w-5 h-5 text-white" />
+            </button>
+          ) : (
+            <div className="w-10 h-10 bg-white/10 rounded-xl flex items-center justify-center backdrop-blur-sm border border-white/10 shrink-0">
+              <LayoutDashboard className="w-6 h-6 text-white" />
+            </div>
+          )}
+          <div className="min-w-0">
+            <h1 className="text-lg font-black tracking-tight leading-tight truncate">
+              EduAuto
+            </h1>
+            {activeTab !== "dashboard" && (
+              <p className="text-[10px] font-bold text-white/70 uppercase tracking-wider truncate">
+                {TAB_LABELS[activeTab]}
+              </p>
+            )}
           </div>
-          <h1 className="text-lg font-black tracking-tight">
-            EduAuto
-          </h1>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <PWAInstallButton variant="header" />
           <ThemeSelector mode={themeMode} onChange={handleThemeChange} variant="compact" />
           <button onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)} className="p-2 hover:bg-white/10 rounded-xl transition-colors">
@@ -775,6 +1041,7 @@ export default function App() {
             { id: "personas", icon: UserIcon, label: "Personas" },
             { id: "team", icon: Users, label: "Team" },
             { id: "analytics", icon: BarChart3, label: "Analytics" },
+            { id: "seo-health", icon: ShieldCheck, label: "SEO & Site Health" },
             { id: "competitors", icon: Target, label: "Competitors" },
             { id: "activity", icon: History, label: "Activity" },
             { id: "usage", icon: Activity, label: "API Usage" },
@@ -783,7 +1050,7 @@ export default function App() {
           ].map((item) => (
             <button
               key={item.id}
-              onClick={() => { setActiveTab(item.id as any); setIsMobileMenuOpen(false); }}
+              onClick={() => { navigateToTab(item.id as AppTab); setIsMobileMenuOpen(false); }}
               title={item.label}
               className={`w-full flex items-center gap-3 px-4 py-2.5 rounded-xl transition-all group relative ${
                 activeTab === item.id 
@@ -801,6 +1068,11 @@ export default function App() {
               {item.id === "notes" && activeNotesJobsCount > 0 && (
                 <span className="px-1.5 py-0.5 rounded-full bg-emerald-400 text-slate-950 text-[10px] font-black tabular-nums">
                   {activeNotesJobsCount}
+                </span>
+              )}
+              {item.id === "resources" && uploadBatch.activeCount > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-sky-400 text-slate-950 text-[10px] font-black tabular-nums">
+                  {uploadBatch.overallPct}%
                 </span>
               )}
               {activeTab === item.id && (
@@ -842,8 +1114,33 @@ export default function App() {
       </aside>
 
       {/* Main Content */}
-      <div className="flex-1 overflow-auto relative bg-background">
-        {activeTab === "dashboard" && (
+      <div ref={mainScrollRef} className="flex-1 overflow-auto relative bg-background">
+        {uploadBatch.activeCount > 0 && activeTab !== "resources" && (
+          <div className="sticky top-0 z-20 bg-card/95 backdrop-blur border-b border-info/25 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-info shrink-0" />
+              <span className="font-bold text-foreground truncate">
+                Uploading {uploadBatch.completedCount + 1}/{uploadBatch.items.length} resource files ({uploadBatch.overallPct}%)
+              </span>
+              <span className="text-muted-foreground hidden sm:inline tabular-nums">
+                &bull; {formatBytes(uploadBatch.remainingBytes)} remaining
+                {uploadBatch.combinedSpeedBps > 0 ? ` · ${formatSpeed(uploadBatch.combinedSpeedBps)}` : ""}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => navigateToTab("resources")}
+              className="px-2.5 py-1 rounded-lg bg-info/15 text-info hover:bg-info/25 font-bold shrink-0"
+            >
+              View Progress
+            </button>
+          </div>
+        )}
+        {(() => {
+          const visibleBackgroundTab = activeTab === "editor" ? returnTab : activeTab;
+          return (
+            <div className={activeTab === "editor" ? "hidden" : "min-h-full"}>
+        {visibleBackgroundTab === "dashboard" && (
           <Dashboard
             drafts={drafts}
             setDrafts={setDrafts}
@@ -855,12 +1152,13 @@ export default function App() {
             sites={settings.sites}
             settings={settings}
             onSaveSettings={saveSettings}
+            lastEditedDraftId={lastOpenedDraftId}
           />
         )}
-        {activeTab === "calendar" && (
+        {visibleBackgroundTab === "calendar" && (
           <CalendarView drafts={drafts} onEdit={handleEditDraft} />
         )}
-        {activeTab === "settings" && (
+        {visibleBackgroundTab === "settings" && (
           <Settings
             settings={settings}
             onSave={saveSettings}
@@ -869,7 +1167,7 @@ export default function App() {
             onThemeChange={handleThemeChange}
           />
         )}
-        {activeTab === "competitors" && (
+        {visibleBackgroundTab === "competitors" && (
           <CompetitorGapAnalysis 
             siteUrl={settings.sites[0]?.wpUrl || ""} 
             sites={settings.sites}
@@ -878,12 +1176,12 @@ export default function App() {
             drafts={drafts}
             onSendToBulk={(payload) => {
               setPendingBulkPrefill(payload);
-              setActiveTab("bulk");
+              navigateToTab("bulk");
             }}
             onOpenDraft={handleEditDraft}
           />
         )}
-        {activeTab === "team" && (
+        {visibleBackgroundTab === "team" && (
           <TeamCollaboration 
             members={teamMembers.map(m => ({
               id: m.id,
@@ -963,7 +1261,7 @@ export default function App() {
             sites={settings.sites}
           />
         )}
-        {activeTab === "analytics" && (
+        {visibleBackgroundTab === "analytics" && (
           <PerformanceAnalytics 
             siteId={settings.sites[0]?.id || ""} 
             siteName={settings.sites[0]?.name}
@@ -972,18 +1270,50 @@ export default function App() {
             drafts={drafts}
             publishedCount={drafts.filter(d => d.status === "published").length}
             optimization={settings.apiOptimizationSettings}
+            onOpenDraft={handleEditDraft}
           />
         )}
-        {activeTab === "activity" && isSuperAdmin && (
+        {visibleBackgroundTab === "seo-health" && (
+          <SiteMaintenanceHub
+            settings={settings}
+            drafts={drafts}
+            isSuperAdmin={isSuperAdmin}
+            onOpenDraft={handleEditDraft}
+            onSendToBulk={(payload) => {
+              setPendingBulkPrefill(payload);
+              navigateToTab("bulk");
+            }}
+            onSaveDraft={async (draftToSave) => {
+              if (!user) return;
+              setDrafts((prev) => {
+                const exists = prev.some((d) => d.id === draftToSave.id);
+                const nextDrafts = exists
+                  ? prev.map((d) => (d.id === draftToSave.id ? draftToSave : d))
+                  : [...prev, draftToSave];
+                saveDraftsLocally(user.uid, nextDrafts);
+                return nextDrafts;
+              });
+              try {
+                await setDoc(
+                  doc(db, "drafts", draftToSave.id),
+                  sanitizeForFirestore({ ...draftToSave, userId: user.uid })
+                );
+              } catch (err) {
+                console.error("Failed to sync refreshed draft to Firestore", err);
+              }
+            }}
+          />
+        )}
+        {visibleBackgroundTab === "activity" && isSuperAdmin && (
           <ActivityLogView isSuperAdmin={isSuperAdmin} />
         )}
-        {activeTab === "usage" && isSuperAdmin && (
+        {visibleBackgroundTab === "usage" && isSuperAdmin && (
           <ApiUsageView isSuperAdmin={isSuperAdmin} />
         )}
-        {activeTab === "personas" && (
+        {visibleBackgroundTab === "personas" && (
           <PersonaManagement isSuperAdmin={isSuperAdmin} />
         )}
-        {activeTab === "bulk" && (
+        {visibleBackgroundTab === "bulk" && (
           <BulkGenerator 
             isSuperAdmin={isSuperAdmin} 
             personas={personas} 
@@ -997,7 +1327,7 @@ export default function App() {
             onOpenDraft={handleEditDraft}
           />
         )}
-        {activeTab === "notes" && (
+        {visibleBackgroundTab === "notes" && (
           <NotesToPosts
             isSuperAdmin={isSuperAdmin}
             optimization={settings.apiOptimizationSettings}
@@ -1008,10 +1338,10 @@ export default function App() {
             onOpenDraft={handleEditDraft}
           />
         )}
-        {activeTab === "branding" && (
+        {visibleBackgroundTab === "branding" && (
           <StandaloneBranding settings={settings} onSaveSettings={saveSettings} />
         )}
-        {activeTab === "resources" && (
+        {visibleBackgroundTab === "resources" && (
           <ResourceGenerator 
             settings={settings}
             drafts={drafts}
@@ -1020,10 +1350,31 @@ export default function App() {
               handleEditDraft(draft);
             }}
             onEdit={handleEditDraft}
+            lastEditedDraftId={lastOpenedDraftId}
           />
         )}
-        {activeTab === "help" && (
+        {visibleBackgroundTab === "help" && (
           <Help />
+        )}
+            </div>
+          );
+        })()}
+        {activeTab === "editor" && !editingDraft && (
+          <div className="p-8 max-w-xl mx-auto mt-10 bg-card border border-border rounded-3xl shadow-sm text-center space-y-4">
+            <PenTool className="w-10 h-10 text-primary mx-auto" />
+            <h2 className="text-xl font-bold text-foreground">No Draft Selected</h2>
+            <p className="text-sm text-muted-foreground">
+              Select a post from Dashboard, Resource Hub, Notes to Posts, or Bulk Generator to edit it.
+            </p>
+            <button
+              type="button"
+              onClick={() => handleCloseEditor()}
+              className="inline-flex items-center gap-2 px-5 py-2.5 bg-primary text-white rounded-xl text-sm font-bold hover:bg-primary-hover transition-colors"
+            >
+              <ChevronLeft className="w-4 h-4" />
+              Back to {TAB_LABELS[returnTab] || "Previous Page"}
+            </button>
+          </div>
         )}
         {activeTab === "editor" && editingDraft && (
           <ArticleEditor
@@ -1034,6 +1385,7 @@ export default function App() {
             isSuperAdmin={isSuperAdmin}
             allowedSiteIds={appUser?.allowedSiteIds || []}
             personas={personas}
+            backLabel={TAB_LABELS[returnTab] || "Back"}
             onSave={async (updated) => {
               if (!user) return;
               try {
@@ -1218,10 +1570,7 @@ export default function App() {
                 console.error("Failed to process draft save", error);
               }
             }}
-            onClose={() => {
-              setEditingDraft(null);
-              setActiveTab("dashboard");
-            }}
+            onClose={() => handleCloseEditor()}
           />
         )}
       </div>
@@ -1248,8 +1597,7 @@ export default function App() {
             <button
               onClick={() => {
                 setShowExitConfirmation(false);
-                setEditingDraft(null);
-                setActiveTab("dashboard");
+                handleCloseEditor();
               }}
               className="flex-1 px-6 py-3 bg-destructive hover:bg-destructive/90 text-white rounded-xl font-bold transition-all shadow-lg shadow-red-500/20"
             >

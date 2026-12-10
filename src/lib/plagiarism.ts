@@ -265,8 +265,24 @@ export async function runLiveContentAudit(
     allDrafts
   );
 
-  // 3. Live Google Search Grounding audit via Gemini
-  const excerptLimit = Math.max(2200, Math.min(4500, optimization.contextLimit || 3200));
+  // Short-lived 6h cache for identical body audits to avoid repeat Search Grounding calls
+  const auditCacheKey = `gemini_cache_liveAudit_${title.slice(0, 50)}_${cleanBody.length}_${cleanBody.slice(0, 120)}_${cleanBody.slice(-120)}`;
+  if (optimization.enableCaching !== false) {
+    try {
+      const rawCached = localStorage.getItem(auditCacheKey);
+      if (rawCached) {
+        const parsedCache = JSON.parse(rawCached);
+        if (parsedCache?.timestamp && Date.now() - parsedCache.timestamp < 6 * 60 * 60 * 1000 && parsedCache?.data) {
+          return parsedCache.data;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  // 3. Live Google Search Grounding audit via Gemini (Flash-Lite / free daily tier first)
+  const excerptLimit = Math.max(1200, Math.min(3000, optimization.contextLimit || 2200));
   const targetKeywordsText =
     seoKeywords.length > 0 ? seoKeywords.slice(0, 6).join(", ") : "(none specified)";
 
@@ -275,41 +291,34 @@ export async function runLiveContentAudit(
       ? excerpts.map((s, idx) => `${idx + 1}. "${s}"`).join("\n")
       : `"${cleanBody.slice(0, 220)}"`;
 
-  const prompt = `Use Google Search to perform a live web originality, SERP SEO, and AI Search (AIO) audit on this article.
+  const prompt = `Use Google Search to perform a concise live web originality, SERP SEO, and AI Search (AIO) audit on this article.
 
 Article Title: ${title || "Untitled Article"}
 Target Keywords: ${targetKeywordsText}
 
-Key Excerpts to Search Against Live Web Pages:
+Key Excerpts to Search:
 ${excerptsBlock}
 
 Article Body Sample:
 ${cleanBody.slice(0, excerptLimit)}
 
-Tasks using live Google Search results:
-1. Search Google for the topic/title and the key excerpts above to see whether verbatim or near-verbatim phrasing already exists on public websites (note: Kenyan education portals sharing official KNEC/TSC dates or syllabus terms are expected facts, only flag substantial copied sentence structures as web overlap).
-2. Compare this article's depth, headings, tables, official details, and FAQ coverage against top-ranking Google results for this topic.
-3. Evaluate how well AI Overviews / AI Search engines can extract direct, authoritative answers from this draft.
-
-Return ONLY valid raw JSON (no markdown code fences, no extra prose) with these exact keys:
+Return ONLY valid raw JSON (no markdown code fences) with these exact keys:
 {
-  "webOverlapPct": <number 0-100, estimated % of prose matching existing web pages verbatim or near-verbatim>,
-  "uniquenessScore": <number 0-100, higher = more original relative to live web results>,
-  "webSeoScore": <number 0-100, competitiveness vs top-ranking SERP pages>,
-  "webAiSearchScore": <number 0-100, readiness to be cited in Google AI Overviews>,
-  "aiHumanScore": <number 0-100, natural human flow & readability>,
-  "matchedPhrases": [<up to 4 short phrases found closely matching live web pages, or empty array []>],
-  "competitorGaps": [<up to 4 specific subtopics, tables, dates, or FAQs that top SERP competitors cover which would strengthen this post>],
-  "report": "<2 to 3 concise, actionable sentences comparing originality and SERP competitiveness against live web results>"
+  "webOverlapPct": <number 0-100>,
+  "uniquenessScore": <number 0-100>,
+  "webSeoScore": <number 0-100>,
+  "webAiSearchScore": <number 0-100>,
+  "aiHumanScore": <number 0-100>,
+  "matchedPhrases": [<up to 4 short phrases closely matching live web pages, or []>],
+  "competitorGaps": [<up to 4 missing subtopics/tables/FAQs vs top SERP results>],
+  "report": "<2 concise actionable sentences>"
 }`;
-
-  const model = "gemini-4-hydrogen";
 
   const response = await withRetry(() =>
     callGeminiApi(
       {
-        model,
         contents: prompt,
+        taskType: "audit",
         // IMPORTANT: Do NOT set responseSchema or responseMimeType when using tools: [{ googleSearch: {} }]
         config: {
           tools: [{ googleSearch: {} }],
@@ -419,7 +428,7 @@ Return ONLY valid raw JSON (no markdown code fences, no extra prose) with these 
     internalMatches,
   };
 
-  return {
+  const auditResult: ContentAnalysisCheckResult = {
     uniquenessScore: finalUniqueness,
     seoScore: blendedSeoScore,
     aiSearchScore,
@@ -428,6 +437,16 @@ Return ONLY valid raw JSON (no markdown code fences, no extra prose) with these 
     report,
     liveAudit,
   };
+
+  if (optimization.enableCaching !== false) {
+    try {
+      localStorage.setItem(auditCacheKey, JSON.stringify({ data: auditResult, timestamp: Date.now() }));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  return auditResult;
 }
 
 export async function checkPlagiarism(

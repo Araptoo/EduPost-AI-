@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Users, Plus, X, Globe, Check, Edit2, Trash2, AlertCircle, CheckCircle2, Shield } from "lucide-react";
 import { TeamMember, WPSite } from "../types";
 import { useSecurityPin } from "../context/SecurityPinContext";
+import { formatWpSiteOptionLabel } from "../lib/editorialConfig";
 
 type ActionResult = { ok: boolean; message?: string } | void;
 
@@ -269,7 +270,7 @@ export default function TeamCollaboration({
                         }`}
                       >
                         {isSelected && <Check className="w-3 h-3" />}
-                        {site.name}
+                        {formatWpSiteOptionLabel(site, sites)}
                       </button>
                     );
                   })}

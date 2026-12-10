@@ -1,5 +1,18 @@
-import { ApiOptimizationSettings, AiType as Type, ArticleGenerationOptions, FaqItem } from "../types";
+import {
+  ApiOptimizationSettings,
+  AiType as Type,
+  ArticleGenerationOptions,
+  FaqItem,
+  PublishedCatalogEntry,
+  RelatedLinksOrganizationStyle,
+} from "../types";
 import { unifiedAiCall, logApiUsage, withRetry, checkBudget } from "./ai";
+import {
+  AiTaskType,
+  DEFAULT_API_OPTIMIZATION_SETTINGS,
+  mergeOptimizationSettings,
+  stripHtmlForPrompt,
+} from "./aiOptimization";
 import { DEFAULT_GENERATION_OPTIONS, getPurposeLabel } from "./articlePresets";
 import {
   EDITORIAL_RESPONSE_SCHEMA,
@@ -14,26 +27,113 @@ import {
   appendPublisherFooterToMarkdown,
   resolvePublisherById,
 } from "./publishers";
+import {
+  buildOrganizedRelatedLinksHtml,
+  replaceOrInjectRelatedLinksHtml,
+} from "./publishedCatalog";
 
 export { logApiUsage, withRetry, checkBudget };
 
-// Optimization 1: Local Caching
-const getCacheKey = (fnName: string, params: any) => `gemini_cache_${fnName}_${JSON.stringify(params)}`;
+// Optimization 1: Bounded 24h Local Caching with LRU Eviction
+const CACHE_PREFIX = "gemini_cache_";
+const MAX_CACHE_ENTRIES = 60;
+const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
-function getCachedResponse(key: string) {
-  const cached = localStorage.getItem(key);
-  if (cached) {
-    const { data, timestamp } = JSON.parse(cached);
-    // Cache valid for 24 hours
-    if (Date.now() - timestamp < 24 * 60 * 60 * 1000) {
-      return data;
+function hashCachePayload(input: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
+const getCacheKey = (fnName: string, params: any) => {
+  const serialized = JSON.stringify(params ?? "");
+  return `${CACHE_PREFIX}${fnName}_${hashCachePayload(serialized)}`;
+};
+
+function pruneCacheIfNeeded() {
+  try {
+    const entries: { key: string; timestamp: number }[] = [];
+    const now = Date.now();
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith(CACHE_PREFIX)) continue;
+      try {
+        const parsed = JSON.parse(localStorage.getItem(key) || "{}");
+        const ts = Number(parsed?.timestamp || 0);
+        if (!ts || now - ts >= CACHE_TTL_MS) {
+          localStorage.removeItem(key);
+        } else {
+          entries.push({ key, timestamp: ts });
+        }
+      } catch {
+        localStorage.removeItem(key);
+      }
     }
+    if (entries.length >= MAX_CACHE_ENTRIES) {
+      entries.sort((a, b) => a.timestamp - b.timestamp);
+      const removeCount = entries.length - MAX_CACHE_ENTRIES + 5;
+      for (let i = 0; i < removeCount && i < entries.length; i++) {
+        localStorage.removeItem(entries[i].key);
+      }
+    }
+  } catch {
+    // Ignore localStorage unavailability
+  }
+}
+
+function getCachedResponse<T = any>(key: string): T | null {
+  try {
+    const cached = localStorage.getItem(key);
+    if (!cached) return null;
+    const { data, timestamp } = JSON.parse(cached);
+    if (Date.now() - Number(timestamp || 0) < CACHE_TTL_MS) {
+      return data as T;
+    }
+    localStorage.removeItem(key);
+  } catch {
+    // Ignore corrupt cache entries
   }
   return null;
 }
 
 function setCachedResponse(key: string, data: any) {
-  localStorage.setItem(key, JSON.stringify({ data, timestamp: Date.now() }));
+  try {
+    pruneCacheIfNeeded();
+    localStorage.setItem(key, JSON.stringify({ data, timestamp: Date.now() }));
+  } catch {
+    // On QuotaExceededError, clear old cache entries once and retry
+    try {
+      const keys: string[] = [];
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i);
+        if (k?.startsWith(CACHE_PREFIX)) keys.push(k);
+      }
+      keys.slice(0, Math.ceil(keys.length / 2)).forEach((k) => localStorage.removeItem(k));
+      localStorage.setItem(key, JSON.stringify({ data, timestamp: Date.now() }));
+    } catch {
+      // Skip cache write silently
+    }
+  }
+}
+
+async function withCache<T>(
+  enableCaching: boolean | undefined,
+  fnName: string,
+  cachePayload: any,
+  compute: () => Promise<T>
+): Promise<T> {
+  if (enableCaching !== false) {
+    const key = getCacheKey(fnName, cachePayload);
+    const hit = getCachedResponse<T>(key);
+    if (hit !== null) return hit;
+    const result = await compute();
+    setCachedResponse(key, result);
+    return result;
+  }
+  return compute();
 }
 
 export function safeParseJson<T = any>(rawText: string | undefined | null, context = "AI response"): T {
@@ -42,7 +142,6 @@ export function safeParseJson<T = any>(rawText: string | undefined | null, conte
   }
 
   let cleaned = rawText.trim();
-  // Strip wrapping markdown code fences (```json ... ``` or ``` ... ```)
   cleaned = cleaned
     .replace(/^```(?:json)?\s*[\r\n]*/i, "")
     .replace(/[\r\n]*```\s*$/i, "")
@@ -51,7 +150,6 @@ export function safeParseJson<T = any>(rawText: string | undefined | null, conte
   try {
     return JSON.parse(cleaned) as T;
   } catch {
-    // Attempt to extract the outermost JSON object or array if surrounded by extra text
     const firstBracket = cleaned.indexOf("[");
     const firstBrace = cleaned.indexOf("{");
     let start = -1;
@@ -69,7 +167,7 @@ export function safeParseJson<T = any>(rawText: string | undefined | null, conte
       try {
         return JSON.parse(cleaned.slice(start, end + 1)) as T;
       } catch {
-        // Fall through to descriptive error below
+        // Fall through
       }
     }
 
@@ -77,16 +175,26 @@ export function safeParseJson<T = any>(rawText: string | undefined | null, conte
   }
 }
 
-export async function callGeminiApi(params: any, optimization?: ApiOptimizationSettings): Promise<{ text: string; usage: any; candidates?: any[]; groundingMetadata?: any }> {
-  // Map Gemini specific params to unified params if necessary
-  // For backward compatibility, we ensure optimization is passed
-  const opt = optimization || { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 };
-  
+export async function callGeminiApi(
+  params: {
+    contents: any;
+    model?: string;
+    config?: any;
+    generationConfig?: any;
+    taskType?: AiTaskType;
+    targetWordCount?: number;
+  },
+  optimization?: ApiOptimizationSettings
+): Promise<{ text: string; usage: any; candidates?: any[]; groundingMetadata?: any }> {
+  const opt = mergeOptimizationSettings(optimization || DEFAULT_API_OPTIMIZATION_SETTINGS);
+
   const result = await unifiedAiCall({
     contents: params.contents,
     model: params.model,
     config: params.generationConfig || params.config,
-    optimization: opt
+    optimization: opt,
+    taskType: params.taskType || "utility",
+    targetWordCount: params.targetWordCount,
   });
 
   return {
@@ -96,15 +204,7 @@ export async function callGeminiApi(params: any, optimization?: ApiOptimizationS
   };
 }
 
-const DEFAULT_OPT: ApiOptimizationSettings = {
-  level: "balanced",
-  dailyTokenBudget: 0,
-  autoFlashForUtilities: true,
-  enableCaching: true,
-  maxArticleTokens: 4000,
-  maxUtilityTokens: 500,
-  contextLimit: 2500,
-};
+const DEFAULT_OPT: ApiOptimizationSettings = DEFAULT_API_OPTIMIZATION_SETTINGS;
 
 function resolveArticleOptions(options?: Partial<ArticleGenerationOptions>): ArticleGenerationOptions {
   return {
@@ -120,28 +220,39 @@ async function conductEvergreenResearch(
   targetWordCount: number,
   optimization: ApiOptimizationSettings
 ): Promise<string> {
+  const opt = mergeOptimizationSettings(optimization);
+  if (opt.level === "cost") return "";
   try {
-    const cleanSubject = (subject || "").trim().slice(0, 600);
+    const cleanSubject = (subject || "").trim().slice(0, 450);
     if (!cleanSubject) return "";
-    const researchPrompt = `Research and compile verified, factual source notes (RAW_FACTS) for a Kenyan education ${purposeLabel} targeting ~${targetWordCount} words on: "${cleanSubject}".
 
+    return await withCache(
+      opt.enableCaching,
+      "conductEvergreenResearch_v1",
+      { cleanSubject, purposeLabel, targetWordCount },
+      async () => {
+        const researchPrompt = `Research and compile concise verified factual source notes (RAW_FACTS) for a Kenyan education ${purposeLabel} (~${targetWordCount}w) on: "${cleanSubject}".
 Include ONLY verifiable details found via search:
-1. Official announcing body/agencies (e.g., Teachers Service Commission (TSC), KNEC, Ministry of Education, KICD, KUCCPS, HELB).
-2. Exact dates, deadlines, KES fee/salary figures, T-Scale grades, USSD/SMS codes, Paybills, circular numbers, and official portal URLs where verified.
-3. Eligibility requirements, step-by-step application procedures, or structured comparison points.
-4. 3 to 5 common factual questions readers ask and verified answers.
+1. Official agency (TSC, KNEC, Ministry of Education, KICD, KUCCPS, HELB).
+2. Verified dates, deadlines, KES figures, T-Scale grades, USSD/SMS/Paybill codes, circular numbers, official URLs.
+3. Eligibility, step-by-step procedures, and 3 common factual FAQs.
+Format concisely as bulleted notes. Never invent unverified dates or URLs.`;
 
-Format cleanly as bulleted factual notes. Do not invent unverified dates or URLs.`;
-
-    const res = await callGeminiApi({
-      contents: researchPrompt,
-      config: {
-        tools: [{ googleSearch: {} }],
-      },
-    }, optimization);
-    return (res.text || "").trim().slice(0, 6500);
+        const res = await callGeminiApi(
+          {
+            contents: researchPrompt,
+            taskType: "research",
+            config: {
+              tools: [{ googleSearch: {} }],
+            },
+          },
+          opt
+        );
+        return (res.text || "").trim().slice(0, 5000);
+      }
+    );
   } catch (err) {
-    console.warn("Search-grounded RAW_FACTS pre-pass skipped/failed:", err);
+    console.warn("Search-grounded RAW_FACTS pre-pass skipped:", err);
     return "";
   }
 }
@@ -237,19 +348,18 @@ export async function generateEducationArticle(
   optimization: ApiOptimizationSettings = DEFAULT_OPT,
   options?: Partial<ArticleGenerationOptions>
 ) {
+  const opt = mergeOptimizationSettings(optimization);
   const opts = resolveArticleOptions(options);
   const postType = mapPurposeToEditorialPostType(opts.purpose, opts.targetWordCount);
   const siteName = opts.siteName || "Teacher.co.ke";
   const targetKeyword = (opts.targetKeyword || topic || "Kenyan education updates").trim();
   const providedRawFacts = (opts.rawFacts || "").trim();
-
   const publisher = resolvePublisherById(opts.publisherId);
 
-  // Optimization 1: Caching (keyed by length, purpose, siteName, targetKeyword, rawFacts, publisherId)
-  const cacheKey = getCacheKey("generateEducationArticle_v3", {
+  const cachePayload = {
     topic,
     personaInstructions,
-    level: optimization.level,
+    level: opt.level,
     purpose: opts.purpose,
     targetWordCount: opts.targetWordCount,
     evergreenResearch: opts.evergreenResearch,
@@ -258,317 +368,414 @@ export async function generateEducationArticle(
     providedRawFacts,
     strictRawFacts: opts.strictRawFacts,
     publisherId: publisher.id,
-  });
-  if (optimization.enableCaching) {
-    const cached = getCachedResponse(cacheKey);
-    if (cached) return cached;
-  }
-
-  let rawFactsPayload = providedRawFacts;
-  if (!rawFactsPayload && !opts.strictRawFacts) {
-    const researched = await conductEvergreenResearch(
-      topic || targetKeyword || "Trending Kenyan education policies (TSC, CBC, KNEC)",
-      getPurposeLabel(opts.purpose),
-      opts.targetWordCount,
-      optimization
-    );
-    rawFactsPayload = researched || (topic ? `- Editorial Topic: ${topic.trim()}\n- Target Keyword: ${targetKeyword}\n- Note: Mark any unverified specific dates, circular numbers, fees, or URLs as [Verify latest official circular].` : "");
-  } else if (providedRawFacts && opts.evergreenResearch && topic) {
-    const researched = await conductEvergreenResearch(
-      `${topic} (${providedRawFacts.slice(0, 200)})`,
-      getPurposeLabel(opts.purpose),
-      opts.targetWordCount,
-      optimization
-    );
-    if (researched) {
-      rawFactsPayload = `${providedRawFacts}\n\nADDITIONAL VERIFIED SEARCH NOTES:\n${researched}`;
-    }
-  }
-
-  const userPrompt = buildEditorialUserPrompt({
-    siteName,
-    postType,
-    targetKeyword,
-    currentDate: formatCurrentDateKenyan(),
-    rawFacts: rawFactsPayload,
-    targetWordCount: opts.targetWordCount,
-    personaInstructions,
-    publisherName: publisher.display_name,
-    publisherExpertise: publisher.expertise_summary,
-  });
-
-  const response = await callGeminiApi({
-    contents: userPrompt,
-    config: {
-      systemInstruction: EDITORIAL_SYSTEM_INSTRUCTION,
-      ...(!opts.strictRawFacts && !opts.evergreenResearch && optimization.enableSearchGrounding ? { tools: [{ googleSearch: {} }] } : {}),
-      responseMimeType: "application/json",
-      responseSchema: EDITORIAL_RESPONSE_SCHEMA,
-    },
-  }, optimization);
-
-  const text = response.text;
-  if (!text) throw new Error("No content generated");
-  const parsed = safeParseJson(text, "Failed to parse article data");
-  const result = normalizeEditorialArticleResult(parsed, opts, topic || targetKeyword);
-  
-  if (optimization.enableCaching) {
-    setCachedResponse(cacheKey, result);
-  }
-  
-  return result;
-}
-
-export async function generateArticleVariation(originalArticle: { title: string; content: string }, brandVoice?: string, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
-  // Optimization 6: Context Truncation
-  const truncatedContent = originalArticle.content.substring(0, optimization.contextLimit);
-
-  const prompt = `Rewrite article V2. Voice: ${brandVoice || "neutral"}. Original: ${originalArticle.title} - ${truncatedContent}`;
-
-  const response = await callGeminiApi({
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          title: { type: Type.STRING },
-          content: { type: Type.STRING, description: "HTML content with natural flow. Do NOT wrap in <html> or <body> tags. Only use inner tags like <h2>, <p>, <ul>, etc." },
-          excerpt: { type: Type.STRING },
-          seoKeywords: { type: Type.ARRAY, items: { type: Type.STRING } },
-          tags: { type: Type.ARRAY, items: { type: Type.STRING } },
-          categories: { type: Type.ARRAY, items: { type: Type.STRING } },
-          scores: {
-            type: Type.OBJECT,
-            description: "Content quality scores from 0 to 100 where higher is better.",
-            properties: {
-              seo: { type: Type.NUMBER, description: "SEO score from 0 to 100." },
-              plagiarism: {
-                type: Type.NUMBER,
-                description: "Uniqueness/originality % from 0 to 100 (95-100 = highly unique). Never return 0 for original text.",
-              },
-              aiSearch: { type: Type.NUMBER, description: "AI Search readiness score from 0 to 100." },
-            },
-            required: ["seo", "plagiarism", "aiSearch"],
-          },
-        },
-        required: ["title", "content", "excerpt", "seoKeywords", "tags", "categories", "scores"],
-      },
-    },
-  }, optimization);
-
-  const text = response.text;
-  if (!text) throw new Error("No variation generated");
-  const parsed = safeParseJson(text, "Failed to parse article variation data");
-  return {
-    ...parsed,
-    scores: normalizeContentScores(parsed?.scores),
   };
-}
 
-export async function generateInternalLinkSuggestions(article: { title: string; content: string }, allArticles: { title: string; url: string }[], optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
-  const truncatedContent = article.content.substring(0, optimization.contextLimit);
+  return withCache(opt.enableCaching, "generateEducationArticle_v4", cachePayload, async () => {
+    let rawFactsPayload = providedRawFacts;
+    // Only invoke separate research pre-pass when evergreenResearch is explicitly requested
+    if (opts.evergreenResearch && !opts.strictRawFacts && opt.level !== "cost") {
+      const subject = providedRawFacts
+        ? `${topic || targetKeyword} (${providedRawFacts.slice(0, 180)})`
+        : topic || targetKeyword || "Trending Kenyan education policies (TSC, CBC, KNEC)";
+      const researched = await conductEvergreenResearch(
+        subject,
+        getPurposeLabel(opts.purpose),
+        opts.targetWordCount,
+        opt
+      );
+      if (researched) {
+        rawFactsPayload = providedRawFacts
+          ? `${providedRawFacts}\n\nADDITIONAL VERIFIED SEARCH NOTES:\n${researched}`
+          : researched;
+      }
+    }
 
-  const prompt = `Suggest internal links for:
-  Title: ${article.title}
-  Content: ${truncatedContent}
-  
-  Available:
-  ${allArticles.slice(0, 50).map(a => `- ${a.title}: ${a.url}`).join("\n")}
-  
-  Suggest 3 relevant links. Provide: exact text to link, URL, and reason.`;
+    if (!rawFactsPayload && topic) {
+      rawFactsPayload = `- Editorial Topic: ${topic.trim()}\n- Target Keyword: ${targetKeyword}\n- Note: Mark any unverified specific dates, circular numbers, fees, or URLs as [Verify latest official circular].`;
+    }
 
-  const response = await callGeminiApi({
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.ARRAY,
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            text: { type: Type.STRING, description: "The exact text from the article to be linked" },
-            url: { type: Type.STRING, description: "The URL to link to" },
-            reason: { type: Type.STRING, description: "Why this link is relevant" }
-          },
-          required: ["text", "url", "reason"],
+    const userPrompt = buildEditorialUserPrompt({
+      siteName,
+      postType,
+      targetKeyword,
+      currentDate: formatCurrentDateKenyan(),
+      rawFacts: rawFactsPayload,
+      targetWordCount: opts.targetWordCount,
+      personaInstructions,
+      publisherName: publisher.display_name,
+      publisherExpertise: publisher.expertise_summary,
+    });
+
+    const response = await callGeminiApi(
+      {
+        contents: userPrompt,
+        taskType: opts.targetWordCount <= 750 ? "article_short" : "article_long",
+        targetWordCount: opts.targetWordCount,
+        config: {
+          systemInstruction: EDITORIAL_SYSTEM_INSTRUCTION,
+          ...(!opts.strictRawFacts && !opts.evergreenResearch && opt.enableSearchGrounding ? { tools: [{ googleSearch: {} }] } : {}),
+          responseMimeType: "application/json",
+          responseSchema: EDITORIAL_RESPONSE_SCHEMA,
         },
       },
-    },
-  }, optimization);
+      opt
+    );
 
-  const text = response.text;
-  if (!text) throw new Error("No internal links generated");
-  return safeParseJson(text, "Internal link suggestions");
+    const text = response.text;
+    if (!text) throw new Error("No content generated");
+    const parsed = safeParseJson(text, "Failed to parse article data");
+    return normalizeEditorialArticleResult(parsed, opts, topic || targetKeyword);
+  });
+}
+
+export async function generateArticleVariation(
+  originalArticle: { title: string; content: string },
+  brandVoice?: string,
+  optimization: ApiOptimizationSettings = DEFAULT_OPT
+) {
+  const opt = mergeOptimizationSettings(optimization);
+  const cleanSnippet = stripHtmlForPrompt(originalArticle.content, Math.max(1200, opt.contextLimit * 2));
+
+  return withCache(
+    opt.enableCaching,
+    "generateArticleVariation_v2",
+    { title: originalArticle.title, cleanSnippet: cleanSnippet.slice(0, 600), brandVoice, level: opt.level },
+    async () => {
+      const prompt = `Rewrite article V2 preserving verified facts cleanly. Voice: ${brandVoice || "neutral"}. Title: ${originalArticle.title}\nSource text: ${cleanSnippet}`;
+
+      const response = await callGeminiApi(
+        {
+          contents: prompt,
+          taskType: "article_long",
+          targetWordCount: 1200,
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                title: { type: Type.STRING },
+                content: { type: Type.STRING, description: "HTML content with natural flow. Only inner tags like <h2>, <p>, <ul>." },
+                excerpt: { type: Type.STRING },
+                seoKeywords: { type: Type.ARRAY, items: { type: Type.STRING } },
+                tags: { type: Type.ARRAY, items: { type: Type.STRING } },
+                categories: { type: Type.ARRAY, items: { type: Type.STRING } },
+                scores: {
+                  type: Type.OBJECT,
+                  properties: {
+                    seo: { type: Type.NUMBER },
+                    plagiarism: { type: Type.NUMBER },
+                    aiSearch: { type: Type.NUMBER },
+                  },
+                  required: ["seo", "plagiarism", "aiSearch"],
+                },
+              },
+              required: ["title", "content", "excerpt", "seoKeywords", "tags", "categories", "scores"],
+            },
+          },
+        },
+        opt
+      );
+
+      const text = response.text;
+      if (!text) throw new Error("No variation generated");
+      const parsed = safeParseJson(text, "Failed to parse article variation data");
+      return {
+        ...parsed,
+        scores: normalizeContentScores(parsed?.scores),
+      };
+    }
+  );
+}
+
+export async function generateInternalLinkSuggestions(
+  article: { title: string; content: string },
+  allArticles: { title: string; url: string }[],
+  optimization: ApiOptimizationSettings = DEFAULT_OPT
+) {
+  const opt = mergeOptimizationSettings(optimization);
+  const cleanSnippet = stripHtmlForPrompt(article.content, opt.contextLimit);
+  const candidates = allArticles.slice(0, 35);
+
+  return withCache(
+    opt.enableCaching,
+    "generateInternalLinkSuggestions_v2",
+    { title: article.title, cleanSnippet: cleanSnippet.slice(0, 500), candidatesCount: candidates.length },
+    async () => {
+      const prompt = `Suggest 3 relevant internal links for:
+Title: ${article.title}
+Content: ${cleanSnippet}
+
+Available:
+${candidates.map((a) => `- ${a.title}: ${a.url}`).join("\n")}
+
+Return exact anchor phrase from content, URL, and short reason.`;
+
+      const response = await callGeminiApi(
+        {
+          contents: prompt,
+          taskType: "utility",
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  text: { type: Type.STRING },
+                  url: { type: Type.STRING },
+                  reason: { type: Type.STRING },
+                },
+                required: ["text", "url", "reason"],
+              },
+            },
+          },
+        },
+        opt
+      );
+
+      const text = response.text;
+      if (!text) throw new Error("No internal links generated");
+      return safeParseJson(text, "Internal link suggestions");
+    }
+  );
+}
+
+function localHeuristicInterlinks(
+  title: string,
+  allArticles: { id: string; title: string; type: string }[]
+): { ids: string[]; topScore: number } {
+  const currentWords = title
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, "")
+    .split(/\s+/)
+    .filter((w) => w.length > 3);
+
+  const scored = allArticles.map((art) => {
+    const artWords = art.title
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, "")
+      .split(/\s+/)
+      .filter((w) => w.length > 3);
+
+    const intersection = artWords.filter((w) => currentWords.includes(w));
+    let score = intersection.length;
+    if (
+      art.title.toLowerCase().includes(title.toLowerCase()) ||
+      title.toLowerCase().includes(art.title.toLowerCase())
+    ) {
+      score += 5;
+    }
+    return { id: art.id, score };
+  });
+
+  const sorted = scored.sort((a, b) => b.score - a.score).slice(0, 3).filter((x) => x.score > 0);
+  return {
+    ids: sorted.map((x) => x.id),
+    topScore: sorted[0]?.score || 0,
+  };
 }
 
 export async function generateAutomaticInterlinkSuggestions(
   article: { title: string; content: string },
   allArticles: { id: string; title: string; type: string }[],
-  optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }
+  optimization: ApiOptimizationSettings = DEFAULT_OPT
 ): Promise<string[]> {
   if (!allArticles || allArticles.length === 0) return [];
+  const opt = mergeOptimizationSettings(optimization);
+  const heuristic = localHeuristicInterlinks(article.title, allArticles);
 
-  const truncatedContent = article.content.substring(0, optimization.contextLimit || 2000);
-  
-  // Format articles list for Gemini - up to 40 most relevant ones
-  const articlesList = allArticles.slice(0, 40).map(a => `- ID: ${a.id} | Title: "${a.title}" | Type: ${a.type}`).join("\n");
+  // Use zero-token deterministic matching whenever cost-saving or strong local matches exist
+  if (opt.level === "cost" || (opt.conserveCredits && heuristic.ids.length >= 2 && heuristic.topScore >= 2)) {
+    return heuristic.ids;
+  }
 
-  const prompt = `You are an expert SEO optimizer. Your task is to analyze the current article's titles and content context and select 2 to 3 most relevant internal links (interlinks) from the list of available items.
-
-Current Article Info:
-Title: "${article.title}"
-Content snippet: "${truncatedContent.substring(0, 1000)}"
-
-Available Posts & Resource Pages (Pick top 2-3 most relevant ones):
-${articlesList}
-
-Provide your recommendation as a JSON array containing ONLY the selected IDs. Do not include markdown code block, explanation, or any other keys. 
-Example Output:
-["draft_id_123", "draft_id_456"]`;
+  const cleanSnippet = stripHtmlForPrompt(article.content, 800);
+  const articlesList = allArticles
+    .slice(0, 30)
+    .map((a) => `- ${a.id}: "${a.title}"`)
+    .join("\n");
 
   try {
-    const response = await callGeminiApi({
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.STRING,
-            description: "An ID of the selected article"
-          }
+    return await withCache(
+      opt.enableCaching,
+      "autoInterlinks_v2",
+      { title: article.title, count: allArticles.length },
+      async () => {
+        const prompt = `Pick 2-3 most relevant internal link IDs for "${article.title}" (${cleanSnippet.slice(0, 500)}):
+${articlesList}`;
+
+        const response = await callGeminiApi(
+          {
+            contents: prompt,
+            taskType: "utility",
+            config: {
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+            },
+          },
+          opt
+        );
+
+        const text = response.text;
+        if (!text) return heuristic.ids;
+
+        const ids = safeParseJson<string[]>(text, "Automated interlinking");
+        if (Array.isArray(ids)) {
+          const valid = ids.filter((id) => typeof id === "string" && allArticles.some((a) => a.id === id));
+          return valid.length > 0 ? valid : heuristic.ids;
         }
+        return heuristic.ids;
       }
-    }, optimization);
-
-    const text = response.text;
-    if (!text) return [];
-
-    const ids = safeParseJson<string[]>(text, "Automated interlinking");
-    if (Array.isArray(ids)) {
-      return ids.filter(id => typeof id === "string" && allArticles.some(a => a.id === id));
-    }
-    return [];
+    );
   } catch (error) {
-    console.warn("AI automated interlinking suggestion failed, falling back to local term heuristic:", error);
-    
-    // Heuristic fallback: Score items by common significant words in title
-    const currentWords = article.title.toLowerCase()
-      .replace(/[^a-z0-9\s]/g, "")
-      .split(/\s+/)
-      .filter(w => w.length > 3);
-
-    const scored = allArticles.map(art => {
-      const artWords = art.title.toLowerCase()
-        .replace(/[^a-z0-9\s]/g, "")
-        .split(/\s+/)
-        .filter(w => w.length > 3);
-      
-      const intersection = artWords.filter(w => currentWords.includes(w));
-      let score = intersection.length;
-      
-      // Bonus content/type relevance
-      if (art.title.toLowerCase().includes(article.title.toLowerCase()) || article.title.toLowerCase().includes(art.title.toLowerCase())) {
-        score += 5;
-      }
-      
-      return { id: art.id, score };
-    });
-
-    return scored
-      .sort((a, b) => b.score - a.score)
-      .slice(0, 3)
-      .filter(x => x.score > 0)
-      .map(x => x.id);
+    console.warn("AI automated interlinking failed, using local heuristic:", error);
+    return heuristic.ids;
   }
 }
 
-export async function checkContentRefresh(article: { title: string; content: string }, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
-  const prompt = `Analyze if this article needs a refresh based on recent trends:
-  Title: ${article.title}
-  Content: ${article.content.substring(0, optimization.contextLimit)}
-  
-  Suggest updates if necessary.`;
+export async function checkContentRefresh(
+  article: { title: string; content: string },
+  optimization: ApiOptimizationSettings = DEFAULT_OPT
+) {
+  const opt = mergeOptimizationSettings(optimization);
+  const cleanSnippet = stripHtmlForPrompt(article.content, opt.contextLimit);
 
-  const response = await callGeminiApi({
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          needsRefresh: { type: Type.BOOLEAN },
-          suggestions: { type: Type.STRING },
-        },
-        required: ["needsRefresh", "suggestions"],
-      },
-    },
-  }, optimization);
+  return withCache(
+    opt.enableCaching,
+    "checkContentRefresh_v2",
+    { title: article.title, cleanSnippet: cleanSnippet.slice(0, 500) },
+    async () => {
+      const prompt = `Analyze if this Kenyan education article needs a refresh:
+Title: ${article.title}
+Content: ${cleanSnippet}`;
 
-  const text = response.text;
-  if (!text) throw new Error("No refresh analysis generated");
-  return safeParseJson(text, "Content refresh analysis");
-}
-
-export async function tweakSEOTitle(title: string, content: string, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
-  const prompt = `Suggest 5 concise, high-CTR SEO titles for: ${title}. Content: ${content.substring(0, optimization.contextLimit)}`;
-
-  const response = await callGeminiApi({
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.ARRAY,
-        items: { type: Type.STRING },
-      },
-    },
-  }, optimization);
-
-  const text = response.text;
-  if (!text) throw new Error("No SEO titles generated");
-  return safeParseJson(text, "SEO title suggestions");
-}
-
-export async function generateContentRepurposing(article: { title: string; content: string }, platform: string, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
-  const prompt = `Repurpose this article for ${platform}:
-  Title: ${article.title}
-  Content: ${article.content.substring(0, optimization.contextLimit)}
-  
-  Create a concise series of posts/threads suitable for ${platform}.`;
-
-  const response = await callGeminiApi({
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.ARRAY,
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            content: { type: Type.STRING, description: "The post content" },
+      const response = await callGeminiApi(
+        {
+          contents: prompt,
+          taskType: "utility",
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                needsRefresh: { type: Type.BOOLEAN },
+                suggestions: { type: Type.STRING },
+              },
+              required: ["needsRefresh", "suggestions"],
+            },
           },
-          required: ["content"],
         },
-      },
-    },
-  }, optimization);
+        opt
+      );
 
-  const text = response.text;
-  if (!text) throw new Error("No repurposed content generated");
-  return safeParseJson(text, "Content repurposing");
+      const text = response.text;
+      if (!text) throw new Error("No refresh analysis generated");
+      return safeParseJson(text, "Content refresh analysis");
+    }
+  );
+}
+
+export async function tweakSEOTitle(
+  title: string,
+  content: string,
+  optimization: ApiOptimizationSettings = DEFAULT_OPT
+) {
+  const opt = mergeOptimizationSettings(optimization);
+  const cleanSnippet = stripHtmlForPrompt(content, Math.min(opt.contextLimit, 1200));
+
+  return withCache(
+    opt.enableCaching,
+    "tweakSEOTitle_v2",
+    { title, cleanSnippet: cleanSnippet.slice(0, 400) },
+    async () => {
+      const prompt = `Suggest 5 concise high-CTR SEO titles (<=60 chars) for "${title}". Summary: ${cleanSnippet}`;
+
+      const response = await callGeminiApi(
+        {
+          contents: prompt,
+          taskType: "utility",
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
+          },
+        },
+        opt
+      );
+
+      const text = response.text;
+      if (!text) throw new Error("No SEO titles generated");
+      return safeParseJson(text, "SEO title suggestions");
+    }
+  );
+}
+
+export async function generateContentRepurposing(
+  article: { title: string; content: string },
+  platform: string,
+  optimization: ApiOptimizationSettings = DEFAULT_OPT
+) {
+  const opt = mergeOptimizationSettings(optimization);
+  const cleanSnippet = stripHtmlForPrompt(article.content, opt.contextLimit);
+
+  return withCache(
+    opt.enableCaching,
+    "repurpose_v2",
+    { title: article.title, platform, cleanSnippet: cleanSnippet.slice(0, 500) },
+    async () => {
+      const prompt = `Repurpose this article for ${platform} (concise engaging posts):
+Title: ${article.title}
+Content: ${cleanSnippet}`;
+
+      const response = await callGeminiApi(
+        {
+          contents: prompt,
+          taskType: "utility",
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  content: { type: Type.STRING },
+                },
+                required: ["content"],
+              },
+            },
+          },
+        },
+        opt
+      );
+
+      const text = response.text;
+      if (!text) throw new Error("No repurposed content generated");
+      return safeParseJson(text, "Content repurposing");
+    }
+  );
 }
 
 export async function generateImage(prompt: string, optimization?: ApiOptimizationSettings) {
-  const response = await withRetry(() => callGeminiApi({
-    model: "gemini-3.1-flash-lite-image",
-    contents: { parts: [{ text: prompt }] },
-    config: {
-      imageConfig: {
-        aspectRatio: "16:9",
+  const response = await withRetry(() =>
+    callGeminiApi(
+      {
+        model: "gemini-3.1-flash-lite-image",
+        taskType: "image",
+        contents: { parts: [{ text: prompt }] },
+        config: {
+          imageConfig: {
+            aspectRatio: "16:9",
+          },
+        },
       },
-    },
-  }, optimization));
+      optimization
+    )
+  );
 
   for (const part of response.candidates?.[0]?.content?.parts || []) {
     if (part.inlineData?.data) {
@@ -579,107 +786,135 @@ export async function generateImage(prompt: string, optimization?: ApiOptimizati
   throw new Error("No image generated");
 }
 
-export async function getTrendingTopics(filters?: { period: string; location: string; keywords: string; sortBy?: "recent" | "hits" | "traffic" }, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
-  const prompt = `Trending Kenyan education topics. ${filters?.location || ""} ${filters?.period || ""} ${filters?.keywords || ""}`;
+export async function getTrendingTopics(
+  filters?: { period: string; location: string; keywords: string; sortBy?: "recent" | "hits" | "traffic" },
+  optimization: ApiOptimizationSettings = DEFAULT_OPT
+) {
+  const opt = mergeOptimizationSettings(optimization);
+  const prompt = `List 5 trending Kenyan education topics. Location: ${filters?.location || "Kenya"}. Period: ${filters?.period || "24h"}. Focus: ${filters?.keywords || "TSC, CBC, KNEC, HELB"}.`;
 
   try {
-    const response = await callGeminiApi({
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              title: { type: Type.STRING },
-              platform: { type: Type.STRING },
-              relevance: { type: Type.STRING },
-              description: { type: Type.STRING },
+    return await withCache(
+      opt.enableCaching,
+      "trendingTopics_v2",
+      filters || {},
+      async () => {
+        const response = await callGeminiApi(
+          {
+            contents: prompt,
+            taskType: "utility",
+            config: {
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    title: { type: Type.STRING },
+                    platform: { type: Type.STRING },
+                    relevance: { type: Type.STRING },
+                    description: { type: Type.STRING },
+                  },
+                  required: ["title", "platform", "relevance", "description"],
+                },
+              },
             },
-            required: ["title", "platform", "relevance", "description"],
           },
-        },
-      },
-    }, optimization);
+          opt
+        );
 
-    const text = response.text;
-    if (!text) throw new Error("No trending topics found");
-    return safeParseJson(text, "Trending topics");
+        const text = response.text;
+        if (!text) throw new Error("No trending topics found");
+        return safeParseJson(text, "Trending topics");
+      }
+    );
   } catch (error) {
     console.warn("Gemini Trending Topics Error:", error);
-    // Fallback to default topics if API fails
     return [
       {
-        title: "TSC Teacher Recruitment 2026",
+        title: "TSC Teacher Recruitment & Promotions",
         platform: "News",
         relevance: "High",
-        description: "Latest updates on Teachers Service Commission recruitment drive for junior secondary schools."
+        description: "Latest updates on Teachers Service Commission recruitment and JSS deployment.",
       },
       {
-        title: "CBC Grade 9 Assessment",
+        title: "CBC Grade 9 Assessment Guidelines",
         platform: "Google Trends",
         relevance: "High",
-        description: "Parents and teachers searching for KNEC guidelines on the upcoming Grade 9 national assessments."
+        description: "Parents and teachers searching for KNEC guidelines on Junior School assessments.",
       },
       {
-        title: "University Funding Model Changes",
+        title: "HEF University Funding Model Updates",
         platform: "X (Twitter)",
         relevance: "Medium",
-        description: "Ongoing debate regarding the new Higher Education Funding (HEF) model and student classifications."
+        description: "Scholarship and HELB loan application windows for college and university placements.",
       },
       {
-        title: "Kenyatta University Strike Updates",
-        platform: "News",
-        relevance: "Medium",
-        description: "Reports on student and staff union activities regarding CBA implementations."
-      },
-      {
-        title: "Digital Literacy Program Phase 2",
+        title: "Ministry of Education Term Dates & Circulars",
         platform: "Government Portal",
+        relevance: "Medium",
+        description: "Official school calendar updates, exam timetables, and fee guidelines.",
+      },
+      {
+        title: "Digital Literacy Program Rollout",
+        platform: "Education Portal",
         relevance: "Low",
-        description: "Rollout of new devices and internet connectivity to rural primary schools."
-      }
+        description: "New classroom digital learning resources and teacher ICT training.",
+      },
     ];
   }
 }
 
-export async function getCompetitorAlerts(competitors: { name: string; url: string }[], optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
+export async function getCompetitorAlerts(
+  competitors: { name: string; url: string }[],
+  optimization: ApiOptimizationSettings = DEFAULT_OPT
+) {
   if (competitors.length === 0) return [];
-  
-  const competitorList = competitors.map(c => `${c.name} (${c.url})`).join(", ");
-  
-  const prompt = `Search latest from: ${competitorList}. 3 topics. Strategy.`;
+  const opt = mergeOptimizationSettings(optimization);
+  const competitorList = competitors.map((c) => `${c.name} (${c.url})`).join(", ");
 
   try {
-    const response = await callGeminiApi({
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              competitorName: { type: Type.STRING },
-              competitorUrl: { type: Type.STRING },
-              topic: { type: Type.STRING },
-              competitorArticleTitle: { type: Type.STRING },
-              publishedAt: { type: Type.STRING },
-              gapAnalysis: { type: Type.STRING, description: "What is missing or weak in their article." },
-              counterContentStrategy: { type: Type.STRING, description: "How to make our article better." },
-              suggestedTitle: { type: Type.STRING },
-              impactScore: { type: Type.NUMBER, description: "1-10 score of how important this is to counter." }
-            },
-            required: ["competitorName", "topic", "gapAnalysis", "counterContentStrategy", "suggestedTitle", "impactScore"]
-          }
-        }
-      }
-    }, optimization);
+    return await withCache(
+      opt.enableCaching,
+      "competitorAlerts_v2",
+      { competitorList },
+      async () => {
+        const prompt = `Identify 3 trending Kenyan education topics likely covered by: ${competitorList}, with gap analysis and counter-strategy.`;
 
-    const text = response.text;
-    if (!text) return [];
-    return safeParseJson(text, "Competitor alerts");
+        const response = await callGeminiApi(
+          {
+            contents: prompt,
+            taskType: "utility",
+            config: {
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    competitorName: { type: Type.STRING },
+                    competitorUrl: { type: Type.STRING },
+                    topic: { type: Type.STRING },
+                    competitorArticleTitle: { type: Type.STRING },
+                    publishedAt: { type: Type.STRING },
+                    gapAnalysis: { type: Type.STRING },
+                    counterContentStrategy: { type: Type.STRING },
+                    suggestedTitle: { type: Type.STRING },
+                    impactScore: { type: Type.NUMBER },
+                  },
+                  required: ["competitorName", "topic", "gapAnalysis", "counterContentStrategy", "suggestedTitle", "impactScore"],
+                },
+              },
+            },
+          },
+          opt
+        );
+
+        const text = response.text;
+        if (!text) return [];
+        return safeParseJson(text, "Competitor alerts");
+      }
+    );
   } catch (error) {
     console.warn("Gemini Competitor Alerts Error:", error);
     return [];
@@ -692,12 +927,14 @@ export async function generateArticleFromUrl(
   optimization: ApiOptimizationSettings = DEFAULT_OPT,
   options?: Partial<ArticleGenerationOptions>
 ) {
+  const opt = mergeOptimizationSettings(optimization);
   const opts = resolveArticleOptions(options);
   const postType = mapPurposeToEditorialPostType(opts.purpose, opts.targetWordCount);
   const urlList = Array.isArray(urls) ? urls.join(", ") : urls;
-  const researchDossier = opts.evergreenResearch
-    ? await conductEvergreenResearch(`Expand and fact-check topics covered in: ${urlList}`, getPurposeLabel(opts.purpose), opts.targetWordCount, optimization)
-    : "";
+  const researchDossier =
+    opts.evergreenResearch && opt.level !== "cost"
+      ? await conductEvergreenResearch(`Expand and fact-check topics covered in: ${urlList}`, getPurposeLabel(opts.purpose), opts.targetWordCount, opt)
+      : "";
 
   const combinedRawFacts = [
     opts.rawFacts?.trim(),
@@ -721,15 +958,20 @@ export async function generateArticleFromUrl(
     publisherExpertise: publisher.expertise_summary,
   });
 
-  const response = await callGeminiApi({
-    contents: userPrompt,
-    config: {
-      systemInstruction: EDITORIAL_SYSTEM_INSTRUCTION,
-      tools: optimization.enableSearchGrounding || opts.evergreenResearch ? [{ urlContext: {} }, { googleSearch: {} }] : [{ urlContext: {} }],
-      responseMimeType: "application/json",
-      responseSchema: EDITORIAL_RESPONSE_SCHEMA,
+  const response = await callGeminiApi(
+    {
+      contents: userPrompt,
+      taskType: opts.targetWordCount <= 750 ? "article_short" : "article_long",
+      targetWordCount: opts.targetWordCount,
+      config: {
+        systemInstruction: EDITORIAL_SYSTEM_INSTRUCTION,
+        tools: opt.enableSearchGrounding || opts.evergreenResearch ? [{ urlContext: {} }, { googleSearch: {} }] : [{ urlContext: {} }],
+        responseMimeType: "application/json",
+        responseSchema: EDITORIAL_RESPONSE_SCHEMA,
+      },
     },
-  }, optimization);
+    opt
+  );
 
   const text = response.text;
   if (!text) throw new Error("No content generated from URL");
@@ -743,11 +985,13 @@ export async function generateArticleFromText(
   optimization: ApiOptimizationSettings = DEFAULT_OPT,
   options?: Partial<ArticleGenerationOptions>
 ) {
+  const opt = mergeOptimizationSettings(optimization);
   const opts = resolveArticleOptions(options);
   const postType = mapPurposeToEditorialPostType(opts.purpose, opts.targetWordCount);
-  const researchDossier = opts.evergreenResearch
-    ? await conductEvergreenResearch(textSnippet.slice(0, 400), getPurposeLabel(opts.purpose), opts.targetWordCount, optimization)
-    : "";
+  const researchDossier =
+    opts.evergreenResearch && opt.level !== "cost"
+      ? await conductEvergreenResearch(textSnippet.slice(0, 400), getPurposeLabel(opts.purpose), opts.targetWordCount, opt)
+      : "";
 
   const combinedRawFacts = [textSnippet.trim(), opts.rawFacts?.trim(), researchDossier].filter(Boolean).join("\n\n");
 
@@ -764,15 +1008,20 @@ export async function generateArticleFromText(
     publisherExpertise: publisher.expertise_summary,
   });
 
-  const response = await callGeminiApi({
-    contents: userPrompt,
-    config: {
-      systemInstruction: EDITORIAL_SYSTEM_INSTRUCTION,
-      ...(!opts.strictRawFacts && !opts.evergreenResearch && optimization.enableSearchGrounding ? { tools: [{ googleSearch: {} }] } : {}),
-      responseMimeType: "application/json",
-      responseSchema: EDITORIAL_RESPONSE_SCHEMA,
+  const response = await callGeminiApi(
+    {
+      contents: userPrompt,
+      taskType: opts.targetWordCount <= 750 ? "article_short" : "article_long",
+      targetWordCount: opts.targetWordCount,
+      config: {
+        systemInstruction: EDITORIAL_SYSTEM_INSTRUCTION,
+        ...(!opts.strictRawFacts && !opts.evergreenResearch && opt.enableSearchGrounding ? { tools: [{ googleSearch: {} }] } : {}),
+        responseMimeType: "application/json",
+        responseSchema: EDITORIAL_RESPONSE_SCHEMA,
+      },
     },
-  }, optimization);
+    opt
+  );
 
   const text = response.text;
   if (!text) throw new Error("Empty response from Gemini");
@@ -786,6 +1035,7 @@ export async function generateArticleFromImage(
   optimization: ApiOptimizationSettings = DEFAULT_OPT,
   options?: Partial<ArticleGenerationOptions>
 ) {
+  const opt = mergeOptimizationSettings(optimization);
   const opts = resolveArticleOptions(options);
   const postType = mapPurposeToEditorialPostType(opts.purpose, opts.targetWordCount);
 
@@ -807,27 +1057,30 @@ export async function generateArticleFromImage(
     publisherExpertise: publisher.expertise_summary,
   });
 
-  const response = await callGeminiApi({
-    contents: {
-      parts: [
-        ...images.map(img => ({
-          inlineData: {
-            data: img.base64,
-            mimeType: img.mimeType,
-          },
-        })),
-        {
-          text: userPrompt,
-        },
-      ],
+  const response = await callGeminiApi(
+    {
+      contents: {
+        parts: [
+          ...images.map((img) => ({
+            inlineData: {
+              data: img.base64,
+              mimeType: img.mimeType,
+            },
+          })),
+          { text: userPrompt },
+        ],
+      },
+      taskType: opts.targetWordCount <= 750 ? "article_short" : "article_long",
+      targetWordCount: opts.targetWordCount,
+      config: {
+        systemInstruction: EDITORIAL_SYSTEM_INSTRUCTION,
+        ...(opt.enableSearchGrounding || opts.evergreenResearch ? { tools: [{ googleSearch: {} }] } : {}),
+        responseMimeType: "application/json",
+        responseSchema: EDITORIAL_RESPONSE_SCHEMA,
+      },
     },
-    config: {
-      systemInstruction: EDITORIAL_SYSTEM_INSTRUCTION,
-      ...(optimization.enableSearchGrounding || opts.evergreenResearch ? { tools: [{ googleSearch: {} }] } : {}),
-      responseMimeType: "application/json",
-      responseSchema: EDITORIAL_RESPONSE_SCHEMA,
-    },
-  }, optimization);
+    opt
+  );
 
   const text = response.text;
   if (!text) throw new Error("Empty response from Gemini");
@@ -841,6 +1094,7 @@ export async function generateArticleFromDocument(
   optimization: ApiOptimizationSettings = DEFAULT_OPT,
   options?: Partial<ArticleGenerationOptions>
 ) {
+  const opt = mergeOptimizationSettings(optimization);
   const opts = resolveArticleOptions(options);
   const postType = mapPurposeToEditorialPostType(opts.purpose, opts.targetWordCount);
 
@@ -862,27 +1116,30 @@ export async function generateArticleFromDocument(
     publisherExpertise: publisher.expertise_summary,
   });
 
-  const response = await callGeminiApi({
-    contents: {
-      parts: [
-        ...documents.map(doc => ({
-          inlineData: {
-            data: doc.base64,
-            mimeType: doc.mimeType,
-          },
-        })),
-        {
-          text: userPrompt,
-        },
-      ],
+  const response = await callGeminiApi(
+    {
+      contents: {
+        parts: [
+          ...documents.map((doc) => ({
+            inlineData: {
+              data: doc.base64,
+              mimeType: doc.mimeType,
+            },
+          })),
+          { text: userPrompt },
+        ],
+      },
+      taskType: opts.targetWordCount <= 750 ? "article_short" : "article_long",
+      targetWordCount: opts.targetWordCount,
+      config: {
+        systemInstruction: EDITORIAL_SYSTEM_INSTRUCTION,
+        ...(opt.enableSearchGrounding || opts.evergreenResearch ? { tools: [{ googleSearch: {} }] } : {}),
+        responseMimeType: "application/json",
+        responseSchema: EDITORIAL_RESPONSE_SCHEMA,
+      },
     },
-    config: {
-      systemInstruction: EDITORIAL_SYSTEM_INSTRUCTION,
-      ...(optimization.enableSearchGrounding || opts.evergreenResearch ? { tools: [{ googleSearch: {} }] } : {}),
-      responseMimeType: "application/json",
-      responseSchema: EDITORIAL_RESPONSE_SCHEMA,
-    },
-  }, optimization);
+    opt
+  );
 
   const text = response.text;
   if (!text) throw new Error("Empty response from Gemini");
@@ -896,20 +1153,22 @@ export async function expandAndOptimizeArticle(
   personaInstructions?: string,
   optimization: ApiOptimizationSettings = DEFAULT_OPT
 ) {
+  const opt = mergeOptimizationSettings(optimization);
   const opts = resolveArticleOptions({
     purpose: "evergreen_pillar",
     lengthPreset: "detailed",
     targetWordCount: 1800,
-    evergreenResearch: true,
+    evergreenResearch: opt.level !== "cost",
     siteName: article.siteName || options?.siteName || "Teacher.co.ke",
     ...(options || {}),
   });
 
-  const researchDossier = opts.evergreenResearch
-    ? await conductEvergreenResearch(article.title, getPurposeLabel(opts.purpose), opts.targetWordCount, optimization)
-    : "";
+  const researchDossier =
+    opts.evergreenResearch && opt.level !== "cost"
+      ? await conductEvergreenResearch(article.title, getPurposeLabel(opts.purpose), opts.targetWordCount, opt)
+      : "";
 
-  const plainDraft = (article.content || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 6000);
+  const plainDraft = stripHtmlForPrompt(article.content || "", 4500);
   const combinedRawFacts = [
     `EXISTING DRAFT FACTS & PROSE:\nTitle: ${article.title}\n${plainDraft}`,
     researchDossier ? `ADDITIONAL VERIFIED RESEARCH:\n${researchDossier}` : "",
@@ -931,14 +1190,19 @@ export async function expandAndOptimizeArticle(
     publisherExpertise: publisher.expertise_summary,
   });
 
-  const response = await callGeminiApi({
-    contents: userPrompt,
-    config: {
-      systemInstruction: EDITORIAL_SYSTEM_INSTRUCTION,
-      responseMimeType: "application/json",
-      responseSchema: EDITORIAL_RESPONSE_SCHEMA,
+  const response = await callGeminiApi(
+    {
+      contents: userPrompt,
+      taskType: "article_long",
+      targetWordCount: opts.targetWordCount,
+      config: {
+        systemInstruction: EDITORIAL_SYSTEM_INSTRUCTION,
+        responseMimeType: "application/json",
+        responseSchema: EDITORIAL_RESPONSE_SCHEMA,
+      },
     },
-  }, optimization);
+    opt
+  );
 
   const text = response.text;
   if (!text) throw new Error("No expanded article generated");
@@ -946,178 +1210,240 @@ export async function expandAndOptimizeArticle(
   return normalizeEditorialArticleResult(parsed, opts, article.title);
 }
 
-export async function analyzeCompetitorGap(siteUrl: string, competitors: string[], optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }): Promise<string[]> {
-  const cleanCompetitors = competitors.map(c => c.trim()).filter(Boolean);
+export async function analyzeCompetitorGap(
+  siteUrl: string,
+  competitors: string[],
+  optimization: ApiOptimizationSettings = DEFAULT_OPT
+): Promise<string[]> {
+  const cleanCompetitors = competitors.map((c) => c.trim()).filter(Boolean);
   if (cleanCompetitors.length === 0) {
     throw new Error("Please enter at least one competitor URL.");
   }
 
+  const opt = mergeOptimizationSettings(optimization);
   const targetSite = siteUrl?.trim() || "Kenyan education & teacher news website";
-  const prompt = `Perform an SEO content gap analysis comparing "${targetSite}" against these competitors: ${cleanCompetitors.join(", ")}.
-Return a JSON array of 6 to 8 concise, high-impact missing article topics or keyword opportunities that competitors likely cover that "${targetSite}" should publish.`;
 
-  const response = await callGeminiApi({
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.ARRAY,
-        items: { type: Type.STRING },
-      },
-    },
-  }, optimization);
+  return withCache(
+    opt.enableCaching,
+    "competitorGap_v2",
+    { targetSite, cleanCompetitors },
+    async () => {
+      const prompt = `Perform an SEO content gap analysis comparing "${targetSite}" against: ${cleanCompetitors.join(", ")}.
+Return a JSON array of 6 to 8 concise missing article topics or keyword opportunities.`;
 
-  const text = response.text;
-  if (!text) throw new Error("No competitor gaps returned by AI.");
-  const parsed = safeParseJson<any>(text, "Competitor gap analysis");
-  const list = Array.isArray(parsed)
-    ? parsed
-    : Array.isArray(parsed?.gaps)
-      ? parsed.gaps
-      : Array.isArray(parsed?.topics)
-        ? parsed.topics
-        : null;
+      const response = await callGeminiApi(
+        {
+          contents: prompt,
+          taskType: "utility",
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
+          },
+        },
+        opt
+      );
 
-  if (!list) {
-    throw new Error("Competitor gap analysis returned an unexpected format.");
-  }
-  return list.filter((item: unknown): item is string => typeof item === "string" && item.trim().length > 0);
+      const text = response.text;
+      if (!text) throw new Error("No competitor gaps returned by AI.");
+      const parsed = safeParseJson<any>(text, "Competitor gap analysis");
+      const list = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.gaps)
+          ? parsed.gaps
+          : Array.isArray(parsed?.topics)
+            ? parsed.topics
+            : null;
+
+      if (!list) {
+        throw new Error("Competitor gap analysis returned an unexpected format.");
+      }
+      return list.filter((item: unknown): item is string => typeof item === "string" && item.trim().length > 0);
+    }
+  );
 }
 
 export async function getPerformanceInsights(
   siteId: string,
-  optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 },
+  optimization: ApiOptimizationSettings = DEFAULT_OPT,
   siteContext?: { name?: string; url?: string; postCount?: number }
 ) {
+  const opt = mergeOptimizationSettings(optimization);
   const siteLabel = siteContext?.url || siteContext?.name || siteId || "Kenyan education & teacher news website";
   const countNote = typeof siteContext?.postCount === "number" ? ` (${siteContext.postCount} published articles tracked)` : "";
-  const prompt = `Provide 4 concise SEO & traffic performance insights and 4 actionable views/clicks recommendations for "${siteLabel}"${countNote}.`;
 
-  const response = await callGeminiApi({
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          insights: { type: Type.ARRAY, items: { type: Type.STRING } },
-          recommendations: { type: Type.ARRAY, items: { type: Type.STRING } },
-        },
-        required: ["insights", "recommendations"],
-      },
-    },
-  }, optimization);
+  return withCache(
+    opt.enableCaching,
+    "performanceInsights_v2",
+    { siteLabel, postCount: siteContext?.postCount || 0 },
+    async () => {
+      const prompt = `Provide 4 concise SEO & traffic performance insights and 4 actionable views/clicks recommendations for "${siteLabel}"${countNote}.`;
 
-  const text = response.text;
-  if (!text) throw new Error("No insights returned by AI. Please try again.");
-  const parsed = safeParseJson<any>(text, "Performance insights");
-  return {
-    insights: Array.isArray(parsed?.insights) ? parsed.insights.filter((x: unknown) => typeof x === "string" && x.trim().length > 0) : [],
-    recommendations: Array.isArray(parsed?.recommendations) ? parsed.recommendations.filter((x: unknown) => typeof x === "string" && x.trim().length > 0) : [],
-  };
-}
-
-export async function generateResourceContent(resourceData: any, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
-  const prompt = `Generate a high-quality, SEO-optimized resource page for Kenyan education.
-  
-  Details:
-  - Grade: ${resourceData.grade}
-  - Term: ${resourceData.term}
-  - Exam Type: ${resourceData.examType || 'N/A'}
-  - Year: ${resourceData.year}
-  - Category: ${resourceData.category}
-  - Files included: ${resourceData.files.map((f: any) => `${f.name} (${f.format}) - Subject: ${f.subject} - URL: ${f.url || '#'}`).join(", ")}
-  
-  Requirements:
-  1. Title: Catchy, SEO-optimized title (e.g., "Download Free 2026 Grade 10 Assessment Exams End Term 1 – All Subjects").
-  2. Intro: 300-word SEO-optimized introduction explaining the importance of these resources and how they align with the CBC or 8-4-4 curriculum.
-  3. Content: HTML content that includes:
-     - The intro text.
-     - A "Join Our Telegram Group" call-to-action banner (HTML/CSS).
-     - A structured list or grid of all the resources listed above. For each resource, provide a download button/link using the exact URL provided in the details. Do not use placeholders if a URL is provided.
-     - An "Interlinks" section with 3 suggested internal links to related resources (e.g., other terms for the same grade).
-  4. Excerpt: A 160-character meta description.
-  5. SEO Keywords: 10 relevant keywords.
-  6. Tags & Categories: Relevant WordPress tags and categories.
-  
-  JSON format.`;
-
-  const response = await callGeminiApi({
-    contents: prompt,
-    config: {
-      ...(optimization.enableSearchGrounding ? { tools: [{ googleSearch: {} }] } : {}),
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          title: { type: Type.STRING },
-          content: { type: Type.STRING },
-          excerpt: { type: Type.STRING },
-          seoKeywords: { type: Type.ARRAY, items: { type: Type.STRING } },
-          tags: { type: Type.ARRAY, items: { type: Type.STRING } },
-          categories: { type: Type.ARRAY, items: { type: Type.STRING } },
-          scores: {
-            type: Type.OBJECT,
-            description: "Content quality scores from 0 to 100 where higher is better.",
-            properties: {
-              seo: { type: Type.NUMBER, description: "SEO score from 0 to 100." },
-              plagiarism: {
-                type: Type.NUMBER,
-                description: "Uniqueness/originality % from 0 to 100 (95-100 = highly unique). Never return 0 for original text.",
-              },
-              aiSearch: { type: Type.NUMBER, description: "AI Search readiness score from 0 to 100." },
-            },
-            required: ["seo", "plagiarism", "aiSearch"],
-          },
-          socialMediaSnippets: {
-            type: Type.ARRAY,
-            items: {
+      const response = await callGeminiApi(
+        {
+          contents: prompt,
+          taskType: "utility",
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: {
               type: Type.OBJECT,
               properties: {
-                platform: { type: Type.STRING },
-                content: { type: Type.STRING },
+                insights: { type: Type.ARRAY, items: { type: Type.STRING } },
+                recommendations: { type: Type.ARRAY, items: { type: Type.STRING } },
               },
-              required: ["platform", "content"],
+              required: ["insights", "recommendations"],
             },
           },
         },
-        required: ["title", "content", "excerpt", "seoKeywords", "tags", "categories", "scores", "socialMediaSnippets"],
+        opt
+      );
+
+      const text = response.text;
+      if (!text) throw new Error("No insights returned by AI. Please try again.");
+      const parsed = safeParseJson<any>(text, "Performance insights");
+      return {
+        insights: Array.isArray(parsed?.insights) ? parsed.insights.filter((x: unknown) => typeof x === "string" && x.trim().length > 0) : [],
+        recommendations: Array.isArray(parsed?.recommendations) ? parsed.recommendations.filter((x: unknown) => typeof x === "string" && x.trim().length > 0) : [],
+      };
+    }
+  );
+}
+
+export async function generateResourceContent(
+  resourceData: any,
+  optimization: ApiOptimizationSettings = DEFAULT_OPT,
+  linkingOptions?: {
+    verifiedRelatedLinks?: PublishedCatalogEntry[];
+    autoAddRelatedLinks?: boolean;
+    linkOrganizationStyle?: RelatedLinksOrganizationStyle;
+    siteName?: string;
+  }
+) {
+  const opt = mergeOptimizationSettings(optimization);
+  const verifiedLinks = (linkingOptions?.verifiedRelatedLinks || []).filter((l) => Boolean(l?.url));
+  const shouldIncludeRelated = linkingOptions?.autoAddRelatedLinks !== false && verifiedLinks.length > 0;
+
+  const relatedLinksPromptRule = shouldIncludeRelated
+    ? `- Related Resources Rule: ONLY link to these verified live URLs from the site catalog (never invent or alter URLs, and never create '#' placeholder links):\n${verifiedLinks
+        .map((l) => `  * ${l.title} -> ${l.url}`)
+        .join("\n")}`
+    : `- STRICT NO-FAKE-LINKS RULE: Do NOT include a "Related Resources" section or '#' placeholder links. Only output download links for the uploaded files listed above.`;
+
+  const prompt = `Generate an SEO-optimized Kenyan education resource page${linkingOptions?.siteName ? ` (${linkingOptions.siteName})` : ""}.
+Details: Grade ${resourceData.grade} | ${resourceData.term} | Exam: ${resourceData.examType || "N/A"} | Year ${resourceData.year} | Category ${resourceData.category}
+Files: ${resourceData.files.map((f: any) => `${f.name} (${f.format}, ${f.subject}) -> ${f.url || "#"}`).join(", ")}
+
+Requirements:
+1. Title: SEO-optimized (e.g., "Download Free ${resourceData.year} ${resourceData.grade} ${resourceData.category} ${resourceData.term} – All Subjects").
+2. Content HTML: ~260-word curriculum-aligned intro + Telegram group CTA + clean download links using the exact file URLs.
+${relatedLinksPromptRule}
+3. Meta excerpt (<=160 chars), 10 SEO keywords, tags, categories, and scores.`;
+
+  const response = await callGeminiApi(
+    {
+      contents: prompt,
+      taskType: "article_short",
+      targetWordCount: 550,
+      config: {
+        ...(opt.enableSearchGrounding ? { tools: [{ googleSearch: {} }] } : {}),
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            title: { type: Type.STRING },
+            content: { type: Type.STRING },
+            excerpt: { type: Type.STRING },
+            seoKeywords: { type: Type.ARRAY, items: { type: Type.STRING } },
+            tags: { type: Type.ARRAY, items: { type: Type.STRING } },
+            categories: { type: Type.ARRAY, items: { type: Type.STRING } },
+            scores: {
+              type: Type.OBJECT,
+              properties: {
+                seo: { type: Type.NUMBER },
+                plagiarism: { type: Type.NUMBER },
+                aiSearch: { type: Type.NUMBER },
+              },
+              required: ["seo", "plagiarism", "aiSearch"],
+            },
+            socialMediaSnippets: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  platform: { type: Type.STRING },
+                  content: { type: Type.STRING },
+                },
+                required: ["platform", "content"],
+              },
+            },
+          },
+          required: ["title", "content", "excerpt", "seoKeywords", "tags", "categories", "scores", "socialMediaSnippets"],
+        },
       },
     },
-  }, optimization);
+    opt
+  );
 
   const text = response.text;
   if (!text) throw new Error("No content generated for resource");
   const parsed = safeParseJson(text, "Failed to parse resource data");
+
+  const verifiedBlockHtml = shouldIncludeRelated
+    ? buildOrganizedRelatedLinksHtml({
+        links: verifiedLinks,
+        heading: `Related ${resourceData.grade} CBC Teaching Resources`,
+        style: linkingOptions?.linkOrganizationStyle || "grouped",
+      })
+    : "";
+  const verifiedContentHtml = replaceOrInjectRelatedLinksHtml(parsed?.content || "", verifiedBlockHtml);
+
   return {
     ...parsed,
+    content: verifiedContentHtml,
     scores: normalizeContentScores(parsed?.scores),
   };
 }
 
-export async function generateKeywordSuggestions(topic: string, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
-  const prompt = `Suggest 10 high-volume, low-competition keywords for: ${topic}. Include search volume and difficulty (1-100).`;
+export async function generateKeywordSuggestions(
+  topic: string,
+  optimization: ApiOptimizationSettings = DEFAULT_OPT
+) {
+  const opt = mergeOptimizationSettings(optimization);
+  return withCache(
+    opt.enableCaching,
+    "keywordSuggestions_v2",
+    { topic: topic.trim().toLowerCase() },
+    async () => {
+      const prompt = `Suggest 10 high-volume, low-competition keywords for: ${topic}. Include search volume and difficulty (1-100).`;
 
-  const response = await callGeminiApi({
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.ARRAY,
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            keyword: { type: Type.STRING },
-            volume: { type: Type.STRING },
-            difficulty: { type: Type.NUMBER }
+      const response = await callGeminiApi(
+        {
+          contents: prompt,
+          taskType: "utility",
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  keyword: { type: Type.STRING },
+                  volume: { type: Type.STRING },
+                  difficulty: { type: Type.NUMBER },
+                },
+                required: ["keyword", "volume", "difficulty"],
+              },
+            },
           },
-          required: ["keyword", "volume", "difficulty"]
-        }
-      }
-    }
-  }, optimization);
+        },
+        opt
+      );
 
-  return safeParseJson(response.text, "Keyword suggestions");
+      return safeParseJson(response.text, "Keyword suggestions");
+    }
+  );
 }
 
 export interface AutoImageMetadata {
@@ -1151,12 +1477,12 @@ export function buildFallbackImageMetadata(params: {
     : cleanContext;
   const tags = Array.from(
     new Set([
-      ...(params.seoKeywords || []).map(k => k.trim()).filter(Boolean),
+      ...(params.seoKeywords || []).map((k) => k.trim()).filter(Boolean),
       ...cleanContext
         .toLowerCase()
         .replace(/[^a-z0-9\s]/g, " ")
         .split(/\s+/)
-        .filter(w => w.length > 3),
+        .filter((w) => w.length > 3),
     ])
   ).slice(0, 6);
   const description = `${caption}. Visual illustration optimized for search engines and accessibility.${tags.length > 0 ? ` Keywords: ${tags.join(", ")}.` : ""}`;
@@ -1177,284 +1503,448 @@ export async function generateAutoImageMetadata(
     articleTitle?: string;
     articleTopic?: string;
     seoKeywords?: string[];
+    forceVision?: boolean;
   },
   optimization?: ApiOptimizationSettings
 ): Promise<AutoImageMetadata> {
+  const opt = mergeOptimizationSettings(optimization);
   const fallback = buildFallbackImageMetadata(params);
 
+  // Zero-token fast path when optimizing cost OR when full article/keyword context is already known
+  if (
+    opt.level === "cost" ||
+    (!params.forceVision && opt.conserveCredits && Boolean(params.articleTitle?.trim()))
+  ) {
+    return fallback;
+  }
+
   try {
-    const cleanBase64 = params.base64?.includes(",") ? params.base64.split(",")[1] : params.base64;
-    const canSendVision = Boolean(cleanBase64 && cleanBase64.length < 3_500_000);
-    const contextPrompt = `Generate SEO and accessibility metadata for an uploaded editorial image.
-Article Context Title: "${params.articleTitle || params.articleTopic || "Kenyan Education Update"}"
-Target Keywords: ${(params.seoKeywords || []).slice(0, 8).join(", ") || "Education, Kenya, Teachers"}
-Original File Name: "${params.fileName || "uploaded-image"}"
+    return await withCache(
+      opt.enableCaching,
+      "autoImageMeta_v2",
+      {
+        fileName: params.fileName,
+        articleTitle: params.articleTitle,
+        articleTopic: params.articleTopic,
+        seoKeywords: (params.seoKeywords || []).slice(0, 5),
+      },
+      async () => {
+        const cleanBase64 = params.base64?.includes(",") ? params.base64.split(",")[1] : params.base64;
+        // Only send Vision payload when explicitly requested AND no descriptive article context exists
+        const canSendVision = Boolean(params.forceVision && cleanBase64 && cleanBase64.length < 2_500_000);
+        const contextPrompt = `Generate concise SEO & accessibility metadata for an editorial image.
+Article Context: "${params.articleTitle || params.articleTopic || "Kenyan Education Update"}"
+Keywords: ${(params.seoKeywords || []).slice(0, 6).join(", ") || "Education, Kenya, Teachers"}
+File Name: "${params.fileName || "uploaded-image"}"
+Return JSON with alt (<125 chars), caption (1 sentence), description (1-2 sentences), tags (4-6), seoFileName (lowercase hyphenated slug).`;
 
-Return JSON with:
-- alt: Descriptive accessibility alt text under 125 characters incorporating relevant subject context.
-- caption: Concise reader-facing image caption (1 sentence).
-- description: Detailed WordPress media library SEO description (1-2 sentences).
-- tags: 4 to 6 concise SEO image tags/keywords.
-- seoFileName: lowercase hyphenated SEO slug without extension (3-6 words, e.g. "tsc-teacher-promotions-kenya").`;
+        const contents = canSendVision
+          ? {
+              parts: [
+                {
+                  inlineData: {
+                    data: cleanBase64!,
+                    mimeType: params.mimeType || "image/webp",
+                  },
+                },
+                { text: contextPrompt },
+              ],
+            }
+          : contextPrompt;
 
-    const contents = canSendVision
-      ? {
-          parts: [
-            {
-              inlineData: {
-                data: cleanBase64!,
-                mimeType: params.mimeType || "image/webp",
+        const response = await callGeminiApi(
+          {
+            contents,
+            taskType: "utility",
+            config: {
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  alt: { type: Type.STRING },
+                  caption: { type: Type.STRING },
+                  description: { type: Type.STRING },
+                  tags: { type: Type.ARRAY, items: { type: Type.STRING } },
+                  seoFileName: { type: Type.STRING },
+                },
+                required: ["alt", "caption", "description", "tags", "seoFileName"],
               },
             },
-            { text: contextPrompt },
-          ],
-        }
-      : contextPrompt;
-
-    const response = await callGeminiApi(
-      {
-        contents,
-        config: {
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              alt: { type: Type.STRING },
-              caption: { type: Type.STRING },
-              description: { type: Type.STRING },
-              tags: { type: Type.ARRAY, items: { type: Type.STRING } },
-              seoFileName: { type: Type.STRING },
-            },
-            required: ["alt", "caption", "description", "tags", "seoFileName"],
           },
-        },
-      },
-      optimization
-    );
+          opt
+        );
 
-    const parsed = safeParseJson<Partial<AutoImageMetadata>>(response.text, "Auto image metadata");
-    return {
-      alt: (parsed.alt || fallback.alt).trim().slice(0, 140),
-      caption: (parsed.caption || fallback.caption).trim(),
-      description: (parsed.description || fallback.description).trim(),
-      tags: Array.isArray(parsed.tags) && parsed.tags.length > 0 ? parsed.tags.map(t => String(t).trim()).filter(Boolean).slice(0, 8) : fallback.tags,
-      seoFileName: (parsed.seoFileName || fallback.seoFileName)
-        .toLowerCase()
-        .replace(/[^a-z0-9-]+/g, "-")
-        .replace(/^-+|-+$/g, "")
-        .slice(0, 60) || fallback.seoFileName,
-    };
+        const parsed = safeParseJson<Partial<AutoImageMetadata>>(response.text, "Auto image metadata");
+        return {
+          alt: (parsed.alt || fallback.alt).trim().slice(0, 140),
+          caption: (parsed.caption || fallback.caption).trim(),
+          description: (parsed.description || fallback.description).trim(),
+          tags: Array.isArray(parsed.tags) && parsed.tags.length > 0 ? parsed.tags.map((t) => String(t).trim()).filter(Boolean).slice(0, 8) : fallback.tags,
+          seoFileName:
+            (parsed.seoFileName || fallback.seoFileName)
+              .toLowerCase()
+              .replace(/[^a-z0-9-]+/g, "-")
+              .replace(/^-+|-+$/g, "")
+              .slice(0, 60) || fallback.seoFileName,
+        };
+      }
+    );
   } catch (err) {
     console.warn("AI auto image metadata failed, using deterministic SEO fallback:", err);
     return fallback;
   }
 }
 
-export async function generateImageMetadataAI(imageDescription: string, topic: string, optimization?: ApiOptimizationSettings) {
-  const prompt = `Generate SEO-rich metadata for an image described as: "${imageDescription}". Context: ${topic}.`;
+export async function generateImageMetadataAI(
+  imageDescription: string,
+  topic: string,
+  optimization?: ApiOptimizationSettings
+) {
+  const opt = mergeOptimizationSettings(optimization);
+  return withCache(
+    opt.enableCaching,
+    "imageMetaAI_v2",
+    { imageDescription, topic },
+    async () => {
+      const prompt = `Generate SEO-rich metadata for an image described as: "${imageDescription}". Context: ${topic}.`;
 
-  const response = await callGeminiApi({
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          alt: { type: Type.STRING },
-          caption: { type: Type.STRING },
-          description: { type: Type.STRING },
-          tags: { type: Type.ARRAY, items: { type: Type.STRING } },
-          seoFileName: { type: Type.STRING },
-        },
-        required: ["alt", "caption", "description", "tags"]
-      }
-    }
-  }, optimization);
-
-  return safeParseJson(response.text, "Image metadata");
-}
-
-export async function analyzeContentIntent(title: string, content: string, optimization?: ApiOptimizationSettings) {
-  const prompt = `Analyze search intent (Informational, Transactional, Navigational) and suggest improvements for: 
-  Title: ${title}
-  Content: ${content.substring(0, 1000)}`;
-
-  const response = await withRetry(() => callGeminiApi({
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          intent: { type: Type.STRING },
-          confidence: { type: Type.NUMBER },
-          suggestions: { type: Type.ARRAY, items: { type: Type.STRING } }
-        },
-        required: ["intent", "confidence", "suggestions"]
-      }
-    }
-  }, optimization));
-
-  return safeParseJson(response.text, "Content intent analysis");
-}
-
-export async function suggestContentRefresh(article: { title: string; content: string; createdAt: number }, optimization?: ApiOptimizationSettings) {
-  const prompt = `Suggest updates for this article published on ${new Date(article.createdAt).toLocaleDateString()}:
-  Title: ${article.title}
-  Content: ${article.content.substring(0, 1000)}`;
-
-  const response = await withRetry(() => callGeminiApi({
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.ARRAY,
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            section: { type: Type.STRING },
-            suggestion: { type: Type.STRING },
-            priority: { type: Type.STRING, enum: ["low", "medium", "high"] }
+      const response = await callGeminiApi(
+        {
+          contents: prompt,
+          taskType: "utility",
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                alt: { type: Type.STRING },
+                caption: { type: Type.STRING },
+                description: { type: Type.STRING },
+                tags: { type: Type.ARRAY, items: { type: Type.STRING } },
+                seoFileName: { type: Type.STRING },
+              },
+              required: ["alt", "caption", "description", "tags"],
+            },
           },
-          required: ["section", "suggestion", "priority"]
-        }
-      }
-    }
-  }, optimization));
-
-  return safeParseJson(response.text, "Content refresh suggestions");
-}
-
-export async function suggestAffiliateLinks(content: string, optimization?: ApiOptimizationSettings) {
-  const prompt = `Identify keywords for affiliate links in this content: ${content.substring(0, 2000)}`;
-
-  const response = await withRetry(() => callGeminiApi({
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.ARRAY,
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            keyword: { type: Type.STRING },
-            suggestedProduct: { type: Type.STRING },
-            reason: { type: Type.STRING }
-          },
-          required: ["keyword", "suggestedProduct", "reason"]
-        }
-      }
-    }
-  }, optimization));
-
-  return safeParseJson(response.text, "Affiliate link suggestions");
-}
-
-export async function suggestProductRecommendations(content: string, optimization?: ApiOptimizationSettings) {
-  const prompt = `Suggest 3 products to feature in this article: ${content.substring(0, 2000)}`;
-
-  const response = await withRetry(() => callGeminiApi({
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.ARRAY,
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            productName: { type: Type.STRING },
-            description: { type: Type.STRING },
-            whyFeature: { type: Type.STRING }
-          },
-          required: ["productName", "description", "whyFeature"]
-        }
-      }
-    }
-  }, optimization));
-
-  return safeParseJson(response.text, "Product recommendations");
-}
-
-export async function generateLeadMagnet(title: string, content: string, optimization?: ApiOptimizationSettings) {
-  const prompt = `Create a Lead Magnet (Checklist, Template, or Summary) for: ${title}. Content: ${content.substring(0, 1000)}`;
-
-  const response = await callGeminiApi({
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          type: { type: Type.STRING },
-          title: { type: Type.STRING },
-          content: { type: Type.STRING, description: "Markdown or HTML content for the lead magnet" }
         },
-        required: ["type", "title", "content"]
-      }
+        opt
+      );
+
+      return safeParseJson(response.text, "Image metadata");
     }
-  }, optimization);
-
-  return safeParseJson(response.text, "Lead magnet");
+  );
 }
 
-export async function generateSEOAnalysis(article: { title: string; content: string }, optimization: ApiOptimizationSettings = { level: "balanced", dailyTokenBudget: 0, autoFlashForUtilities: true, enableCaching: true, maxArticleTokens: 1500, maxUtilityTokens: 300, contextLimit: 2000 }) {
-  const prompt = `Analyze the SEO for this article concisely:
-  Title: ${article.title}
-  Content: ${article.content.substring(0, optimization.contextLimit)}
-  
-  Provide an overall SEO score (0-100), readabilityScore (0-100), an optimized metaDescription (<= 155 characters), top suggestions, and target keywords.`;
+export async function analyzeContentIntent(
+  title: string,
+  content: string,
+  optimization?: ApiOptimizationSettings
+) {
+  const opt = mergeOptimizationSettings(optimization);
+  const cleanSnippet = stripHtmlForPrompt(content, Math.min(opt.contextLimit, 1200));
 
-  const response = await callGeminiApi({
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          score: { type: Type.NUMBER },
-          readabilityScore: { type: Type.NUMBER },
-          metaDescription: { type: Type.STRING },
-          suggestions: { type: Type.ARRAY, items: { type: Type.STRING } },
-          keywords: { type: Type.ARRAY, items: { type: Type.STRING } },
-        },
-        required: ["score", "readabilityScore", "metaDescription", "suggestions", "keywords"],
-      },
-    },
-  }, optimization);
+  return withCache(
+    opt.enableCaching,
+    "analyzeIntent_v2",
+    { title, cleanSnippet: cleanSnippet.slice(0, 450) },
+    async () => {
+      const prompt = `Analyze search intent (Informational, Transactional, Navigational) and improvements for:
+Title: ${title}
+Content: ${cleanSnippet}`;
 
-  const text = response.text;
-  if (!text) throw new Error("No SEO analysis generated");
-  const parsed = safeParseJson<any>(text, "SEO analysis");
-  return {
-    score: typeof parsed?.score === "number" ? parsed.score : 80,
-    readabilityScore: typeof parsed?.readabilityScore === "number" ? parsed.readabilityScore : (typeof parsed?.score === "number" ? parsed.score : 80),
-    metaDescription: typeof parsed?.metaDescription === "string" ? parsed.metaDescription : "",
-    suggestions: Array.isArray(parsed?.suggestions) ? parsed.suggestions : [],
-    keywords: Array.isArray(parsed?.keywords) ? parsed.keywords : [],
-  };
-}
-
-export async function findSponsoredOpportunities(topic: string, optimization?: ApiOptimizationSettings) {
-  const prompt = `Find potential sponsored content opportunities or brands for: ${topic}`;
-
-  const response = await withRetry(() => callGeminiApi({
-    contents: prompt,
-    config: {
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.ARRAY,
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            brandName: { type: Type.STRING },
-            relevance: { type: Type.STRING },
-            contactStrategy: { type: Type.STRING }
+      const response = await withRetry(() =>
+        callGeminiApi(
+          {
+            contents: prompt,
+            taskType: "utility",
+            config: {
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  intent: { type: Type.STRING },
+                  confidence: { type: Type.NUMBER },
+                  suggestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+                },
+                required: ["intent", "confidence", "suggestions"],
+              },
+            },
           },
-          required: ["brandName", "relevance", "contactStrategy"]
-        }
-      }
-    }
-  }, optimization));
+          opt
+        )
+      );
 
-  return safeParseJson(response.text, "Sponsored opportunities");
+      return safeParseJson(response.text, "Content intent analysis");
+    }
+  );
+}
+
+export async function suggestContentRefresh(
+  article: { title: string; content: string; createdAt: number },
+  optimization?: ApiOptimizationSettings
+) {
+  const opt = mergeOptimizationSettings(optimization);
+  const cleanSnippet = stripHtmlForPrompt(article.content, Math.min(opt.contextLimit, 1200));
+
+  return withCache(
+    opt.enableCaching,
+    "suggestRefresh_v2",
+    { title: article.title, createdAt: article.createdAt, cleanSnippet: cleanSnippet.slice(0, 400) },
+    async () => {
+      const prompt = `Suggest updates for article published on ${new Date(article.createdAt).toLocaleDateString()}:
+Title: ${article.title}
+Content: ${cleanSnippet}`;
+
+      const response = await withRetry(() =>
+        callGeminiApi(
+          {
+            contents: prompt,
+            taskType: "utility",
+            config: {
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    section: { type: Type.STRING },
+                    suggestion: { type: Type.STRING },
+                    priority: { type: Type.STRING, enum: ["low", "medium", "high"] },
+                  },
+                  required: ["section", "suggestion", "priority"],
+                },
+              },
+            },
+          },
+          opt
+        )
+      );
+
+      return safeParseJson(response.text, "Content refresh suggestions");
+    }
+  );
+}
+
+export async function suggestAffiliateLinks(
+  content: string,
+  optimization?: ApiOptimizationSettings
+) {
+  const opt = mergeOptimizationSettings(optimization);
+  const cleanSnippet = stripHtmlForPrompt(content, Math.min(opt.contextLimit, 1600));
+
+  return withCache(
+    opt.enableCaching,
+    "affiliateLinks_v2",
+    { cleanSnippet: cleanSnippet.slice(0, 500) },
+    async () => {
+      const prompt = `Identify 4 relevant keywords and educational products/books/software for affiliate links in: ${cleanSnippet}`;
+
+      const response = await withRetry(() =>
+        callGeminiApi(
+          {
+            contents: prompt,
+            taskType: "utility",
+            config: {
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    keyword: { type: Type.STRING },
+                    suggestedProduct: { type: Type.STRING },
+                    reason: { type: Type.STRING },
+                  },
+                  required: ["keyword", "suggestedProduct", "reason"],
+                },
+              },
+            },
+          },
+          opt
+        )
+      );
+
+      return safeParseJson(response.text, "Affiliate link suggestions");
+    }
+  );
+}
+
+export async function suggestProductRecommendations(
+  content: string,
+  optimization?: ApiOptimizationSettings
+) {
+  const opt = mergeOptimizationSettings(optimization);
+  const cleanSnippet = stripHtmlForPrompt(content, Math.min(opt.contextLimit, 1600));
+
+  return withCache(
+    opt.enableCaching,
+    "productRecs_v2",
+    { cleanSnippet: cleanSnippet.slice(0, 500) },
+    async () => {
+      const prompt = `Suggest 3 relevant educational products to feature in this content: ${cleanSnippet}`;
+
+      const response = await withRetry(() =>
+        callGeminiApi(
+          {
+            contents: prompt,
+            taskType: "utility",
+            config: {
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    productName: { type: Type.STRING },
+                    description: { type: Type.STRING },
+                    whyFeature: { type: Type.STRING },
+                  },
+                  required: ["productName", "description", "whyFeature"],
+                },
+              },
+            },
+          },
+          opt
+        )
+      );
+
+      return safeParseJson(response.text, "Product recommendations");
+    }
+  );
+}
+
+export async function generateLeadMagnet(
+  title: string,
+  content: string,
+  optimization?: ApiOptimizationSettings
+) {
+  const opt = mergeOptimizationSettings(optimization);
+  const cleanSnippet = stripHtmlForPrompt(content, Math.min(opt.contextLimit, 1200));
+
+  return withCache(
+    opt.enableCaching,
+    "leadMagnet_v2",
+    { title, cleanSnippet: cleanSnippet.slice(0, 400) },
+    async () => {
+      const prompt = `Create a concise Lead Magnet (Checklist, Template, or Summary) for: ${title}. Content: ${cleanSnippet}`;
+
+      const response = await callGeminiApi(
+        {
+          contents: prompt,
+          taskType: "utility",
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                type: { type: Type.STRING },
+                title: { type: Type.STRING },
+                content: { type: Type.STRING },
+              },
+              required: ["type", "title", "content"],
+            },
+          },
+        },
+        opt
+      );
+
+      return safeParseJson(response.text, "Lead magnet");
+    }
+  );
+}
+
+export async function generateSEOAnalysis(
+  article: { title: string; content: string },
+  optimization: ApiOptimizationSettings = DEFAULT_OPT
+) {
+  const opt = mergeOptimizationSettings(optimization);
+  const cleanSnippet = stripHtmlForPrompt(article.content, opt.contextLimit);
+
+  return withCache(
+    opt.enableCaching,
+    "seoAnalysis_v2",
+    { title: article.title, cleanSnippet: cleanSnippet.slice(0, 600) },
+    async () => {
+      const prompt = `Analyze the SEO for this article concisely:
+Title: ${article.title}
+Content: ${cleanSnippet}
+
+Provide overall SEO score (0-100), readabilityScore (0-100), optimized metaDescription (<=155 chars), top 4 suggestions, and 6 target keywords.`;
+
+      const response = await callGeminiApi(
+        {
+          contents: prompt,
+          taskType: "utility",
+          config: {
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                score: { type: Type.NUMBER },
+                readabilityScore: { type: Type.NUMBER },
+                metaDescription: { type: Type.STRING },
+                suggestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+                keywords: { type: Type.ARRAY, items: { type: Type.STRING } },
+              },
+              required: ["score", "readabilityScore", "metaDescription", "suggestions", "keywords"],
+            },
+          },
+        },
+        opt
+      );
+
+      const text = response.text;
+      if (!text) throw new Error("No SEO analysis generated");
+      const parsed = safeParseJson<any>(text, "SEO analysis");
+      return {
+        score: typeof parsed?.score === "number" ? parsed.score : 80,
+        readabilityScore: typeof parsed?.readabilityScore === "number" ? parsed.readabilityScore : typeof parsed?.score === "number" ? parsed.score : 80,
+        metaDescription: typeof parsed?.metaDescription === "string" ? parsed.metaDescription : "",
+        suggestions: Array.isArray(parsed?.suggestions) ? parsed.suggestions : [],
+        keywords: Array.isArray(parsed?.keywords) ? parsed.keywords : [],
+      };
+    }
+  );
+}
+
+export async function findSponsoredOpportunities(
+  topic: string,
+  optimization?: ApiOptimizationSettings
+) {
+  const opt = mergeOptimizationSettings(optimization);
+  return withCache(
+    opt.enableCaching,
+    "sponsoredOps_v2",
+    { topic: topic.trim().toLowerCase() },
+    async () => {
+      const prompt = `Find 4 potential sponsored content partners or Kenyan education brands for: ${topic}`;
+
+      const response = await withRetry(() =>
+        callGeminiApi(
+          {
+            contents: prompt,
+            taskType: "utility",
+            config: {
+              responseMimeType: "application/json",
+              responseSchema: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    brandName: { type: Type.STRING },
+                    relevance: { type: Type.STRING },
+                    contactStrategy: { type: Type.STRING },
+                  },
+                  required: ["brandName", "relevance", "contactStrategy"],
+                },
+              },
+            },
+          },
+          opt
+        )
+      );
+
+      return safeParseJson(response.text, "Sponsored opportunities");
+    }
+  );
 }

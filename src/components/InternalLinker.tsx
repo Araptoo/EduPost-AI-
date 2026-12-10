@@ -5,33 +5,51 @@ import {
   Link as LinkIcon, 
   Search, 
   Check, 
-  HelpCircle, 
   Layers, 
-  ArrowRight, 
   Plus, 
   Compass, 
   List, 
   Layout, 
-  Maximize, 
   CheckCircle,
   FileText,
-  Bookmark
+  Bookmark,
+  RefreshCw,
+  Wrench,
+  Calendar
 } from "lucide-react";
 import { generateInternalLinkSuggestions, generateAutomaticInterlinkSuggestions } from "../lib/gemini";
-import { ArticleDraft, ApiOptimizationSettings } from "../types";
+import { ArticleDraft, ApiOptimizationSettings, PublishedCatalogEntry, WPSite } from "../types";
+import {
+  buildOrganizedRelatedLinksHtml,
+  detectUnverifiedRelatedLinks,
+  findSmartRelatedCatalogLinks,
+  isLivePublishedPermalink,
+  normalizeCatalogHost,
+  replaceOrInjectRelatedLinksHtml,
+} from "../lib/publishedCatalog";
 
 export default function InternalLinker({ 
   article, 
   allDrafts, 
   onInsertLink,
   onUpdateContent,
-  optimization
+  optimization,
+  publishedCatalog = [],
+  targetSite,
+  onSyncCatalog,
+  isSyncingCatalog = false,
+  downloadUrls = [],
 }: { 
   article: { title: string; content: string }; 
   allDrafts: ArticleDraft[]; 
   onInsertLink: (text: string, url: string) => void;
   onUpdateContent?: (newContent: string) => void;
   optimization?: ApiOptimizationSettings;
+  publishedCatalog?: PublishedCatalogEntry[];
+  targetSite?: WPSite;
+  onSyncCatalog?: () => Promise<void> | void;
+  isSyncingCatalog?: boolean;
+  downloadUrls?: string[];
 }) {
   // Navigation tabs
   const [activeTab, setActiveTab] = useState<"inline" | "bundler">("bundler");
@@ -42,6 +60,9 @@ export default function InternalLinker({
 
   // States for Interlink Bundler
   const [searchQuery, setSearchQuery] = useState("");
+  const [categoryFilter, setCategoryFilter] = useState("all");
+  const [tagFilter, setTagFilter] = useState("all");
+  const [sortMode, setSortMode] = useState<"site_date" | "newest" | "title">("site_date");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bundleHeader, setBundleHeader] = useState("Recommended Reading");
   const [bundleStyle, setBundleStyle] = useState<"list" | "callout" | "grid">("callout");
@@ -50,25 +71,115 @@ export default function InternalLinker({
   const [isRecommending, setIsRecommending] = useState(false);
   const [insertSuccess, setInsertSuccess] = useState(false);
 
-  // Helper to extract clean content of drafts
+  const targetSiteHost = useMemo(
+    () => normalizeCatalogHost(targetSite?.wpUrl),
+    [targetSite?.wpUrl]
+  );
+
+  // Merge verified PublishedCatalog entries with live/local drafts
   const availableItems = useMemo(() => {
-    return allDrafts.map(d => {
+    const normalizeUrlKey = (u: string) =>
+      u.trim().toLowerCase().replace(/^https?:\/\/(?:www\.)?/i, "").replace(/\/+$/, "");
+
+    const byUrl = new Map<string, {
+      id: string;
+      title: string;
+      url: string;
+      type: string;
+      status: string;
+      isVerifiedLive: boolean;
+      categories: string[];
+      tags: string[];
+      seoKeywords: string[];
+      siteHost: string;
+      publishedAt: number;
+      grade?: string | null;
+    }>();
+    const seenIds = new Set<string>();
+
+    for (const c of publishedCatalog) {
+      if (!isLivePublishedPermalink(c.url)) continue;
+      if (c.title.trim() === article.title.trim()) continue;
+      const normUrl = normalizeUrlKey(c.url);
+      if (!normUrl || byUrl.has(normUrl) || seenIds.has(c.id)) continue;
+      seenIds.add(c.id);
+      byUrl.set(normUrl, {
+        id: c.id,
+        title: c.title,
+        url: c.url,
+        type: c.postType === "doc" ? "notes" : c.postType === "page" ? "page" : "resource",
+        status: "published",
+        isVerifiedLive: true,
+        categories: c.categories || [],
+        tags: c.tags || [],
+        seoKeywords: [...(c.categories || []), ...(c.tags || [])],
+        siteHost: c.siteHost,
+        publishedAt: c.publishedAt || c.updatedAt || 0,
+        grade: c.grade || null,
+      });
+    }
+
+    for (const d of allDrafts) {
       const activeVersion = (d.versions || []).find(v => v.id === d.activeVersionId) || (d.versions || [])[0];
       const title = activeVersion?.title || "Untitled Draft";
-      
-      // Determine clean URL
-      const url = activeVersion?.publishedUrl || d.publishedUrl || `/articles/${title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "")}`;
-      
-      return {
-        id: d.id,
+      if (!title || title === "Untitled" || title === article.title) continue;
+
+      const rawPubUrl = activeVersion?.publishedUrl || d.publishedUrl || "";
+      const hasLiveUrl = isLivePublishedPermalink(rawPubUrl);
+      const fallbackUrl = `/articles/${title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "")}`;
+      const url = hasLiveUrl ? rawPubUrl : fallbackUrl;
+      const normUrl = normalizeUrlKey(url);
+      if (!normUrl || byUrl.has(normUrl)) continue;
+      const itemId = seenIds.has(d.id) ? `draft_${d.id}` : d.id;
+      if (seenIds.has(itemId)) continue;
+      seenIds.add(itemId);
+
+      byUrl.set(normUrl, {
+        id: itemId,
         title,
         url,
-        type: d.type || "article", // 'article' or 'resource'
+        type: d.type || "article",
         status: activeVersion?.status || "draft",
-        seoKeywords: activeVersion?.seoKeywords || []
-      };
-    }).filter(item => item.title && item.title !== "Untitled" && item.title !== article.title);
-  }, [allDrafts, article.title]);
+        isVerifiedLive: hasLiveUrl,
+        categories: activeVersion?.categories || [],
+        tags: activeVersion?.tags || [],
+        seoKeywords: activeVersion?.seoKeywords || [],
+        siteHost: normalizeCatalogHost(rawPubUrl),
+        publishedAt: activeVersion?.createdAt || d.createdAt || 0,
+        grade: d.notesHierarchy?.grade || activeVersion?.resourceData?.grade || null,
+      });
+    }
+
+    return Array.from(byUrl.values());
+  }, [publishedCatalog, allDrafts, article.title]);
+
+  const verifiedUrlSet = useMemo(
+    () => new Set(availableItems.filter((i) => i.isVerifiedLive).map((i) => i.url)),
+    [availableItems]
+  );
+
+  const linkAudit = useMemo(
+    () =>
+      detectUnverifiedRelatedLinks({
+        html: article.content || "",
+        verifiedUrls: verifiedUrlSet,
+        downloadUrls: new Set(downloadUrls || []),
+      }),
+    [article.content, verifiedUrlSet, downloadUrls]
+  );
+
+  const facetOptions = useMemo(() => {
+    const cats = new Set<string>();
+    const tags = new Set<string>();
+    for (const item of availableItems) {
+      for (const c of item.categories) cats.add(c);
+      for (const t of item.tags) tags.add(t);
+    }
+    return {
+      categories: Array.from(cats).sort(),
+      tags: Array.from(tags).sort(),
+    };
+  }, [availableItems]);
 
   // Compute Word & Paragraph density for placing inbetween
   const textSlices = useMemo(() => {
@@ -84,16 +195,57 @@ export default function InternalLinker({
     };
   }, [article.content]);
 
-  // Filter available articles for manual selection List
+  // Filter & organize available articles by Category, Tag, Site, and Published Date
   const filteredItems = useMemo(() => {
-    if (!searchQuery.trim()) return availableItems;
-    const query = searchQuery.toLowerCase();
-    return availableItems.filter(item => 
-      item.title.toLowerCase().includes(query) || 
-      item.type.toLowerCase().includes(query) ||
-      item.seoKeywords.some(k => k.toLowerCase().includes(query))
-    );
-  }, [availableItems, searchQuery]);
+    const query = searchQuery.trim().toLowerCase();
+    return availableItems
+      .filter((item) => {
+        if (categoryFilter !== "all" && !item.categories.includes(categoryFilter)) return false;
+        if (tagFilter !== "all" && !item.tags.includes(tagFilter)) return false;
+        if (query) {
+          const hay = `${item.title} ${item.type} ${item.url} ${item.categories.join(" ")} ${item.seoKeywords.join(" ")}`.toLowerCase();
+          if (!hay.includes(query)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        if (sortMode === "title") {
+          return a.title.localeCompare(b.title);
+        }
+        if (sortMode === "site_date" && targetSiteHost) {
+          const aMatch = a.siteHost === targetSiteHost ? 1 : 0;
+          const bMatch = b.siteHost === targetSiteHost ? 1 : 0;
+          if (aMatch !== bMatch) return bMatch - aMatch;
+        }
+        if (a.isVerifiedLive !== b.isVerifiedLive) {
+          return a.isVerifiedLive ? -1 : 1;
+        }
+        return (b.publishedAt || 0) - (a.publishedAt || 0);
+      });
+  }, [availableItems, searchQuery, categoryFilter, tagFilter, sortMode, targetSiteHost]);
+
+  const handleAutoRepairDeadLinks = () => {
+    if (!onUpdateContent) return;
+    const verifiedMatches = findSmartRelatedCatalogLinks({
+      catalog: publishedCatalog,
+      drafts: allDrafts,
+      targetSiteHost,
+      currentTitle: article.title,
+      maxLinks: 4,
+    });
+    const replacementBlock =
+      verifiedMatches.length > 0
+        ? buildOrganizedRelatedLinksHtml({
+            links: verifiedMatches,
+            heading: bundleHeader.trim() || "Related Resources & Revision Guides",
+            style: bundleStyle === "grid" ? "grid" : bundleStyle === "list" ? "list" : "grouped",
+          })
+        : "";
+    const repaired = replaceOrInjectRelatedLinksHtml(article.content || "", replacementBlock);
+    onUpdateContent(repaired);
+    setInsertSuccess(true);
+    setTimeout(() => setInsertSuccess(false), 3000);
+  };
 
   // Toggle checklist
   const toggleItemSelection = (id: string) => {
@@ -228,18 +380,16 @@ export default function InternalLinker({
     setTimeout(() => setInsertSuccess(false), 3000);
   };
 
-  // Inline suggestion generation wrapper
+  // Inline suggestion generation wrapper (strictly using verified live URLs)
   const handleGenerateInline = async () => {
     setIsGeneratingInline(true);
     try {
-      const allArticles = allDrafts
-        .map(d => {
-          const activeVersion = (d.versions || []).find(v => v.id === d.activeVersionId) || (d.versions || [])[0];
-          return { title: activeVersion?.title || "Untitled", url: activeVersion?.publishedUrl || "" };
-        })
-        .filter(a => a.url);
+      const liveArticles = availableItems
+        .filter((i) => i.isVerifiedLive && (!targetSiteHost || !i.siteHost || i.siteHost === targetSiteHost))
+        .slice(0, 60)
+        .map((i) => ({ title: i.title, url: i.url }));
       
-      const result = await generateInternalLinkSuggestions(article, allArticles, optimization);
+      const result = await generateInternalLinkSuggestions(article, liveArticles, optimization);
       setInlineSuggestions(result);
     } catch (err) {
       console.error("Failed to generate inline internal links:", err);
@@ -277,6 +427,44 @@ export default function InternalLinker({
       </div>
 
       <div className="p-5">
+        {linkAudit.suspiciousLinks.length > 0 && onUpdateContent && (
+          <div className="mb-4 p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-xs font-bold text-amber-800 dark:text-amber-300">
+                {linkAudit.suspiciousLinks.length} unverified or placeholder link{linkAudit.suspiciousLinks.length === 1 ? "" : "s"} detected
+              </div>
+              <button
+                type="button"
+                onClick={handleAutoRepairDeadLinks}
+                className="px-2.5 py-1 text-[11px] font-bold bg-amber-600 hover:bg-amber-700 text-white rounded-lg inline-flex items-center gap-1 transition-colors shrink-0"
+              >
+                <Wrench className="w-3 h-3" />
+                Auto-Repair Links
+              </button>
+            </div>
+            <p className="text-[10px] text-amber-800/80 dark:text-amber-300/80 leading-snug">
+              Replaces unverified or dead URLs (like "{linkAudit.suspiciousLinks[0]?.text.slice(0, 42)}...") with live indexed links from your catalog.
+            </p>
+          </div>
+        )}
+
+        {onSyncCatalog && (
+          <div className="mb-3 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+            <span>
+              Catalog: <strong className="text-foreground">{availableItems.filter((i) => i.isVerifiedLive).length}</strong> live URLs indexed
+            </span>
+            <button
+              type="button"
+              onClick={() => onSyncCatalog()}
+              disabled={isSyncingCatalog || !targetSite}
+              className="px-2.5 py-1 text-[11px] font-bold bg-info/10 text-info hover:bg-info/20 rounded-lg inline-flex items-center gap-1 disabled:opacity-50"
+            >
+              {isSyncingCatalog ? <Loader2 className="w-3 h-3 animate-spin" /> : <RefreshCw className="w-3 h-3" />}
+              Sync WP Links
+            </button>
+          </div>
+        )}
+
         {/* TAB 1: INTERLINK BUNDLER (New Requested Feature) */}
         {activeTab === "bundler" && (
           <div className="space-y-4">
@@ -322,16 +510,48 @@ export default function InternalLinker({
                 )}
               </div>
 
-              {/* Search filter bar */}
+              {/* Search & Facet filter bars (Category / Tag / Date) */}
               <div className="relative">
                 <Search className="absolute left-2.5 top-2.5 w-3.5 h-3.5 text-muted-foreground" />
                 <input
                   type="text"
-                  placeholder="Search pages or articles..."
+                  placeholder="Search pages, grades, or articles..."
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   className="w-full text-xs pl-8 pr-3 py-2 bg-background border border-border rounded-xl focus:ring-1 focus:ring-primary focus:border-primary outline-none"
                 />
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5">
+                <select
+                  value={categoryFilter}
+                  onChange={(e) => setCategoryFilter(e.target.value)}
+                  className="text-[11px] bg-background border border-border rounded-lg px-2 py-1 text-foreground outline-none"
+                >
+                  <option value="all">All Categories</option>
+                  {facetOptions.categories.map((c) => (
+                    <option key={c} value={c}>{c}</option>
+                  ))}
+                </select>
+                <select
+                  value={tagFilter}
+                  onChange={(e) => setTagFilter(e.target.value)}
+                  className="text-[11px] bg-background border border-border rounded-lg px-2 py-1 text-foreground outline-none"
+                >
+                  <option value="all">All Tags</option>
+                  {facetOptions.tags.map((t) => (
+                    <option key={t} value={t}>{t}</option>
+                  ))}
+                </select>
+                <select
+                  value={sortMode}
+                  onChange={(e) => setSortMode(e.target.value as any)}
+                  className="text-[11px] bg-background border border-border rounded-lg px-2 py-1 text-foreground outline-none"
+                >
+                  <option value="site_date">Site + Recent</option>
+                  <option value="newest">Newest Date</option>
+                  <option value="title">A–Z Title</option>
+                </select>
               </div>
 
               {/* Selection scroll list */}
@@ -365,21 +585,34 @@ export default function InternalLinker({
                           </div>
                           
                           <div className="flex-1 min-w-0">
-                            <div className="flex items-center gap-1.5 mb-0.5">
+                            <div className="flex flex-wrap items-center gap-1.5 mb-0.5">
                               {item.type === "resource" ? (
                                 <span className="px-1.5 py-0.2 bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 font-bold text-[9px] rounded uppercase tracking-wider">
-                                  Resource Page
+                                  Resource
                                 </span>
                               ) : (
                                 <span className="px-1.5 py-0.2 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 font-bold text-[9px] rounded uppercase tracking-wider">
-                                  Post
+                                  {item.type === "notes" ? "Notes" : item.type === "page" ? "Page" : "Post"}
                                 </span>
                               )}
-                              {item.status === "published" && (
-                                <span className="text-[10px] text-green-500 dark:text-green-400">&bull; Published</span>
+                              {item.isVerifiedLive ? (
+                                <span className="text-[10px] text-emerald-600 dark:text-emerald-400 font-medium">&bull; Verified URL</span>
+                              ) : (
+                                <span className="text-[10px] text-amber-600 dark:text-amber-400">&bull; Draft</span>
+                              )}
+                              {item.publishedAt > 0 && (
+                                <span className="text-[9px] text-muted-foreground inline-flex items-center gap-0.5">
+                                  <Calendar className="w-2.5 h-2.5" />
+                                  {new Date(item.publishedAt).toLocaleDateString()}
+                                </span>
                               )}
                             </div>
                             <div className="font-medium text-foreground truncate">{item.title}</div>
+                            {item.categories.length > 0 && (
+                              <div className="text-[10px] text-muted-foreground truncate">
+                                {item.categories.slice(0, 3).join(" · ")}
+                              </div>
+                            )}
                           </div>
                         </div>
                       );

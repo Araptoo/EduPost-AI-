@@ -36,6 +36,12 @@ import {
 } from "../src/lib/curriculumHierarchy";
 import { isValidUserId } from "./securityPin";
 import {
+  DEFAULT_GEMINI_PROVIDER,
+  mergeOptimizationSettings,
+  selectModelAndThinking,
+} from "../src/lib/aiOptimization";
+import { getQuotaStatus, markServerCreditDepleted, recordServerAiUsage } from "./aiUsageLedger";
+import {
   StoredLessonUnit,
   StoredNotesSession,
   loadStoredSession,
@@ -47,6 +53,15 @@ import {
   resolveWpFlatTerms,
   resolveWpHierarchyChain,
 } from "./wpPublishHelper";
+import {
+  isLivePublishedPermalink,
+  normalizeCatalogHost,
+  upsertPublishedCatalogEntries,
+} from "./publishedCatalog";
+import {
+  buildPrimarySchemaNode,
+  submitIndexNowAndPingSitemap,
+} from "./seoOperations";
 
 interface InternalNotesJobRecord extends NotesGenerationJob {
   personaInstructions?: string;
@@ -247,6 +262,19 @@ const NOTES_UNIT_RESPONSE_SCHEMA = {
     internal_links_used: {
       type: Type.ARRAY,
       items: { type: Type.STRING },
+    },
+    unit_summaries: {
+      type: Type.ARRAY,
+      description:
+        "For 0.0 Subject Hub posts only: concise 1-line learner focus descriptions keyed by each sub-strand slug.",
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          slug: { type: Type.STRING },
+          focus: { type: Type.STRING },
+        },
+        required: ["slug", "focus"],
+      },
     },
     skipped_or_flagged_notes: {
       type: Type.ARRAY,
@@ -471,12 +499,210 @@ function ensureNavigationFooter(params: {
   return out;
 }
 
+function buildFallbackLessonFocus(u: StoredLessonUnit, subject: string): string {
+  const cleaned = String(u.rawText || "")
+    .replace(/[#*_`>|]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const withoutHeading = cleaned
+    .replace(new RegExp(`^.*?(?:${u.subStrandCode.replace(".", "\\.")}|${u.title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})\\s*[:.-]*\\s*`, "i"), "")
+    .trim();
+  const sentenceMatch = withoutHeading.match(/^([A-Z][^.!?]{24,135}[.!?])/);
+  if (sentenceMatch?.[1]) {
+    return sentenceMatch[1];
+  }
+  return `Comprehensive ${subject} notes, key concepts, worked examples, and revision activities on ${u.title}.`;
+}
+
+function ensureOverviewHubStructure(params: {
+  html: string;
+  unit: StoredLessonUnit;
+  activeUnits: StoredLessonUnit[];
+  destination: NotesPublishDestinationConfig;
+  urlBasePrefix: string;
+  seriesParentSlugFallback?: string;
+  grade: string;
+  subject: string;
+  parsedUnitSummaries: any[];
+  faqs: FaqItem[];
+}): string {
+  const {
+    unit,
+    activeUnits,
+    destination,
+    urlBasePrefix,
+    seriesParentSlugFallback,
+    grade,
+    subject,
+    parsedUnitSummaries,
+    faqs,
+  } = params;
+
+  let out = String(params.html || "")
+    .replace(/<section[^>]*class=["'][^"']*curriculum-hub-directory[^"']*["'][^>]*>[\s\S]*?<\/section>/gi, "")
+    .replace(/<section[^>]*class=["'][^"']*curriculum-hub-faqs[^"']*["'][^>]*>[\s\S]*?<\/section>/gi, "")
+    .trim();
+
+  const summaryBySlug = new Map<string, string>();
+  for (const item of parsedUnitSummaries || []) {
+    if (item?.slug && item?.focus) {
+      summaryBySlug.set(String(item.slug).trim().toLowerCase(), String(item.focus).trim());
+    }
+  }
+
+  const lessonUnits = activeUnits
+    .filter((u) => u.id !== unit.id && u.subStrandCode !== "0.0" && !u.isFrontMatter)
+    .sort((a, b) => {
+      const orderDiff = (a.menuOrder ?? 999999) - (b.menuOrder ?? 999999);
+      return orderDiff !== 0 ? orderDiff : a.index - b.index;
+    });
+
+  const strandGroups: { label: string; lessons: StoredLessonUnit[] }[] = [];
+  const strandGroupMap = new Map<string, { label: string; lessons: StoredLessonUnit[] }>();
+
+  for (const lesson of lessonUnits) {
+    const canon = normalizeCanonicalStrand(lesson.strandCode, lesson.strandTitle);
+    let grp = strandGroupMap.get(canon.canonicalLabel);
+    if (!grp) {
+      grp = { label: canon.canonicalLabel, lessons: [] };
+      strandGroupMap.set(canon.canonicalLabel, grp);
+      strandGroups.push(grp);
+    }
+    grp.lessons.push(lesson);
+  }
+
+  const directorySections = strandGroups
+    .map((grp) => {
+      const listItems = grp.lessons
+        .map((lesson) => {
+          const href = formatUnitUrl({
+            destination,
+            basePrefix: urlBasePrefix,
+            slug: lesson.slug,
+            seriesParentSlugFallback,
+          });
+          const focus =
+            summaryBySlug.get(lesson.slug.toLowerCase()) ||
+            buildFallbackLessonFocus(lesson, subject);
+          return `<li><a href="${escapeHtml(href)}" data-unit-slug="${escapeHtml(lesson.slug)}"><strong>${escapeHtml(lesson.subStrandCode)} ${escapeHtml(lesson.title)}</strong></a> &mdash; ${escapeHtml(focus)}</li>`;
+        })
+        .join("\n    ");
+      return `  <h3>${escapeHtml(grp.label)}</h3>\n  <ol class="curriculum-strand-lessons">\n    ${listItems}\n  </ol>`;
+    })
+    .join("\n");
+
+  const directoryBlock = lessonUnits.length > 0
+    ? `<section class="curriculum-hub-directory" aria-label="Complete Curriculum Contents">\n  <h2>Complete Curriculum Contents &amp; Lesson Links</h2>\n  <p>Browse all ${lessonUnits.length} structured sub-strand lessons across ${strandGroups.length} major curriculum strand${strandGroups.length === 1 ? "" : "s"} for ${escapeHtml(grade)} ${escapeHtml(subject)} (Term 1, Term 2 &amp; Term 3). Click any lesson title below to open complete study notes and revision exercises:</p>\n${directorySections}\n</section>`
+    : "";
+
+  const faqBlock =
+    faqs.length > 0 && !/<details\b/i.test(out)
+      ? `<section class="curriculum-hub-faqs" aria-label="Frequently Asked Questions">\n  <h2>Frequently Asked Questions (${escapeHtml(grade)} ${escapeHtml(subject)})</h2>\n  ${faqs
+          .slice(0, 5)
+          .map(
+            (f) =>
+              `<details>\n    <summary><strong>${escapeHtml(f.question)}</strong></summary>\n    <p>${escapeHtml(f.answer)}</p>\n  </details>`
+          )
+          .join("\n  ")}\n</section>`
+      : "";
+
+  const extraBlocks = [directoryBlock, faqBlock].filter(Boolean).join("\n\n");
+  if (extraBlocks) {
+    const navMatch = out.match(/<nav\b[^>]*lesson-navigation/i);
+    if (navMatch && navMatch.index !== undefined) {
+      out = `${out.slice(0, navMatch.index).trim()}\n\n${extraBlocks}\n\n${out.slice(navMatch.index).trim()}`;
+    } else {
+      out = `${out}\n\n${extraBlocks}`;
+    }
+  }
+
+  return out;
+}
+
+function rewriteHtmlWithLiveUrls(params: {
+  html: string;
+  slugToLiveUrl: Map<string, string>;
+  endpoints: ReturnType<typeof resolveWpEndpointsForDestination>;
+  destination: NotesPublishDestinationConfig;
+  urlBasePrefix: string;
+  resolvedParentPageSlug?: string;
+}): { html: string; changed: boolean } {
+  const {
+    slugToLiveUrl,
+    endpoints,
+    destination,
+    urlBasePrefix,
+    resolvedParentPageSlug,
+  } = params;
+  let rewritten = params.html;
+  let changed = false;
+
+  for (const [slug, liveUrl] of slugToLiveUrl.entries()) {
+    if (!slug || !liveUrl) continue;
+    const escapedSlug = slug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+    // 1. Direct data-unit-slug attribute matching on <a> tags (supports any permalink structure)
+    const slugAttrRegex = new RegExp(
+      `<a\\b([^>]*?)data-unit-slug=["']${escapedSlug}["']([^>]*)>`,
+      "gi"
+    );
+    rewritten = rewritten.replace(slugAttrRegex, (fullMatch, before, after) => {
+      const combined = `${before}data-unit-slug="${slug}"${after}`;
+      const hrefMatch = combined.match(/\bhref=(["'])([^"']*)\1/i);
+      if (hrefMatch && hrefMatch[2] === liveUrl) {
+        return fullMatch;
+      }
+      changed = true;
+      if (hrefMatch) {
+        return `<a${combined.replace(/\bhref=(["'])([^"']*)\1/i, `href="${liveUrl}"`)}>`;
+      }
+      return `<a href="${liveUrl}"${combined}>`;
+    });
+
+    // 2. Fallback candidate href replacements inside body/navigation links
+    const candidates = Array.from(
+      new Set(
+        [
+          `/${slug}/`,
+          `/${slug}`,
+          `/${endpoints.docsBaseSlug}/${slug}/`,
+          resolvedParentPageSlug ? `/${resolvedParentPageSlug}/${slug}/` : "",
+          destination.customPostType ? `/${destination.customPostType}/${slug}/` : "",
+          formatUnitUrl({
+            destination,
+            basePrefix: urlBasePrefix,
+            slug,
+            seriesParentSlugFallback: resolvedParentPageSlug,
+          }),
+          urlBasePrefix ? `${urlBasePrefix}/${slug}/` : "",
+        ].filter(Boolean)
+      )
+    );
+
+    for (const candidateHref of candidates) {
+      if (candidateHref === liveUrl) continue;
+      const attrDouble = `href="${candidateHref}"`;
+      const attrSingle = `href='${candidateHref}'`;
+      if (rewritten.includes(attrDouble)) {
+        rewritten = rewritten.replaceAll(attrDouble, `href="${liveUrl}"`);
+        changed = true;
+      }
+      if (rewritten.includes(attrSingle)) {
+        rewritten = rewritten.replaceAll(attrSingle, `href="${liveUrl}"`);
+        changed = true;
+      }
+    }
+  }
+
+  return { html: rewritten, changed };
+}
+
 async function generateSingleNotesUnit(params: {
   job: InternalNotesJobRecord;
   session: StoredNotesSession;
   unit: StoredLessonUnit;
   activeUnits: StoredLessonUnit[];
-}): Promise<NotesGenerationUnitResult> {
+}): Promise<{ unitResult: NotesGenerationUnitResult; billedCostUsd: number }> {
   const { job, session, unit, activeUnits } = params;
 
   const apiKey =
@@ -494,7 +720,26 @@ async function generateSingleNotesUnit(params: {
     httpOptions: { headers: { "User-Agent": "aistudio-build" } },
   });
 
-  const modelName = job.modelMode === "cost" ? "gemini-3.1-flash-lite" : "gemini-4-hydrogen";
+  const opt = mergeOptimizationSettings({
+    ...(job.optimization || {}),
+    level: job.modelMode || job.optimization?.level || "balanced",
+  });
+  const quota = getQuotaStatus({
+    freeDailyTokenLimit: opt.freeDailyTokenLimit,
+    freeDailyRequestLimit: opt.freeDailyRequestLimit,
+  });
+  const activeGeminiProvider =
+    opt.aiProviders?.find((p) => p.type === "gemini" && p.isEnabled) || DEFAULT_GEMINI_PROVIDER;
+  const hasCustomKey = Boolean(job.customGeminiApiKey || activeGeminiProvider.apiKey);
+
+  const selection = selectModelAndThinking({
+    provider: activeGeminiProvider,
+    optimization: opt,
+    taskType: "article_long",
+    targetWordCount: Math.max(500, Math.round(unit.sourceWordCount * 1.2)),
+    quota,
+  });
+  const modelName = selection.model;
   const publisher = job.publisherProfile
     ? normalizePublisherProfile(job.publisherProfile)
     : DEFAULT_PUBLISHERS[0];
@@ -565,22 +810,39 @@ async function generateSingleNotesUnit(params: {
       }
     : null;
 
-  const availableLinks = activeUnits
-    .filter((u) => u.id !== unit.id)
-    .slice(0, 18)
+  const isOverviewHub = unit.subStrandCode === "0.0" || Boolean(unit.isFrontMatter);
+
+  const orderedSeriesUnits = [...activeUnits]
+    .filter((u) => u.id !== unit.id && u.subStrandCode !== "0.0" && !u.isFrontMatter)
+    .sort((a, b) => {
+      const orderDiff = (a.menuOrder ?? 999999) - (b.menuOrder ?? 999999);
+      return orderDiff !== 0 ? orderDiff : a.index - b.index;
+    });
+
+  const availableLinks = (isOverviewHub ? orderedSeriesUnits : activeUnits.filter((u) => u.id !== unit.id).slice(0, 18))
     .map((u) => ({
+      strand: normalizeCanonicalStrand(u.strandCode, u.strandTitle).canonicalLabel,
       code: u.subStrandCode,
       title: u.title,
+      slug: u.slug,
       url: formatUnitUrl({
         destination,
         basePrefix: job.urlBasePrefix,
         slug: u.slug,
         seriesParentSlugFallback,
       }),
+      ...(isOverviewHub
+        ? { snippet: u.rawText.replace(/\s+/g, " ").trim().slice(0, 160) }
+        : {}),
     }));
 
-  // Keep extracted source compact & token-efficient while preserving full notes
-  const sourceBody = unit.rawText.slice(0, 42000);
+  // Compact extracted PDF/DOCX whitespace without losing educational notes
+  const sourceBody = unit.rawText
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+    .slice(0, 32000);
+  const canonicalHubHeading = `${hierarchy.grade || job.level} ${hierarchy.subject || job.subject} Notes (Term 1, 2 & 3 Complete Guide)`;
 
   const userPrompt = [
     `SITE_NAME: ${job.siteName || "Teacher.co.ke"}`,
@@ -597,7 +859,17 @@ async function generateSingleNotesUnit(params: {
     job.personaInstructions ? `EDITORIAL_TONE_NOTE: ${job.personaInstructions}` : "",
     `PREVIOUS_LESSON: ${JSON.stringify(prevLinkObj)}`,
     `NEXT_LESSON: ${JSON.stringify(nextLinkObj)}`,
-    `AVAILABLE_INTERNAL_LINKS: ${JSON.stringify(availableLinks)}`,
+    isOverviewHub
+      ? `SUBJECT_HUB_MODE: TRUE. Write the comprehensive Term 1, 2 & 3 pillar overview guide!
+- Set post_h1 EXACTLY to "${canonicalHubHeading}".
+- Set seo_title concise (<= 65 chars) targeting "${hierarchy.grade} ${hierarchy.subject} Notes (Term 1, 2 & 3 Guide)".
+- Inside content_html: write an engaging introduction explaining what learners and teachers master across all strands, plus practical CBC/CBE study and assessment revision strategies. Do NOT dump unverified external URLs—our publishing engine automatically renders the full verified clickable strand/sub-strand link directory from unit_summaries!
+- In unit_summaries: return one entry for EVERY slug in FULL_SERIES_DIRECTORY with a concise 1-line learner focus summary (12-22 words) summarizing what that sub-strand covers.
+- In faqs: return 3-4 subject-specific FAQs about ${hierarchy.grade} ${hierarchy.subject} Term 1-3 notes, CBC/CBE assessment skills, and revision preparation.`
+      : "",
+    isOverviewHub
+      ? `FULL_SERIES_DIRECTORY: ${JSON.stringify(availableLinks)}`
+      : `AVAILABLE_INTERNAL_LINKS: ${JSON.stringify(availableLinks)}`,
     `EXTRACTED_MEDIA_MANIFEST: ${JSON.stringify(mediaManifest)}`,
     `SOURCE_NOTES (${unit.sourceRange}):`,
     sourceBody,
@@ -611,17 +883,42 @@ async function generateSingleNotesUnit(params: {
     responseSchema: NOTES_UNIT_RESPONSE_SCHEMA,
   };
 
-  if (modelName === "gemini-4-hydrogen") {
+  if (modelName.startsWith("gemini-4-")) {
     config.thinkingConfig = {
-      thinkingLevel: job.modelMode === "quality" ? ThinkingLevel.HIGH : ThinkingLevel.LOW,
+      thinkingLevel: selection.thinkingLevel === "MEDIUM" ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
     };
   }
 
-  const response = await genAI.models.generateContent({
-    model: modelName,
-    contents: userPrompt,
-    config,
-  });
+  let effectiveModel = modelName;
+  let response;
+  try {
+    response = await genAI.models.generateContent({
+      model: effectiveModel,
+      contents: userPrompt,
+      config,
+    });
+  } catch (err: any) {
+    const errLower = String(err?.message || "").toLowerCase();
+    const isCreditOrQuota =
+      errLower.includes("402") ||
+      errLower.includes("prepayment credits") ||
+      errLower.includes("429") ||
+      errLower.includes("resource_exhausted");
+    if (isCreditOrQuota && effectiveModel !== "gemini-3.1-flash-lite") {
+      if (errLower.includes("402") || errLower.includes("prepayment credits")) {
+        markServerCreditDepleted();
+      }
+      effectiveModel = "gemini-3.1-flash-lite";
+      const { thinkingConfig: _t, ...fallbackConfig } = config;
+      response = await genAI.models.generateContent({
+        model: effectiveModel,
+        contents: userPrompt,
+        config: fallbackConfig,
+      });
+    } else {
+      throw err;
+    }
+  }
 
   const text = response.text || "";
   if (!text.trim()) {
@@ -634,6 +931,12 @@ async function generateSingleNotesUnit(params: {
     throw new Error("Generated content_html was empty.");
   }
 
+  const faqs: FaqItem[] = Array.isArray(parsed?.faqs)
+    ? parsed.faqs
+        .filter((f: any) => f?.question && f?.answer)
+        .map((f: any) => ({ question: String(f.question).trim(), answer: String(f.answer).trim() }))
+    : [];
+
   const mediaProcessed = finalizeMediaForUnit({
     sessionId: session.id,
     unit,
@@ -644,8 +947,23 @@ async function generateSingleNotesUnit(params: {
     subject: hierarchy.subject || job.subject,
   });
 
+  const hubStructuredHtml = isOverviewHub
+    ? ensureOverviewHubStructure({
+        html: mediaProcessed.html,
+        unit,
+        activeUnits,
+        destination,
+        urlBasePrefix: job.urlBasePrefix,
+        seriesParentSlugFallback,
+        grade: hierarchy.grade || job.level,
+        subject: hierarchy.subject || job.subject,
+        parsedUnitSummaries: Array.isArray(parsed?.unit_summaries) ? parsed.unit_summaries : [],
+        faqs,
+      })
+    : mediaProcessed.html;
+
   const finalHtml = ensureNavigationFooter({
-    html: mediaProcessed.html,
+    html: hubStructuredHtml,
     unit,
     activeUnits,
     destination,
@@ -655,7 +973,10 @@ async function generateSingleNotesUnit(params: {
     siteName: job.siteName,
   });
 
-  const title = String(parsed?.post_h1 || `${hierarchy.grade} ${hierarchy.subject}: ${unit.title}`).trim();
+  const rawParsedTitle = String(parsed?.post_h1 || "").trim();
+  const title = isOverviewHub
+    ? canonicalHubHeading
+    : rawParsedTitle || `${hierarchy.grade} ${hierarchy.subject}: ${unit.title}`;
   const seoTitle = String(parsed?.seo_title || title).trim().slice(0, 65);
   const urlSlug = unit.slug; // Keep deterministic interlinked slug canonical
   const metaDescription = String(parsed?.meta_description || "").trim();
@@ -670,54 +991,60 @@ async function generateSingleNotesUnit(params: {
     ? parsed.seo_keywords.map((k: any) => String(k).trim()).filter(Boolean).slice(0, 10)
     : tags;
 
-  const faqs: FaqItem[] = Array.isArray(parsed?.faqs)
-    ? parsed.faqs
-        .filter((f: any) => f?.question && f?.answer)
-        .map((f: any) => ({ question: String(f.question).trim(), answer: String(f.answer).trim() }))
-    : [];
-
   const promptTokens = response.usageMetadata?.promptTokenCount || unit.estimatedInputTokens;
   const candidatesTokens = response.usageMetadata?.candidatesTokenCount || Math.round(countWords(finalHtml) * 1.4);
-
-  return {
-    unitId: unit.id,
-    index: unit.index,
-    strandCode: canonicalStrand.strandCode,
-    strandTitle: canonicalStrand.strandTitle,
-    canonicalStrandTitle: canonicalStrand.canonicalLabel,
-    subStrandCode: unit.subStrandCode,
-    title,
-    slug: urlSlug,
-    menuOrder,
-    hierarchyChain: hierarchyChainNames,
-    destinationType: destination.type,
-    wpPostEndpoint: endpoints.restBase,
-    status: "done",
-    wordCount: countWords(finalHtml),
-    sourceWordCount: unit.sourceWordCount,
+  const ledgerEntry = recordServerAiUsage({
+    userId: job.userId,
+    model: effectiveModel,
+    taskType: "article_long",
+    source: "notes_worker",
     promptTokens,
     candidatesTokens,
-    mediaCount: mediaProcessed.placements.length,
-    seoScore: normalizeContentScores(parsed?.scores).seo,
-    primaryCategory,
-    secondaryCategories,
-    tags,
-    seoKeywords,
-    seoTitle,
-    metaDescription,
-    excerpt: metaDescription,
-    contentHtml: finalHtml,
-    featuredImageUrl: mediaProcessed.featuredImageUrl,
-    faqs,
-    mediaPlacements: mediaProcessed.placements,
-    internalLinksUsed: Array.isArray(parsed?.internal_links_used)
-      ? parsed.internal_links_used.map((l: any) => String(l))
-      : [],
-    flaggedNotes: Array.isArray(parsed?.skipped_or_flagged_notes)
-      ? parsed.skipped_or_flagged_notes.map((n: any) => String(n))
-      : [],
-    scores: normalizeContentScores(parsed?.scores),
-    completedAt: Date.now(),
+    hasCustomKey,
+  });
+
+  return {
+    billedCostUsd: ledgerEntry.estimatedCost,
+    unitResult: {
+      unitId: unit.id,
+      index: unit.index,
+      strandCode: canonicalStrand.strandCode,
+      strandTitle: canonicalStrand.strandTitle,
+      canonicalStrandTitle: canonicalStrand.canonicalLabel,
+      subStrandCode: unit.subStrandCode,
+      title,
+      slug: urlSlug,
+      menuOrder,
+      hierarchyChain: hierarchyChainNames,
+      destinationType: destination.type,
+      wpPostEndpoint: endpoints.restBase,
+      status: "done",
+      wordCount: countWords(finalHtml),
+      sourceWordCount: unit.sourceWordCount,
+      promptTokens,
+      candidatesTokens,
+      mediaCount: mediaProcessed.placements.length,
+      seoScore: normalizeContentScores(parsed?.scores).seo,
+      primaryCategory,
+      secondaryCategories,
+      tags,
+      seoKeywords,
+      seoTitle,
+      metaDescription,
+      excerpt: metaDescription,
+      contentHtml: finalHtml,
+      featuredImageUrl: mediaProcessed.featuredImageUrl,
+      faqs,
+      mediaPlacements: mediaProcessed.placements,
+      internalLinksUsed: Array.isArray(parsed?.internal_links_used)
+        ? parsed.internal_links_used.map((l: any) => String(l))
+        : [],
+      flaggedNotes: Array.isArray(parsed?.skipped_or_flagged_notes)
+        ? parsed.skipped_or_flagged_notes.map((n: any) => String(n))
+        : [],
+      scores: normalizeContentScores(parsed?.scores),
+      completedAt: Date.now(),
+    },
   };
 }
 
@@ -784,7 +1111,7 @@ async function processNotesJob(jobId: string): Promise<void> {
       writeNotesJobsStore(jobs);
 
       try {
-        const result = await generateSingleNotesUnit({
+        const { unitResult, billedCostUsd } = await generateSingleNotesUnit({
           job,
           session,
           unit,
@@ -795,15 +1122,10 @@ async function processNotesJob(jobId: string): Promise<void> {
         if (idx === -1) return;
         job = jobs[idx];
 
-        job.results[i] = { ...job.results[i], ...result };
-        job.totalPromptTokens = (job.totalPromptTokens || 0) + (result.promptTokens || 0);
-        job.totalCandidatesTokens = (job.totalCandidatesTokens || 0) + (result.candidatesTokens || 0);
-
-        const isQuality = job.modelMode === "quality";
-        job.estimatedCost =
-          (job.totalPromptTokens * (isQuality ? 0.3 : 0.075) +
-            job.totalCandidatesTokens * (isQuality ? 1.2 : 0.3)) /
-          1_000_000;
+        job.results[i] = { ...job.results[i], ...unitResult };
+        job.totalPromptTokens = (job.totalPromptTokens || 0) + (unitResult.promptTokens || 0);
+        job.totalCandidatesTokens = (job.totalCandidatesTokens || 0) + (unitResult.candidatesTokens || 0);
+        job.estimatedCost = Number(((job.estimatedCost || 0) + billedCostUsd).toFixed(6));
       } catch (err: any) {
         jobs = readNotesJobsStore();
         idx = jobs.findIndex((j) => j.id === jobId);
@@ -1205,12 +1527,28 @@ export async function publishNotesJobSeriesToWp(params: {
   const termCache = new Map<string, number>();
   const authorId = resolveWpAuthorId(job.publisherProfile, wpSite, job.siteName);
   const targetSet = unitIds && unitIds.length > 0 ? new Set(unitIds) : null;
+  const targetSiteHost = normalizeCatalogHost(cleanWpUrl);
 
-  // Pre-seed slugToLiveUrl with already-published sibling units so single-unit publish also gets live links
+  // Pre-seed slugToLiveUrl with already-published sibling units on the SAME WordPress site
+  // (both from sibling jobs sharing sessionId and from the current job)
   const slugToLiveUrl = new Map<string, string>();
+  for (const otherJob of jobs) {
+    if (otherJob.sessionId !== job.sessionId) continue;
+    for (const r of otherJob.results || []) {
+      if (r.publishedUrl && r.slug) {
+        const host = normalizeCatalogHost(r.publishedUrl || r.wpSiteUrl);
+        if (!targetSiteHost || !host || host === targetSiteHost) {
+          slugToLiveUrl.set(r.slug, r.publishedUrl);
+        }
+      }
+    }
+  }
   for (const r of job.results) {
     if (r.publishedUrl && r.slug) {
-      slugToLiveUrl.set(r.slug, r.publishedUrl);
+      const host = normalizeCatalogHost(r.publishedUrl || r.wpSiteUrl);
+      if (!targetSiteHost || !host || host === targetSiteHost) {
+        slugToLiveUrl.set(r.slug, r.publishedUrl);
+      }
     }
   }
 
@@ -1225,6 +1563,17 @@ export async function publishNotesJobSeriesToWp(params: {
 
     try {
       let updatedHtml = unitRes.contentHtml;
+      if (slugToLiveUrl.size > 0) {
+        const prePass = rewriteHtmlWithLiveUrls({
+          html: updatedHtml,
+          slugToLiveUrl,
+          endpoints,
+          destination,
+          urlBasePrefix: job.urlBasePrefix,
+          resolvedParentPageSlug,
+        });
+        updatedHtml = prePass.html;
+      }
       let featuredMediaId: number | null = null;
       let featuredWpUrl: string | null = unitRes.featuredImageUrl || null;
       const updatedPlacements: NotesMediaPlacement[] = [];
@@ -1259,6 +1608,26 @@ export async function publishNotesJobSeriesToWp(params: {
           updatedHtml = updatedHtml.replaceAll(mp.url, wpUrl);
         }
         updatedPlacements.push({ ...mp, wpMediaUrl: wpUrl || mp.wpMediaUrl });
+      }
+
+      // Append LearningResource JSON-LD schema for study notes if not already present
+      if (!updatedHtml.includes('"@type":"LearningResource"') && !updatedHtml.includes('"@type": "LearningResource"')) {
+        const lrSchema = buildPrimarySchemaNode({
+          schemaType: "LearningResource",
+          title: unitRes.title,
+          seoTitle: unitRes.seoTitle,
+          excerpt: unitRes.metaDescription || unitRes.excerpt || "",
+          content: updatedHtml,
+          focusKeyword: unitRes.seoKeywords?.[0],
+          seoKeywords: unitRes.seoKeywords,
+          featuredImageUrl: featuredWpUrl,
+          siteName: wpSite.name || job.siteName,
+          grade: hierarchy.grade,
+          resourceCategory: hierarchy.resourceType,
+        });
+        if (lrSchema) {
+          updatedHtml += `\n\n<script type="application/ld+json">\n${JSON.stringify(lrSchema, null, 2)}\n</script>`;
+        }
       }
 
       // Append FAQPage JSON-LD schema if FAQs exist
@@ -1337,11 +1706,15 @@ export async function publishNotesJobSeriesToWp(params: {
 
       if (featuredMediaId) postPayload.featured_media = featuredMediaId;
       if (authorId) postPayload.author = authorId;
-      if (unitRes.seoTitle || unitRes.metaDescription) {
+      const unitFocusKw = Array.isArray(unitRes.seoKeywords) ? unitRes.seoKeywords[0] : "";
+      if (unitRes.seoTitle || unitRes.metaDescription || unitFocusKw) {
         postPayload.meta = {
           ...(unitRes.seoTitle ? { _yoast_wpseo_title: unitRes.seoTitle, rank_math_title: unitRes.seoTitle } : {}),
           ...(unitRes.metaDescription
             ? { _yoast_wpseo_metadesc: unitRes.metaDescription, rank_math_description: unitRes.metaDescription }
+            : {}),
+          ...(unitFocusKw
+            ? { _yoast_wpseo_focuskw: unitFocusKw, rank_math_focus_keyword: unitFocusKw }
             : {}),
         };
       }
@@ -1416,9 +1789,41 @@ export async function publishNotesJobSeriesToWp(params: {
       const wpPostId = String(wpData.id || "");
       if (liveUrl) slugToLiveUrl.set(unitRes.slug, liveUrl);
 
+      if (publishStatus === "publish" && isLivePublishedPermalink(liveUrl)) {
+        try {
+          upsertPublishedCatalogEntries([
+            {
+              userId: job.userId,
+              siteId: wpSite.id || targetSiteHost,
+              siteName: wpSite.name || job.siteName || targetSiteHost,
+              siteHost: targetSiteHost,
+              wpPostId,
+              postType:
+                endpoints.type === "docs"
+                  ? "doc"
+                  : endpoints.type === "pages"
+                  ? "page"
+                  : "post",
+              title: unitRes.title,
+              url: liveUrl,
+              excerpt: unitRes.metaDescription || unitRes.excerpt || "",
+              categories: hierarchyNodes.map((n) => n.name),
+              tags: unitRes.tags || [],
+              grade: hierarchy.grade,
+              source: "notes_pipeline",
+              publishedAt: Date.now(),
+            },
+          ]);
+        } catch (catErr) {
+          console.warn("Catalog upsert notice in notesJobWorker:", catErr);
+        }
+      }
+
+      const nowTs = Date.now();
       const updatedUnit: NotesGenerationUnitResult = {
         ...unitRes,
         contentHtml: updatedHtml,
+        wordCount: countWords(updatedHtml),
         featuredImageUrl: featuredWpUrl,
         mediaPlacements: updatedPlacements,
         wpSiteId: wpSite.id,
@@ -1429,6 +1834,7 @@ export async function publishNotesJobSeriesToWp(params: {
         menuOrder,
         hierarchyChain: hierarchyNodes.map((n) => n.name),
         publishedUrl: liveUrl || unitRes.publishedUrl,
+        lastWpSyncAt: nowTs,
       };
       job.results[i] = updatedUnit;
 
@@ -1444,11 +1850,11 @@ export async function publishNotesJobSeriesToWp(params: {
           latestJobs[latestIdx].level = hierarchy.grade;
           latestJobs[latestIdx].subject = hierarchy.subject;
         }
-        latestJobs[latestIdx].updatedAt = Date.now();
+        latestJobs[latestIdx].updatedAt = nowTs;
         writeNotesJobsStore(latestJobs);
         job = latestJobs[latestIdx];
       } else {
-        job.updatedAt = Date.now();
+        job.updatedAt = nowTs;
         jobs[idx] = job;
         writeNotesJobsStore(jobs);
       }
@@ -1459,57 +1865,41 @@ export async function publishNotesJobSeriesToWp(params: {
     }
   }
 
-  // Second Pass: Rewrite predicted <nav class="lesson-navigation"> & cross-links using exact live WP URLs
+  // Second Pass: Rewrite predicted 0.0 Subject Hub links, <nav class="lesson-navigation">, & cross-links using exact live WP URLs
   if (slugToLiveUrl.size > 0) {
     for (let i = 0; i < job.results.length; i++) {
       const unitRes = job.results[i];
       if (!unitRes.wpPostId || !unitRes.contentHtml) continue;
-      if (targetSet && !targetSet.has(unitRes.unitId) && !slugToLiveUrl.has(unitRes.slug)) continue;
+      const unitHost = normalizeCatalogHost(unitRes.publishedUrl || unitRes.wpSiteUrl);
+      if (targetSiteHost && unitHost && unitHost !== targetSiteHost) continue;
 
-      let rewritten = unitRes.contentHtml;
-      let changed = false;
-
-      for (const [slug, liveUrl] of slugToLiveUrl.entries()) {
-        const candidates = Array.from(
-          new Set([
-            `/${slug}/`,
-            `/${slug}`,
-            `/${endpoints.docsBaseSlug}/${slug}/`,
-            resolvedParentPageSlug ? `/${resolvedParentPageSlug}/${slug}/` : "",
-            destination.customPostType ? `/${destination.customPostType}/${slug}/` : "",
-            formatUnitUrl({
-              destination,
-              basePrefix: job.urlBasePrefix,
-              slug,
-              seriesParentSlugFallback: resolvedParentPageSlug,
-            }),
-            job.urlBasePrefix ? `${job.urlBasePrefix}/${slug}/` : "",
-          ].filter(Boolean))
-        );
-
-        for (const candidateHref of candidates) {
-          if (candidateHref === liveUrl) continue;
-          const attrDouble = `href="${candidateHref}"`;
-          const attrSingle = `href='${candidateHref}'`;
-          if (rewritten.includes(attrDouble)) {
-            rewritten = rewritten.replaceAll(attrDouble, `href="${liveUrl}"`);
-            changed = true;
-          }
-          if (rewritten.includes(attrSingle)) {
-            rewritten = rewritten.replaceAll(attrSingle, `href="${liveUrl}"`);
-            changed = true;
-          }
-        }
+      const isHubUnit = unitRes.subStrandCode === "0.0";
+      if (!isHubUnit && targetSet && !targetSet.has(unitRes.unitId) && !slugToLiveUrl.has(unitRes.slug)) {
+        continue;
       }
 
-      if (changed) {
+      const rewrittenPass = rewriteHtmlWithLiveUrls({
+        html: unitRes.contentHtml,
+        slugToLiveUrl,
+        endpoints,
+        destination,
+        urlBasePrefix: job.urlBasePrefix,
+        resolvedParentPageSlug,
+      });
+
+      if (rewrittenPass.changed) {
         const targetRestBase = encodeURIComponent(unitRes.wpPostEndpoint || endpoints.restBase);
         await fetch(`${cleanWpUrl}/wp-json/wp/v2/${targetRestBase}/${unitRes.wpPostId}`, {
           method: "PUT",
           headers: jsonHeaders,
-          body: JSON.stringify({ content: rewritten }),
+          body: JSON.stringify({ content: rewrittenPass.html }),
         }).catch(() => {});
-        job.results[i] = { ...unitRes, contentHtml: rewritten };
+        job.results[i] = {
+          ...unitRes,
+          contentHtml: rewrittenPass.html,
+          wordCount: countWords(rewrittenPass.html),
+          lastWpSyncAt: Date.now(),
+        };
       }
     }
   }
@@ -1530,6 +1920,19 @@ export async function publishNotesJobSeriesToWp(params: {
     job.updatedAt = Date.now();
     jobs[idx] = job;
     writeNotesJobsStore(jobs);
+  }
+
+  if (publishStatus === "publish" && wpSite.indexNowKey && wpSite.autoIndexNow !== false && slugToLiveUrl.size > 0) {
+    try {
+      await submitIndexNowAndPingSitemap({
+        urls: Array.from(slugToLiveUrl.values()),
+        siteUrl: cleanWpUrl,
+        indexNowKey: wpSite.indexNowKey,
+        sitemapUrl: wpSite.sitemapUrl,
+      });
+    } catch (idxErr: any) {
+      console.warn("Notes series IndexNow ping notice:", idxErr?.message || idxErr);
+    }
   }
 
   return {

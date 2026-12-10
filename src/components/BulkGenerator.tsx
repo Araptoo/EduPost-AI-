@@ -59,7 +59,11 @@ import {
   countWordsFromHtml,
   getPurposeLabel,
 } from "../lib/articlePresets";
-import { PUBLICATION_SITES } from "../lib/editorialConfig";
+import {
+  buildUnifiedSiteOptions,
+  resolveSiteVoiceAudience,
+  resolveUnifiedSiteSelection,
+} from "../lib/editorialConfig";
 import {
   DEFAULT_PUBLISHER_ID,
   getSelectedPublisherId,
@@ -75,6 +79,8 @@ import {
 import { useSecurityPin } from "../context/SecurityPinContext";
 import PublisherManagerModal from "./PublisherManagerModal";
 import { saveDraftsLocally } from "../lib/storage";
+import { estimateGenerationUsage } from "../lib/aiOptimization";
+import { getCachedQuotaSnapshot } from "../lib/ai";
 
 interface BulkGeneratorProps {
   isSuperAdmin: boolean;
@@ -167,14 +173,35 @@ export default function BulkGenerator({
     siteName: "Teacher.co.ke",
   });
 
-  // Apply prefilled topics passed from Competitor Gap Analysis
+  const siteVoiceOptions = useMemo(
+    () => buildUnifiedSiteOptions(settings?.sites || []),
+    [settings?.sites]
+  );
+
+  const selectedSiteOption = useMemo(
+    () =>
+      resolveUnifiedSiteSelection(
+        siteVoiceOptions,
+        generationOptions.targetSiteId,
+        generationOptions.siteName
+      ),
+    [siteVoiceOptions, generationOptions.targetSiteId, generationOptions.siteName]
+  );
+
+  // Apply prefilled topics passed from Competitor Gap Analysis or Site Health Hub
   useEffect(() => {
     if (prefillPayload && prefillPayload.topics.length > 0) {
       setTopicsText(prefillPayload.topics.join("\n"));
-      if (prefillPayload.siteName) {
+      if (prefillPayload.siteName || prefillPayload.targetSiteId) {
+        const matched = resolveUnifiedSiteSelection(
+          siteVoiceOptions,
+          prefillPayload.targetSiteId,
+          prefillPayload.siteName
+        );
         setGenerationOptions((prev) => ({
           ...prev,
-          siteName: prefillPayload.siteName,
+          siteName: matched?.siteName || prefillPayload.siteName || prev.siteName,
+          targetSiteId: matched?.siteId || prefillPayload.targetSiteId || prev.targetSiteId,
         }));
       }
       setSourceGapReportId(prefillPayload.sourceGapReportId);
@@ -184,11 +211,11 @@ export default function BulkGenerator({
       setStatusNotice(
         `Loaded ${prefillPayload.topics.length} topic${
           prefillPayload.topics.length === 1 ? "" : "s"
-        } from Competitor Gap Analysis. Choose Background or Browser mode below and start the job.`
+        }. Choose Background or Browser mode below and start the job.`
       );
       onConsumePrefill?.();
     }
-  }, [prefillPayload, onConsumePrefill]);
+  }, [prefillPayload, onConsumePrefill, siteVoiceOptions]);
 
   useEffect(() => {
     const synced = loadPublishers(settings?.publishers);
@@ -503,6 +530,8 @@ export default function BulkGenerator({
             topics,
             generationOptions: {
               ...generationOptions,
+              siteName: selectedSiteOption?.siteName || generationOptions.siteName || "Teacher.co.ke",
+              targetSiteId: selectedSiteOption?.siteId || generationOptions.targetSiteId,
               publisherId: resolvedPubId,
             },
             personaId: selectedPersonaId || undefined,
@@ -560,6 +589,8 @@ export default function BulkGenerator({
         publisherId: resolvedPubId,
         generationOptions: {
           ...generationOptions,
+          siteName: selectedSiteOption?.siteName || generationOptions.siteName || "Teacher.co.ke",
+          targetSiteId: selectedSiteOption?.siteId || generationOptions.targetSiteId,
           publisherId: resolvedPubId,
         },
         ...(capturedGapReportId ? { sourceGapReportId: capturedGapReportId } : {}),
@@ -632,12 +663,13 @@ export default function BulkGenerator({
           );
 
           if (article) {
-            const isPro = optimization?.level === "quality";
-            const inputRate = isPro ? 3.5 / 1000000 : 0.075 / 1000000;
-            const outputRate = isPro ? 10.5 / 1000000 : 0.3 / 1000000;
-            const estInput = 1500 + (jobOpts.evergreenResearch ? 1800 : 0);
-            const estOutput = Math.round(jobOpts.targetWordCount * 1.45) + 400;
-            totalJobCost += estInput * inputRate + estOutput * outputRate;
+            const genEstimate = estimateGenerationUsage({
+              optimization,
+              targetWordCount: jobOpts.targetWordCount,
+              evergreenResearch: jobOpts.evergreenResearch,
+              quota: getCachedQuotaSnapshot() || undefined,
+            });
+            totalJobCost += genEstimate.expectedPaidCostUsd;
 
             const draftId = `draft_${Date.now()}_${i}`;
             const versionId = `v_${Date.now()}_${i}`;
@@ -663,11 +695,11 @@ export default function BulkGenerator({
               tags: article.tags,
               categories: article.categories,
               scores: article.scores,
-              featuredImageUrl: article.featuredImageUrl,
+              featuredImageUrl: null,
               createdAt: now,
               status: "draft",
               publishedUrl: "",
-              targetSiteId: "",
+              targetSiteId: jobOpts.targetSiteId || "",
               wpPostId: "",
               scheduledAt: null,
               socialMediaSnippets: article.socialMediaSnippets || [],
@@ -685,6 +717,7 @@ export default function BulkGenerator({
               activeVersionId: versionId,
               type: "article",
               status: "draft",
+              targetSiteId: jobOpts.targetSiteId || null,
               versions: [newVersion],
               imageSuggestions: article.imageSuggestions,
               uploadedImages: [],
@@ -1068,18 +1101,27 @@ export default function BulkGenerator({
                     Site Voice
                   </label>
                   <select
-                    value={generationOptions.siteName || "Teacher.co.ke"}
-                    onChange={(e) =>
-                      setGenerationOptions((prev) => ({ ...prev, siteName: e.target.value }))
-                    }
+                    value={selectedSiteOption?.value || ""}
+                    onChange={(e) => {
+                      const opt = siteVoiceOptions.find((o) => o.value === e.target.value);
+                      if (!opt) return;
+                      setGenerationOptions((prev) => ({
+                        ...prev,
+                        siteName: opt.siteName,
+                        targetSiteId: opt.siteId || undefined,
+                      }));
+                    }}
                     className="w-full bg-background text-foreground border border-border rounded-xl px-4 py-3 text-sm font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 transition-all"
                   >
-                    {PUBLICATION_SITES.map((s) => (
-                      <option key={s.id} value={s.id}>
+                    {siteVoiceOptions.map((s) => (
+                      <option key={s.value} value={s.value}>
                         {s.label}
                       </option>
                     ))}
                   </select>
+                  <p className="text-[11px] text-muted-foreground mt-1.5">
+                    {selectedSiteOption?.audience || resolveSiteVoiceAudience(generationOptions.siteName, selectedSiteOption?.wpUrl)}
+                  </p>
                 </div>
 
                 <div>

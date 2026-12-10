@@ -13,6 +13,7 @@ import {
 } from "../types";
 import { countWordsFromHtml } from "./articlePresets";
 import { normalizeContentScores } from "./editorialConfig";
+import { recordPublishedUrlInCatalog } from "./publishedCatalog";
 import { saveDraftsLocally } from "./storage";
 
 async function parseApiJson(res: Response): Promise<any> {
@@ -279,10 +280,22 @@ export async function syncNotesJobsToDrafts(params: {
         );
         const draftStatus: "draft" | "published" = isLivePermalink ? "published" : "draft";
 
+        const existingActiveVer = existing
+          ? (existing.versions || []).find((v) => v.id === existing.activeVersionId) ||
+            (existing.versions || [])[0]
+          : undefined;
+        const serverSyncVersionTs = item.lastWpSyncAt || 0;
+        const contentUpdatedOnServer = Boolean(
+          serverSyncVersionTs > 0 &&
+            existingActiveVer &&
+            (existingActiveVer.createdAt || 0) < serverSyncVersionTs
+        );
+
         const needsUpdate =
           !existing ||
           !item.syncedDraftId ||
           existing.status !== draftStatus ||
+          contentUpdatedOnServer ||
           (item.publishedUrl && existing.publishedUrl !== item.publishedUrl) ||
           (item.wpPostId && existing.wpPostId !== item.wpPostId);
 
@@ -331,7 +344,7 @@ export async function syncNotesJobsToDrafts(params: {
           categories,
           scores: normalizeContentScores(item.scores),
           featuredImageUrl: item.featuredImageUrl || null,
-          createdAt: item.completedAt || now,
+          createdAt: item.lastWpSyncAt || item.completedAt || now,
           status: draftStatus,
           publishedUrl: item.publishedUrl || "",
           targetSiteId: item.wpSiteId || job.targetSiteId || "",
@@ -371,6 +384,28 @@ export async function syncNotesJobsToDrafts(params: {
             doc(db, "drafts", deterministicDraftId),
             sanitizeForFirestore(draftToPersist)
           );
+          if (isLivePermalink && item.publishedUrl) {
+            recordPublishedUrlInCatalog({
+              userId: job.userId,
+              siteId: item.wpSiteId || job.targetSiteId || "",
+              siteName: job.siteName || "WordPress",
+              siteUrl: item.wpSiteUrl || item.publishedUrl,
+              wpPostId: item.wpPostId || null,
+              postType:
+                item.destinationType === "docs"
+                  ? "doc"
+                  : item.destinationType === "pages"
+                  ? "page"
+                  : "post",
+              title: item.title,
+              url: item.publishedUrl,
+              excerpt: item.metaDescription || item.excerpt || "",
+              categories,
+              tags: item.tags || [],
+              grade: job.hierarchy?.grade || job.level,
+              source: "notes_pipeline",
+            }).catch(() => {});
+          }
           if (existing) {
             workingDrafts = workingDrafts.map((d) =>
               d.id === deterministicDraftId ? draftToPersist : d

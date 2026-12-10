@@ -1,7 +1,61 @@
 import { useState } from "react";
-import { format, startOfMonth, endOfMonth, eachDayOfInterval, isSameMonth, isSameDay, addMonths, subMonths, startOfWeek, endOfWeek } from "date-fns";
 import { ChevronLeft, ChevronRight, Clock, CheckCircle, Calendar as CalendarIcon, X, ArrowRight, FileText } from "lucide-react";
 import { ArticleDraft } from "../types";
+
+const startOfMonth = (d: Date) => new Date(d.getFullYear(), d.getMonth(), 1);
+const endOfMonth = (d: Date) => new Date(d.getFullYear(), d.getMonth() + 1, 0);
+const startOfWeek = (d: Date) => {
+  const res = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  res.setDate(res.getDate() - res.getDay());
+  return res;
+};
+const endOfWeek = (d: Date) => {
+  const res = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  res.setDate(res.getDate() + (6 - res.getDay()));
+  return res;
+};
+const eachDayOfInterval = ({ start, end }: { start: Date; end: Date }) => {
+  const days: Date[] = [];
+  const cur = new Date(start.getFullYear(), start.getMonth(), start.getDate());
+  const limit = new Date(end.getFullYear(), end.getMonth(), end.getDate());
+  while (cur <= limit) {
+    days.push(new Date(cur));
+    cur.setDate(cur.getDate() + 1);
+  }
+  return days;
+};
+const isSameMonth = (a: Date, b: Date) => a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth();
+const isSameDay = (a: Date, b: Date) =>
+  a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+const addMonths = (d: Date, n: number) => {
+  const targetMonth = d.getMonth() + n;
+  const res = new Date(d.getFullYear(), targetMonth, 1);
+  const maxDay = endOfMonth(res).getDate();
+  res.setDate(Math.min(d.getDate(), maxDay));
+  return res;
+};
+const subMonths = (d: Date, n: number) => addMonths(d, -n);
+const getOrdinalSuffix = (day: number) => {
+  if (day % 100 >= 11 && day % 100 <= 13) return "th";
+  switch (day % 10) {
+    case 1: return "st";
+    case 2: return "nd";
+    case 3: return "rd";
+    default: return "th";
+  }
+};
+const formatMonthYear = (d: Date) =>
+  d.toLocaleDateString("en-US", { month: "long", year: "numeric" });
+const formatShortMonth = (d: Date) =>
+  d.toLocaleDateString("en-US", { month: "short" });
+const formatTime12h = (d: Date) =>
+  d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit", hour12: true });
+const formatFullWeekdayMonthOrdinal = (d: Date) => {
+  const weekday = d.toLocaleDateString("en-US", { weekday: "long" });
+  const month = d.toLocaleDateString("en-US", { month: "long" });
+  const day = d.getDate();
+  return `${weekday}, ${month} ${day}${getOrdinalSuffix(day)}`;
+};
 
 export default function CalendarView({
   drafts,
@@ -74,7 +128,7 @@ export default function CalendarView({
             <ChevronLeft className="w-5 h-5" />
           </button>
           <span className="font-bold text-foreground min-w-[140px] text-center">
-            {format(currentDate, "MMMM yyyy")}
+            {formatMonthYear(currentDate)}
           </span>
           <button 
             onClick={nextMonth} 
@@ -109,7 +163,7 @@ export default function CalendarView({
                 >
                   <div className="flex items-center justify-between mb-2">
                     <span className={`text-xs font-bold w-7 h-7 flex items-center justify-center rounded-full transition-colors ${isToday ? "bg-emerald-500 text-white" : "text-muted-foreground group-hover:text-foreground"}`}>
-                      {format(day, "d")}
+                      {day.getDate()}
                     </span>
                     {dayDrafts.length > 0 && (
                       <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 sm:hidden" />
@@ -162,8 +216,8 @@ export default function CalendarView({
                 className="bg-card p-6 rounded-3xl shadow-sm border border-border flex items-center gap-6 cursor-pointer hover:border-emerald-300 transition-all group"
               >
                 <div className="w-16 h-16 bg-background rounded-2xl flex flex-col items-center justify-center shrink-0 border border-border">
-                  <span className="text-[10px] font-bold text-muted-foreground uppercase">{format(date, "MMM")}</span>
-                  <span className="text-xl font-bold text-foreground">{format(date, "d")}</span>
+                  <span className="text-[10px] font-bold text-muted-foreground uppercase">{formatShortMonth(date)}</span>
+                  <span className="text-xl font-bold text-foreground">{date.getDate()}</span>
                 </div>
                 <div className="flex-1">
                   <div className="flex items-center gap-2 mb-1">
@@ -172,7 +226,7 @@ export default function CalendarView({
                     ) : (
                       <span className="text-[9px] font-bold text-info bg-info/10 px-1.5 py-0.5 rounded uppercase">Scheduled</span>
                     )}
-                    <span className="text-[9px] font-bold text-muted-foreground uppercase">{format(date, "h:mm a")}</span>
+                    <span className="text-[9px] font-bold text-muted-foreground uppercase">{formatTime12h(date)}</span>
                   </div>
                   <h4 className="font-bold text-foreground group-hover:text-emerald-600 transition-colors">{activeVersion?.title}</h4>
                 </div>
@@ -196,7 +250,7 @@ export default function CalendarView({
             <div className="p-6 border-b border-border flex items-center justify-between bg-background/50">
               <div>
                 <h3 className="text-xl font-bold text-foreground">
-                  {format(selectedDate, "EEEE, MMMM do")}
+                  {formatFullWeekdayMonthOrdinal(selectedDate)}
                 </h3>
                 <p className="text-xs text-muted-foreground font-medium">
                   {selectedDateDrafts.length} {selectedDateDrafts.length === 1 ? 'post' : 'posts'} scheduled
@@ -242,7 +296,7 @@ export default function CalendarView({
                             </span>
                           )}
                           <span className="text-[9px] font-bold text-muted-foreground uppercase tracking-wider">
-                            {format(getSafeDate(activeVersion?.scheduledAt || activeVersion?.createdAt || draft.createdAt) || new Date(), "h:mm a")}
+                            {formatTime12h(getSafeDate(activeVersion?.scheduledAt || activeVersion?.createdAt || draft.createdAt) || new Date())}
                           </span>
                         </div>
                         <h4 className="text-sm font-bold text-foreground group-hover:text-emerald-600 dark:group-hover:text-emerald-400 transition-colors line-clamp-2">

@@ -1,17 +1,54 @@
 import { AiProvider, ApiOptimizationSettings, ApiUsage } from "../types";
-import { auth, db, handleFirestoreError, OperationType } from "./firebase";
+import { auth, db } from "./firebase";
 import { collection, addDoc, query, where, getDocs } from "firebase/firestore";
+import {
+  AiTaskType,
+  BillableTier,
+  DEFAULT_API_OPTIMIZATION_SETTINGS,
+  QuotaSnapshot,
+  calculateTokenCost,
+  mergeOptimizationSettings,
+  rankProvidersForCall,
+  selectModelAndThinking,
+} from "./aiOptimization";
 
-// Budget check
-export async function checkBudget(limit: number) {
+let cachedQuotaSnapshot: QuotaSnapshot | null = null;
+let cachedQuotaFetchedAt = 0;
+
+export function getCachedQuotaSnapshot(): QuotaSnapshot | null {
+  return cachedQuotaSnapshot;
+}
+
+export async function refreshQuotaSnapshot(force = false): Promise<QuotaSnapshot | null> {
+  const now = Date.now();
+  if (!force && cachedQuotaSnapshot && now - cachedQuotaFetchedAt < 20_000) {
+    return cachedQuotaSnapshot;
+  }
+  try {
+    const res = await fetch("/api/ai/check-allowance");
+    if (res.ok) {
+      const data = await res.json();
+      cachedQuotaSnapshot = data;
+      cachedQuotaFetchedAt = now;
+      return data;
+    }
+  } catch {
+    // Non-critical offline fallback
+  }
+  return cachedQuotaSnapshot;
+}
+
+// Budget check (combines client Firestore logs and server quota ledger)
+export async function checkBudget(limit: number): Promise<boolean> {
   if (limit <= 0) return true;
-  
+
   const user = auth.currentUser;
   if (!user) return false;
 
   const today = new Date();
   today.setHours(0, 0, 0, 0);
-  
+
+  let firestoreTotalToday = 0;
   try {
     const q = query(
       collection(db, "api_usage"),
@@ -19,13 +56,14 @@ export async function checkBudget(limit: number) {
       where("timestamp", ">=", today.getTime())
     );
     const snap = await getDocs(q);
-    const totalToday = snap.docs.reduce((sum, doc) => sum + (doc.data().totalTokens || 0), 0);
-    
-    return totalToday < limit;
+    firestoreTotalToday = snap.docs.reduce((sum, doc) => sum + (doc.data().totalTokens || 0), 0);
   } catch (error) {
-    console.error("Budget check failed", error);
-    return true; // Fail open
+    console.warn("Firestore budget check skipped:", error);
   }
+
+  const serverTotalToday = cachedQuotaSnapshot?.freeDailyTokensUsed || 0;
+  const effectiveToday = Math.max(firestoreTotalToday, serverTotalToday);
+  return effectiveToday < limit;
 }
 
 export async function withRetry<T>(fn: () => Promise<T>, retries = 3, delay = 2000): Promise<T> {
@@ -33,61 +71,83 @@ export async function withRetry<T>(fn: () => Promise<T>, retries = 3, delay = 20
     return await fn();
   } catch (error: any) {
     if (retries === 0) throw error;
-    
+
     const message = error.message || String(error);
-    
-    // Do NOT retry credit depletion errors (402) - user must top up or switch keys
-    const isCreditDepleted = error?.status === 402 || 
-                            error?.isCreditDepleted ||
-                            message.includes("402") || 
-                            message.toLowerCase().includes("prepayment credits are depleted");
+
+    // Do NOT blindly retry 402 credit depletion on the exact same paid call; let provider/tier fallback handle it immediately
+    const isCreditDepleted =
+      error?.status === 402 ||
+      error?.isCreditDepleted ||
+      message.includes("402") ||
+      message.toLowerCase().includes("prepayment credits are depleted");
     if (isCreditDepleted) {
       throw error;
     }
-    
-    // Check for rate limit errors (429) or server errors (5xx)
-    const isRateLimit = error?.status === 429 || 
-                       message.includes("429") || 
-                       message.includes("RESOURCE_EXHAUSTED") ||
-                       message.toLowerCase().includes("quota") ||
-                       message.toLowerCase().includes("budget exceeded");
-                       
-    const isServerError = (error?.status >= 500 && error?.status <= 599) || 
-                          message.includes("500") || 
-                          message.toLowerCase().includes("internal server error") ||
-                          message.toLowerCase().includes("service unavailable");
-    
+
+    // Retry transient rate limits (429) or server errors (5xx)
+    const isRateLimit =
+      error?.status === 429 ||
+      message.includes("429") ||
+      message.includes("RESOURCE_EXHAUSTED") ||
+      message.toLowerCase().includes("quota") ||
+      message.toLowerCase().includes("budget exceeded");
+
+    const isServerError =
+      (error?.status >= 500 && error?.status <= 599) ||
+      message.includes("500") ||
+      message.toLowerCase().includes("internal server error") ||
+      message.toLowerCase().includes("service unavailable");
+
     if (isRateLimit || isServerError) {
       const backoffDelay = isRateLimit ? delay * 2 : delay;
       console.warn(`AI API Error (Retryable). Retrying in ${backoffDelay}ms... (${retries} retries left). Error: ${message}`);
-      await new Promise(resolve => setTimeout(resolve, backoffDelay));
+      await new Promise((resolve) => setTimeout(resolve, backoffDelay));
       return withRetry(fn, retries - 1, backoffDelay * 2);
     }
     throw error;
   }
 }
 
-export async function logApiUsage(model: string, usageData: any) {
+export async function logApiUsage(
+  model: string,
+  usageData: any,
+  meta?: {
+    providerId?: string;
+    taskType?: string;
+    billableTier?: BillableTier;
+  }
+) {
   const user = auth.currentUser;
   if (!user) return;
 
   try {
-    const isPro = model.toLowerCase().includes("pro") || model.toLowerCase().includes("gpt-4");
-    const inputRate = isPro ? 3.5 / 1000000 : 0.075 / 1000000;
-    const outputRate = isPro ? 10.5 / 1000000 : 0.30 / 1000000;
-    
     const promptTokens = usageData?.promptTokens || 0;
     const candidatesTokens = usageData?.candidatesTokens || 0;
-    const estimatedCost = (promptTokens * inputRate) + (candidatesTokens * outputRate);
+    const billableTier: BillableTier = meta?.billableTier || usageData?.billableTier || "paid_credit";
+    const computed = calculateTokenCost({
+      model,
+      promptTokens,
+      candidatesTokens,
+      billableTier,
+    });
+    const estimatedCost =
+      typeof usageData?.estimatedCost === "number" ? usageData.estimatedCost : computed.actualCost;
+    const listCost =
+      typeof usageData?.listCost === "number" ? usageData.listCost : computed.listCost;
 
     const usage: Omit<ApiUsage, "id"> = {
       userId: user.uid,
       userEmail: user.email || "unknown",
       model,
+      providerId: meta?.providerId || "gemini-default",
+      taskType: meta?.taskType || "utility",
+      billableTier,
+      source: "client",
       promptTokens,
       candidatesTokens,
-      totalTokens: usageData?.totalTokens || (promptTokens + candidatesTokens),
+      totalTokens: usageData?.totalTokens || promptTokens + candidatesTokens,
       estimatedCost,
+      listCost,
       timestamp: Date.now(),
     };
     await addDoc(collection(db, "api_usage"), usage);
@@ -101,12 +161,15 @@ export async function callAiApi(params: {
   model?: string;
   config?: any;
   provider?: AiProvider;
-}): Promise<{ text: string; usage: any; candidates?: any[]; groundingMetadata?: any }> {
-  const { provider, contents, model: requestedModel, config } = params;
+  taskType?: AiTaskType;
+  thinkingLevel?: "MINIMAL" | "LOW" | "MEDIUM" | "HIGH";
+}): Promise<{ text: string; usage: any; candidates?: any[]; groundingMetadata?: any; model?: string; quotaStatus?: QuotaSnapshot }> {
+  const { provider, contents, model: requestedModel, config, taskType, thinkingLevel } = params;
 
   if (!provider) throw new Error("No AI provider specified.");
 
-  let response;
+  const user = auth.currentUser;
+  let response: Response | undefined;
   const maxRetries = 3;
   let attempt = 0;
   while (attempt < maxRetries) {
@@ -120,26 +183,33 @@ export async function callAiApi(params: {
           provider,
           contents,
           model: requestedModel,
-          config
+          config,
+          taskType,
+          thinkingLevel,
+          userId: user?.uid || undefined,
+          userEmail: user?.email || undefined,
         }),
       });
-      break; // Success, exit retry loop
+      break;
     } catch (fetchErr: any) {
       attempt++;
       if (attempt >= maxRetries) {
         console.warn("AI API Fetch Error (Network) after retries:", fetchErr);
         throw new Error(`Failed to connect to AI server. Please check if the server is running. (Error: ${fetchErr.message})`);
       }
-      console.warn(`AI API Fetch failed (attempt ${attempt}/${maxRetries}), retrying in 1.5s... Error: ${fetchErr.message}`);
-      await new Promise(resolve => setTimeout(resolve, 1500));
+      await new Promise((resolve) => setTimeout(resolve, 1500));
     }
+  }
+
+  if (!response) {
+    throw new Error("No response received from AI server.");
   }
 
   if (!response.ok) {
     let err: any = null;
     try {
       err = await response.json();
-    } catch (e) {
+    } catch {
       const text = await response.text().catch(() => "");
       err = { error: text ? `AI API Error (${response.status}): ${text.substring(0, 150)}` : response.statusText };
     }
@@ -148,6 +218,9 @@ export async function callAiApi(params: {
     apiError.status = err?.code || response.status;
     apiError.isCreditDepleted = err?.isCreditDepleted || response.status === 402;
     apiError.isRateLimited = err?.isRateLimited || response.status === 429;
+    if (apiError.isCreditDepleted && cachedQuotaSnapshot) {
+      cachedQuotaSnapshot = { ...cachedQuotaSnapshot, paidCreditDepleted: true };
+    }
     throw apiError;
   }
 
@@ -157,109 +230,138 @@ export async function callAiApi(params: {
     throw new Error(`Expected JSON response from AI server, but got "${contentType}". Response: ${text.substring(0, 150)}`);
   }
 
-  return await response.json();
+  const data = await response.json();
+  if (data?.quotaStatus) {
+    cachedQuotaSnapshot = data.quotaStatus;
+    cachedQuotaFetchedAt = Date.now();
+  }
+  return data;
 }
 
 export async function unifiedAiCall(params: {
   contents: any;
   model?: string;
   config?: any;
-  optimization: ApiOptimizationSettings;
+  optimization?: ApiOptimizationSettings;
+  taskType?: AiTaskType;
+  targetWordCount?: number;
 }): Promise<{ text: string; usage: any; candidates?: any[]; groundingMetadata?: any }> {
-  const { contents, model: requestedModel, config, optimization } = params;
+  const { contents, model: requestedModel, config, taskType = "utility", targetWordCount } = params;
+  const optimization = mergeOptimizationSettings(params.optimization || DEFAULT_API_OPTIMIZATION_SETTINGS);
 
   if (!(await checkBudget(optimization.dailyTokenBudget))) {
     throw new Error("Daily AI budget exceeded. Please increase your limit in Settings.");
   }
 
+  const quota = (await refreshQuotaSnapshot(false)) || undefined;
+
   const needsGoogleSearch =
     Array.isArray(config?.tools) &&
-    config.tools.some((t: any) => t && ("googleSearch" in t || "google_search" in t));
+    config.tools.some((t: any) => t && ("googleSearch" in t || "google_search" in t || "urlContext" in t));
 
-  const providers = (optimization.aiProviders || [])
-    .filter(p => p.isEnabled)
-    .sort((a, b) => b.priority - a.priority);
-
-  const builtInGemini: AiProvider = {
-    id: "gemini-default",
-    name: "Google Gemini (Built-in)",
-    type: "gemini",
-    isEnabled: true,
-    priority: 10,
-    models: ["gemini-4-hydrogen", "gemini-3.1-flash-lite"],
-    isFree: true
-  };
-
-  // If no providers are configured yet, fallback to built-in Gemini logic
-  if (providers.length === 0) {
-    providers.push(builtInGemini);
-  } else if (needsGoogleSearch && !providers.some(p => p.type === "gemini")) {
-    // Google Search grounding requires a Gemini provider; ensure built-in Gemini is available first
-    providers.unshift(builtInGemini);
-  }
-
-  let activeProvider = providers.find(p => p.id === optimization.activeProviderId);
-  if (!activeProvider || !activeProvider.isEnabled) activeProvider = providers[0];
-
-  let providersToTry = optimization.fallbackToNextProvider
-    ? [activeProvider, ...providers.filter(p => p.id !== activeProvider.id)]
-    : [activeProvider];
-
-  // If this call requires live Google Search grounding, prioritize Gemini providers first
-  if (needsGoogleSearch) {
-    const geminiProviders = providers.filter(p => p.type === "gemini");
-    const nonGeminiProviders = providersToTry.filter(p => p.type !== "gemini");
-    providersToTry = optimization.fallbackToNextProvider
-      ? [...geminiProviders, ...nonGeminiProviders]
-      : geminiProviders.length > 0
-        ? [geminiProviders[0]]
-        : providersToTry;
-  }
+  const providersToTry = rankProvidersForCall({
+    optimization,
+    needsGoogleSearch,
+    taskType,
+    quota,
+  });
 
   let lastError: any = null;
 
   for (const provider of providersToTry) {
+    const selection = selectModelAndThinking({
+      provider,
+      requestedModel,
+      optimization,
+      taskType,
+      targetWordCount,
+      quota,
+    });
+
+    let callConfig = config ? { ...config } : undefined;
+
+    // Non-Gemini providers do not support Gemini tools/thinking/responseSchema objects directly
+    if (provider.type !== "gemini" && callConfig) {
+      const { tools: _ignoredTools, thinkingConfig: _ignoredThinking, responseSchema: _ignoredSchema, ...restConfig } = callConfig;
+      callConfig = Object.keys(restConfig).length > 0 ? restConfig : undefined;
+    } else if (provider.type === "gemini" && callConfig?.tools && selection.disableOptionalGrounding && taskType !== "audit") {
+      // Strip optional Search Grounding if paid credit is depleted to avoid 402s
+      const { tools: _strippedTools, ...restConfig } = callConfig;
+      callConfig = Object.keys(restConfig).length > 0 ? restConfig : undefined;
+    }
+
     try {
-      console.log(`Attempting AI call with provider: ${provider.name} (${provider.type})`);
-      
-      let modelIndex = 0;
-      if (optimization.level === 'cost' && provider.models.length > 1) {
-        modelIndex = provider.models.length - 1;
-      } else if (optimization.level === 'balanced' && provider.models.length > 2) {
-        modelIndex = 1;
-      }
-      
-      const modelName =
-        requestedModel && provider.type === "gemini"
-          ? requestedModel
-          : provider.models[modelIndex] || provider.models[0];
+      const result = await withRetry(() =>
+        callAiApi({
+          contents,
+          model: selection.model,
+          config: callConfig,
+          provider,
+          taskType,
+          thinkingLevel: selection.thinkingLevel,
+        })
+      );
 
-      // Non-Gemini providers do not support Gemini's tools:[{googleSearch:{}}] parameter
-      let callConfig = config;
-      if (provider.type !== "gemini" && config?.tools) {
-        const { tools: _ignoredTools, ...restConfig } = config;
-        callConfig = Object.keys(restConfig).length > 0 ? restConfig : undefined;
-      }
-
-      const result = await withRetry(() => callAiApi({
-        contents,
-        model: modelName,
-        config: callConfig,
-        provider
-      }));
-
-      await logApiUsage(modelName, result.usage);
+      await logApiUsage(result.model || selection.model, result.usage, {
+        providerId: provider.id,
+        taskType,
+        billableTier: result.usage?.billableTier || selection.expectedBillableTier,
+      });
       return result;
     } catch (error: any) {
       lastError = error;
-      const message = error.message?.toLowerCase() || "";
-      const isRetryable = message.includes("429") || message.includes("quota") || message.includes("forbidden") || message.includes("403") || message.includes("limit") || message.includes("fetch");
-      
-      if (isRetryable && optimization.fallbackToNextProvider) {
-        console.warn(`Provider ${provider.name} failed with retryable error. Falling back to next...`, error);
+      const message = (error.message || "").toLowerCase();
+      const isCreditOrQuota =
+        error?.isCreditDepleted ||
+        error?.status === 402 ||
+        error?.status === 429 ||
+        message.includes("402") ||
+        message.includes("prepayment credits") ||
+        message.includes("429") ||
+        message.includes("quota");
+
+      // Automatic same-provider downgrade: if gemini-4-hydrogen or optional search grounding hit 402/429,
+      // immediately retry with free-eligible gemini-3.1-flash-lite without paid grounding before giving up!
+      if (
+        isCreditOrQuota &&
+        provider.type === "gemini" &&
+        taskType !== "image" &&
+        (selection.model !== "gemini-3.1-flash-lite" || Boolean(callConfig?.tools))
+      ) {
+        try {
+          console.warn(`Downgrading Gemini call (${selection.model}) to free-tier eligible gemini-3.1-flash-lite after ${error?.status || "quota"} notice.`);
+          const { tools: _stripped, ...restConfig } = callConfig || {};
+          const downgradedConfig = Object.keys(restConfig).length > 0 ? restConfig : undefined;
+          const fallbackResult = await callAiApi({
+            contents,
+            model: "gemini-3.1-flash-lite",
+            config: downgradedConfig,
+            provider,
+            taskType,
+          });
+          await logApiUsage(fallbackResult.model || "gemini-3.1-flash-lite", fallbackResult.usage, {
+            providerId: provider.id,
+            taskType,
+            billableTier: fallbackResult.usage?.billableTier || "free_daily",
+          });
+          return fallbackResult;
+        } catch (downgradeErr: any) {
+          lastError = downgradeErr;
+        }
+      }
+
+      const isFallbackEligible =
+        isCreditOrQuota ||
+        message.includes("forbidden") ||
+        message.includes("403") ||
+        message.includes("limit") ||
+        message.includes("fetch");
+
+      if (isFallbackEligible && optimization.fallbackToNextProvider) {
+        console.warn(`Provider ${provider.name} failed (${error?.status || message.slice(0, 80)}). Falling back to next provider...`);
         continue;
       }
-      throw error;
+      throw lastError;
     }
   }
 

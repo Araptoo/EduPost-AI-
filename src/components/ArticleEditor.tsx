@@ -22,13 +22,17 @@ import {
   Layout,
   Copy,
   Search,
-  AlertTriangle
+  AlertTriangle,
+  ShieldCheck,
+  Zap,
+  ArrowUpRight,
+  CheckCircle2
 } from "lucide-react";
-import { ArticleDraft, WPSettings, ArticleVersion, UploadedImageMetadata, PublisherProfile } from "../types";
+import { ArticleDraft, WPSettings, ArticleVersion, UploadedImageMetadata, PublisherProfile, PublishedCatalogEntry, Persona, SchemaMarkupType, ReverseInterlinkCandidate } from "../types";
 import { auth, storage } from "../lib/firebase";
 import { ref, uploadBytes, uploadString, getDownloadURL, deleteObject } from "firebase/storage";
 import { generateArticleVariation, generateImage, generateContentRepurposing, generateSEOAnalysis, generateInternalLinkSuggestions, tweakSEOTitle, generateAutoImageMetadata, expandAndOptimizeArticle } from "../lib/gemini";
-import { analyzeSEO, generateFaqSchemaMarkup } from "../lib/seoUtils";
+import { analyzeSEO, findCannibalizationMatches, generateFaqSchemaMarkup, resolveEffectiveSchemaType, runQualityGateCheck } from "../lib/seoUtils";
 import { countWordsFromHtml, estimateReadingMinutes, getPurposeLabel } from "../lib/articlePresets";
 import { mapPurposeToEditorialPostType, markdownToWpHtml, normalizeContentScores } from "../lib/editorialConfig";
 import { runLiveContentAudit } from "../lib/plagiarism";
@@ -37,8 +41,8 @@ import PublisherManagerModal from "./PublisherManagerModal";
 import SEOSuite from "./SEOSuite";
 import InternalLinker from "./InternalLinker";
 import ImageBranding from "./ImageBranding";
-import { Persona } from "../types";
 import { optimizeImage, optimizeBase64Image, readFileAsDataURL, slugifySeoFileName } from "../lib/imageUtils";
+import { isLivePublishedPermalink, loadPublishedCatalog, mergeCatalogEntryLists, recordPublishedUrlInCatalog, syncWordPressCatalog } from "../lib/publishedCatalog";
 
 export default function ArticleEditor({
   draft,
@@ -50,6 +54,7 @@ export default function ArticleEditor({
   isSuperAdmin = false,
   allowedSiteIds = [],
   personas = [],
+  backLabel,
 }: {
   draft: ArticleDraft;
   allDrafts: ArticleDraft[];
@@ -60,6 +65,7 @@ export default function ArticleEditor({
   isSuperAdmin?: boolean;
   allowedSiteIds?: string[];
   personas?: Persona[];
+  backLabel?: string;
 }) {
   const contentRef = useRef<HTMLTextAreaElement>(null);
   const [localDraft, setLocalDraft] = useState(draft);
@@ -132,6 +138,8 @@ export default function ArticleEditor({
   const [expandTargetWords, setExpandTargetWords] = useState<number>(1800);
   const [isCheckingAnalysis, setIsCheckingAnalysis] = useState(false);
   const [analysisReport, setAnalysisReport] = useState<string>("");
+  const [publishedCatalog, setPublishedCatalog] = useState<PublishedCatalogEntry[]>([]);
+  const [isSyncingCatalog, setIsSyncingCatalog] = useState(false);
 
   const displayScores = useMemo(
     () => normalizeContentScores(activeVersion.scores),
@@ -200,10 +208,94 @@ export default function ArticleEditor({
   );
 
   const [publishError, setPublishError] = useState("");
+  const [publishNotice, setPublishNotice] = useState("");
   const [seoAnalysis, setSeoAnalysis] = useState<any>(null);
+  const [enforceQualityGate, setEnforceQualityGate] = useState<boolean>(false);
+  const [qualityBlockedPendingOverride, setQualityBlockedPendingOverride] = useState(false);
+  const [isRewritingCrossSite, setIsRewritingCrossSite] = useState(false);
+  const [reverseCandidates, setReverseCandidates] = useState<ReverseInterlinkCandidate[]>([]);
+  const [selectedReverseIds, setSelectedReverseIds] = useState<Record<string, boolean>>({});
+  const [isScanningReverse, setIsScanningReverse] = useState(false);
+  const [isApplyingReverse, setIsApplyingReverse] = useState(false);
+  const [reverseStatusMsg, setReverseStatusMsg] = useState("");
+
+  useEffect(() => {
+    setEnforceQualityGate(Boolean(effectiveTargetSite?.defaultQualityGate));
+    setQualityBlockedPendingOverride(false);
+  }, [effectiveTargetSite?.id, effectiveTargetSite?.defaultQualityGate]);
+
+  const customGeminiApiKey = useMemo(
+    () =>
+      settings.apiOptimizationSettings?.aiProviders?.find(
+        (p) => p.isEnabled && p.type === "gemini" && p.apiKey?.trim()
+      )?.apiKey?.trim() || undefined,
+    [settings.apiOptimizationSettings]
+  );
+
+  useEffect(() => {
+    const uid = localDraft.userId || auth.currentUser?.uid;
+    if (!uid) return;
+    let cancelled = false;
+    loadPublishedCatalog({
+      userId: uid,
+      isSuperAdmin,
+      drafts: allDrafts,
+      sites: settings.sites,
+    })
+      .then((entries) => {
+        if (!cancelled) setPublishedCatalog(entries);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [localDraft.userId, isSuperAdmin, allDrafts, settings.sites]);
+
+  const handleSyncCatalog = async () => {
+    const uid = localDraft.userId || auth.currentUser?.uid;
+    if (!uid || !effectiveTargetSite) return;
+    setIsSyncingCatalog(true);
+    try {
+      const { entries } = await syncWordPressCatalog({
+        userId: uid,
+        wpSite: effectiveTargetSite,
+        existingCatalog: publishedCatalog,
+      });
+      setPublishedCatalog((prev) => mergeCatalogEntryLists(entries, prev));
+    } catch (err: any) {
+      setPublishError(err?.message || "Failed to sync WordPress links into catalog.");
+    } finally {
+      setIsSyncingCatalog(false);
+    }
+  };
 
   const liveWordCount = useMemo(() => countWordsFromHtml(activeVersion.content), [activeVersion.content]);
   const liveReadingMinutes = useMemo(() => estimateReadingMinutes(liveWordCount), [liveWordCount]);
+
+  const cannibalizationMatches = useMemo(
+    () =>
+      findCannibalizationMatches({
+        title: activeVersion.title,
+        slug: activeVersion.urlSlug,
+        focusKeyword: activeVersion.focusKeyword || activeVersion.seoKeywords?.[0],
+        targetSiteId: effectiveTargetSiteId,
+        targetSiteUrl: effectiveTargetSite?.wpUrl,
+        excludeDraftId: localDraft.id,
+        catalog: publishedCatalog,
+        drafts: allDrafts,
+      }),
+    [
+      activeVersion.title,
+      activeVersion.urlSlug,
+      activeVersion.focusKeyword,
+      activeVersion.seoKeywords,
+      effectiveTargetSiteId,
+      effectiveTargetSite?.wpUrl,
+      localDraft.id,
+      publishedCatalog,
+      allDrafts,
+    ]
+  );
 
   const onSaveRef = useRef(onSave);
   useEffect(() => {
@@ -509,6 +601,159 @@ export default function ArticleEditor({
     }
   };
 
+  const handleCrossSiteRewrite = async () => {
+    setIsRewritingCrossSite(true);
+    setPublishError("");
+    setPublishNotice("");
+    try {
+      const targetName = effectiveTargetSite?.name || targetSiteHost || "Secondary Site";
+      const res = await fetch("/api/seo/cross-site-rewrite", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: activeVersion.title,
+          content: activeVersion.content,
+          excerpt: activeVersion.excerpt,
+          seoKeywords: activeVersion.seoKeywords || [],
+          targetSiteName: targetName,
+          customGeminiApiKey,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.error || `Rewrite failed (HTTP ${res.status})`);
+      }
+
+      const resolvedPub = resolvePublisherById(publisherId || activeVersion.publisherId, publishers);
+      const newVersion: ArticleVersion = {
+        id: crypto.randomUUID(),
+        draftId: localDraft.id,
+        userId: auth.currentUser?.uid || "",
+        versionNumber: (localDraft.versions || []).length + 1,
+        title: data.title || activeVersion.title,
+        seoTitle: data.seoTitle || activeVersion.seoTitle || null,
+        urlSlug: data.urlSlug || activeVersion.urlSlug || null,
+        content: data.content || activeVersion.content,
+        excerpt: data.excerpt || activeVersion.excerpt,
+        focusKeyword: activeVersion.focusKeyword || activeVersion.seoKeywords?.[0] || null,
+        schemaType: activeVersion.schemaType || resolveEffectiveSchemaType(activeVersion),
+        seoKeywords: activeVersion.seoKeywords || [],
+        tags: activeVersion.tags || [],
+        categories: activeVersion.categories || [],
+        faqs: Array.isArray(data.faqs) && data.faqs.length > 0 ? data.faqs : activeVersion.faqs,
+        scores: activeVersion.scores || { seo: 90, plagiarism: 98, aiSearch: 92 },
+        createdAt: Date.now(),
+        status: "draft",
+        wpPostId: null,
+        publishedUrl: null,
+        personaId: activeVersion.personaId,
+        publisherId: resolvedPub.id,
+        publisherName: resolvedPub.display_name,
+        siteName: effectiveTargetSite?.name || activeVersion.siteName,
+        targetSiteId: effectiveTargetSiteId || activeVersion.targetSiteId,
+        wordCount: countWordsFromHtml(data.content || activeVersion.content),
+      };
+
+      const updatedVersions = [...(localDraft.versions || []), newVersion];
+      if (updatedVersions.length > 5) {
+        updatedVersions.splice(0, updatedVersions.length - 5);
+      }
+
+      const updatedDraft = {
+        ...localDraft,
+        versions: updatedVersions,
+        activeVersionId: newVersion.id,
+      };
+      setLocalDraft(updatedDraft);
+      setActiveVersionId(newVersion.id);
+      onSave(updatedDraft);
+      setPublishNotice(`Created a fresh cross-site angle draft (v${newVersion.versionNumber}) for ${targetName}.`);
+    } catch (err: any) {
+      setPublishError("Cross-site rewrite failed: " + (err?.message || "Unknown error"));
+    } finally {
+      setIsRewritingCrossSite(false);
+    }
+  };
+
+  const handleScanReverseLinks = async () => {
+    if (!effectiveTargetSite || !activeVersion.publishedUrl || !isLivePublishedPermalink(activeVersion.publishedUrl)) {
+      setReverseStatusMsg("Publish this post live first so older posts have a live permalink to link to.");
+      return;
+    }
+    setIsScanningReverse(true);
+    setReverseStatusMsg("");
+    try {
+      const res = await fetch("/api/seo/reverse-interlink-scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          wpSite: effectiveTargetSite,
+          targetUrl: activeVersion.publishedUrl,
+          targetTitle: activeVersion.title,
+          keywords: [
+            activeVersion.focusKeyword,
+            ...(activeVersion.seoKeywords || []),
+            ...(activeVersion.tags || []),
+          ].filter(Boolean),
+          maxResults: 15,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || `Scan failed (HTTP ${res.status})`);
+      const cands: ReverseInterlinkCandidate[] = Array.isArray(data.candidates) ? data.candidates : [];
+      setReverseCandidates(cands);
+      const initialSel: Record<string, boolean> = {};
+      cands.slice(0, 5).forEach((c) => {
+        initialSel[`${c.restBase}:${c.wpPostId}`] = true;
+      });
+      setSelectedReverseIds(initialSel);
+      setReverseStatusMsg(
+        cands.length > 0
+          ? `Found ${cands.length} live posts on ${effectiveTargetSite.name} that don't yet link here.`
+          : "No matching unlinked live posts found on this site."
+      );
+    } catch (err: any) {
+      setReverseStatusMsg(err?.message || "Failed to scan WordPress for reverse link candidates.");
+    } finally {
+      setIsScanningReverse(false);
+    }
+  };
+
+  const handleApplyReverseLinks = async () => {
+    if (!effectiveTargetSite || !activeVersion.publishedUrl) return;
+    const chosen = reverseCandidates.filter((c) => selectedReverseIds[`${c.restBase}:${c.wpPostId}`]);
+    if (chosen.length === 0) return;
+
+    setIsApplyingReverse(true);
+    setReverseStatusMsg("");
+    try {
+      const res = await fetch("/api/seo/reverse-interlink-apply", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          wpSite: effectiveTargetSite,
+          targetUrl: activeVersion.publishedUrl,
+          targetTitle: activeVersion.title,
+          items: chosen.map((c) => ({ wpPostId: c.wpPostId, restBase: c.restBase })),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data?.error || `Apply failed (HTTP ${res.status})`);
+      const updatedCount = Number(data.updated || 0);
+      setReverseCandidates((prev) =>
+        prev.filter((c) => !selectedReverseIds[`${c.restBase}:${c.wpPostId}`])
+      );
+      setSelectedReverseIds({});
+      setReverseStatusMsg(
+        `Injected reverse backlink into ${updatedCount} live WordPress post${updatedCount === 1 ? "" : "s"}.`
+      );
+    } catch (err: any) {
+      setReverseStatusMsg(err?.message || "Failed to push reverse links.");
+    } finally {
+      setIsApplyingReverse(false);
+    }
+  };
+
   const handleRepurpose = async (platform: string) => {
     setIsGeneratingSnippets(true);
     try {
@@ -599,15 +844,15 @@ export default function ArticleEditor({
 
     setGeneratingImageIndex(index);
     try {
-      const base64Url = await generateImage(suggestion.prompt);
+      const base64Url = await generateImage(suggestion.prompt, settings.apiOptimizationSettings);
       const imageId = crypto.randomUUID();
       const opt = await optimizeBase64Image(base64Url, settings.imageOptimization, true);
       const imgMeta = await generateAutoImageMetadata(
         {
-          base64: opt.base64,
           mimeType: opt.mimeType,
           fileName: suggestion.description || `ai_${imageId}`,
           articleTitle: activeVersion.title,
+          articleTopic: suggestion.description,
           seoKeywords: activeVersion.seoKeywords,
         },
         settings.apiOptimizationSettings
@@ -715,6 +960,28 @@ export default function ArticleEditor({
     return { url: null as string | null, source: "none" as const };
   }, [activeVersion.featuredImageUrl, activeVersion.content, localDraft.uploadedImages, localDraft.imageSuggestions]);
 
+  const qualityGate = useMemo(
+    () =>
+      runQualityGateCheck({
+        title: activeVersion.title,
+        content: activeVersion.content,
+        slug: activeVersion.urlSlug,
+        excerpt: activeVersion.excerpt,
+        featuredImageUrl: effectiveFeaturedImage.url,
+        focusKeyword: activeVersion.focusKeyword,
+        seoKeywords: activeVersion.seoKeywords,
+      }),
+    [
+      activeVersion.title,
+      activeVersion.content,
+      activeVersion.urlSlug,
+      activeVersion.excerpt,
+      effectiveFeaturedImage.url,
+      activeVersion.focusKeyword,
+      activeVersion.seoKeywords,
+    ]
+  );
+
   const handleTweakTitle = async () => {
     setIsTweakingTitle(true);
     setSuggestedTitles([]);
@@ -730,7 +997,8 @@ export default function ArticleEditor({
 
   const [shareToSocial, setShareToSocial] = useState(true);
 
-  const handlePublish = async () => {
+  const handlePublish = async (eOrForce?: any) => {
+    const forceOverride = eOrForce === true;
     const siteIdToUse = effectiveTargetSiteId;
     const targetSite = (settings.sites || []).find((s) => s.id === siteIdToUse);
     if (!targetSite) {
@@ -738,8 +1006,21 @@ export default function ArticleEditor({
       return;
     }
 
+    if (publishStatus !== "draft" && enforceQualityGate && !forceOverride && !qualityGate.passed) {
+      setQualityBlockedPendingOverride(true);
+      setPublishError(
+        `Pre-Publish Quality Gate blocked live publish (Score ${qualityGate.score}/100): ${qualityGate.issues
+          .filter((i) => i.severity === "blocker")
+          .map((i) => i.label)
+          .join(" ")}`
+      );
+      return;
+    }
+
+    setQualityBlockedPendingOverride(false);
     setIsPublishing(true);
     setPublishError("");
+    setPublishNotice("");
 
     const featuredImageUrl = effectiveFeaturedImage.url;
     const selectedPublisher = resolvePublisherById(
@@ -747,6 +1028,8 @@ export default function ArticleEditor({
       publishers
     );
     const wpAuthorId = resolveWpAuthorId(selectedPublisher, targetSite, activeVersion.siteName);
+    const effectiveSchemaType = resolveEffectiveSchemaType(activeVersion);
+    const effectiveFocusKeyword = (activeVersion.focusKeyword || activeVersion.seoKeywords?.[0] || "").trim();
     console.log("Publishing with Featured Image URL:", featuredImageUrl ? featuredImageUrl.substring(0, 50) + "..." : "None", "| Author ID:", wpAuthorId ?? "default");
 
     try {
@@ -765,6 +1048,12 @@ export default function ArticleEditor({
             content: activeVersion.content,
             excerpt: activeVersion.excerpt,
             faqs: activeVersion.faqs || undefined,
+            focusKeyword: effectiveFocusKeyword || undefined,
+            seoKeywords: activeVersion.seoKeywords || undefined,
+            schemaType: effectiveSchemaType,
+            indexNowKey: targetSite.indexNowKey || undefined,
+            autoIndexNow: targetSite.autoIndexNow ?? Boolean(targetSite.indexNowKey),
+            sitemapUrl: targetSite.sitemapUrl || undefined,
             status: publishStatus === "draft" ? "draft" : "publish",
             tags: activeVersion.tags,
             categories: activeVersion.categories,
@@ -777,6 +1066,15 @@ export default function ArticleEditor({
             destination: localDraft.notesDestination || undefined,
             hierarchy: localDraft.notesHierarchy || undefined,
             menuOrder: typeof localDraft.notesMenuOrder === "number" ? localDraft.notesMenuOrder : undefined,
+            userId: localDraft.userId || auth.currentUser?.uid || undefined,
+            siteId: siteIdToUse,
+            siteName: targetSite.name,
+            catalogSource:
+              localDraft.type === "resource"
+                ? "resource_hub"
+                : localDraft.generationSource === "notes_pipeline"
+                ? "notes_pipeline"
+                : "eduauto_publish",
           }),
         });
       } catch (fetchErr: any) {
@@ -820,6 +1118,8 @@ export default function ArticleEditor({
         personaId: personaId || null,
         publisherId: selectedPublisher.id,
         publisherName: selectedPublisher.display_name,
+        focusKeyword: activeVersion.focusKeyword ?? (effectiveFocusKeyword || null),
+        schemaType: effectiveSchemaType,
         scheduledAt: isScheduled ? parsedScheduleTs : null,
         featuredImageUrl: activeVersion.featuredImageUrl === "" ? "" : (featuredImageUrl || activeVersion.featuredImageUrl || null),
       };
@@ -839,6 +1139,53 @@ export default function ArticleEditor({
       
       setLocalDraft(updatedDraft);
       onSave(updatedDraft);
+
+      if (finalStatus === "published") {
+        const indexStatus = data?.indexNow?.indexNowSubmitted
+          ? " · IndexNow instant ping submitted"
+          : "";
+        setPublishNotice(
+          `Published live to ${targetSite.name} with ${effectiveSchemaType} schema${effectiveFocusKeyword ? ` & focus keyword "${effectiveFocusKeyword}"` : ""}${indexStatus}.`
+        );
+      } else if (finalStatus === "draft") {
+        setPublishNotice(`Saved as draft on ${targetSite.name}.`);
+      }
+
+      const uid = localDraft.userId || auth.currentUser?.uid;
+      if (finalStatus === "published" && uid && isLivePublishedPermalink(normalizedPostUrl)) {
+        const destType = localDraft.notesDestination?.type;
+        const catalogPostType = destType === "docs" ? "doc" : destType === "pages" ? "page" : "post";
+        const catalogSource =
+          localDraft.type === "resource"
+            ? "resource_hub"
+            : localDraft.generationSource === "notes_pipeline"
+            ? "notes_pipeline"
+            : "eduauto_publish";
+
+        recordPublishedUrlInCatalog({
+          userId: uid,
+          siteId: siteIdToUse,
+          siteName: targetSite.name,
+          siteUrl: targetSite.wpUrl,
+          wpPostId: normalizedWpPostId,
+          postType: catalogPostType,
+          title: activeVersion.title,
+          url: normalizedPostUrl!,
+          excerpt: activeVersion.excerpt,
+          categories: activeVersion.categories,
+          tags: activeVersion.tags,
+          grade: localDraft.notesHierarchy?.grade || activeVersion.resourceData?.grade || null,
+          term: activeVersion.resourceData?.term || null,
+          year: activeVersion.resourceData?.year || null,
+          source: catalogSource,
+        })
+          .then((entry) => {
+            if (entry) {
+              setPublishedCatalog((prev) => mergeCatalogEntryLists([entry], prev));
+            }
+          })
+          .catch(() => {});
+      }
     } catch (err: any) {
       setPublishError(err.message || "An error occurred while publishing.");
     } finally {
@@ -954,10 +1301,17 @@ export default function ArticleEditor({
           <div className="flex items-center justify-between sm:justify-start gap-4">
             <div className="flex items-center gap-2">
               <button
+                type="button"
                 onClick={onClose}
-                className="p-2 hover:bg-muted rounded-full transition-colors text-muted-foreground"
+                title={backLabel ? `Back to ${backLabel}` : "Go back"}
+                className="flex items-center gap-1.5 px-2.5 py-1.5 hover:bg-muted rounded-xl transition-colors text-muted-foreground hover:text-foreground"
               >
-                <ArrowLeft className="w-5 h-5" />
+                <ArrowLeft className="w-4 h-4 shrink-0" />
+                {backLabel && (
+                  <span className="text-xs font-bold truncate max-w-[120px]">
+                    {backLabel}
+                  </span>
+                )}
               </button>
               <div className="hidden sm:block">
                 <h2 className="font-black text-foreground text-sm uppercase tracking-widest">Review &amp; Optimize</h2>
@@ -1199,7 +1553,7 @@ export default function ArticleEditor({
             </button>
             <button
               onClick={handleGenerateVariation}
-              disabled={isGeneratingVariation || isExpanding || isPublishing}
+              disabled={isGeneratingVariation || isExpanding || isRewritingCrossSite || isPublishing}
               className="flex items-center gap-1.5 px-3 py-1 bg-card border border-border text-muted-foreground rounded-md text-[10px] font-bold hover:bg-background transition-all disabled:opacity-50 shrink-0 whitespace-nowrap"
             >
               {isGeneratingVariation ? (
@@ -1208,6 +1562,24 @@ export default function ArticleEditor({
                 <RefreshCw className="w-3 h-3" />
               )}
               Variation
+            </button>
+            <button
+              type="button"
+              onClick={handleCrossSiteRewrite}
+              disabled={isRewritingCrossSite || isExpanding || isGeneratingVariation || isPublishing}
+              className={`flex items-center gap-1.5 px-3 py-1 rounded-md text-[10px] font-bold transition-all disabled:opacity-50 shrink-0 whitespace-nowrap ${
+                isCrossSiteTarget
+                  ? "bg-indigo-600 text-white hover:bg-indigo-700 shadow-sm"
+                  : "bg-indigo-500/10 border border-indigo-500/30 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20"
+              }`}
+              title="Rewrite intro, H2/H3 structure, examples & FAQs with a unique angle before publishing to another domain"
+            >
+              {isRewritingCrossSite ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : (
+                <Sparkles className="w-3 h-3" />
+              )}
+              {isRewritingCrossSite ? "Rewriting Angle..." : "Rewrite Angle for Site"}
             </button>
           </div>
         </div>
@@ -1226,6 +1598,27 @@ export default function ArticleEditor({
                 <div className="flex items-start justify-between gap-3">
                   <div>
                     <p className="font-semibold">{publishError}</p>
+                    {qualityBlockedPendingOverride && (
+                      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handlePublish(true)}
+                          className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold transition-colors"
+                        >
+                          Publish Anyway (Override Gate)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setQualityBlockedPendingOverride(false);
+                            setPublishError("");
+                          }}
+                          className="px-3 py-1.5 bg-card border border-border text-foreground rounded-lg text-xs font-semibold"
+                        >
+                          Fix Issues First
+                        </button>
+                      </div>
+                    )}
                     {(publishError.toLowerCase().includes("prepayment credits") || publishError.toLowerCase().includes("402")) && (
                       <div className="mt-2 flex items-center gap-3">
                         <a
@@ -1248,9 +1641,64 @@ export default function ArticleEditor({
                       </div>
                     )}
                   </div>
-                  <button onClick={() => setPublishError("")} className="p-1 hover:opacity-70 transition-opacity" title="Dismiss">
+                  <button
+                    onClick={() => {
+                      setPublishError("");
+                      setQualityBlockedPendingOverride(false);
+                    }}
+                    className="p-1 hover:opacity-70 transition-opacity"
+                    title="Dismiss"
+                  >
                     <X className="w-4 h-4" />
                   </button>
+                </div>
+              </div>
+            )}
+
+            {publishNotice && (
+              <div className="p-3.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200 text-xs font-semibold flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>{publishNotice}</span>
+                </div>
+                <button type="button" onClick={() => setPublishNotice("")} className="p-1 hover:opacity-70">
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {cannibalizationMatches.length > 0 && (
+              <div className="p-4 rounded-xl border border-amber-500/30 bg-amber-500/10 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-bold text-amber-800 dark:text-amber-200">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                    Same-Site Cannibalization Warning ({cannibalizationMatches.length} overlapping {cannibalizationMatches.length === 1 ? "post" : "posts"} on {effectiveTargetSite?.name || targetSiteHost || "this site"})
+                  </div>
+                  <span className="text-[10px] font-bold uppercase text-amber-700 dark:text-amber-300">
+                    Avoid competing slugs/keywords
+                  </span>
+                </div>
+                <div className="space-y-1.5">
+                  {cannibalizationMatches.slice(0, 3).map((m, idx) => (
+                    <div key={idx} className="flex flex-wrap items-center justify-between gap-2 text-xs bg-card/85 px-3 py-1.5 rounded-lg border border-amber-500/20">
+                      <div className="min-w-0 flex-1">
+                        <span className="font-semibold text-foreground">{m.title}</span>
+                        <span className="text-[10px] text-muted-foreground ml-2">
+                          ({m.source === "catalog" ? "Live WP" : "Draft"} · {m.overlapScore}% match · {m.reason})
+                        </span>
+                      </div>
+                      {m.url && (
+                        <a
+                          href={m.url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-[11px] font-bold text-info hover:underline inline-flex items-center gap-1 shrink-0"
+                        >
+                          Open Live <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
+                    </div>
+                  ))}
                 </div>
               </div>
             )}
@@ -1370,6 +1818,41 @@ export default function ArticleEditor({
                         })
                       }
                     />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="block text-[10px] font-black text-foreground uppercase tracking-widest">
+                        Focus Keyword (Rank Math / Yoast)
+                      </label>
+                      <span className="text-[10px] text-muted-foreground">Synced on WP publish</span>
+                    </div>
+                    <input
+                      type="text"
+                      placeholder={activeVersion.seoKeywords?.[0] || "Primary target search keyword"}
+                      className="w-full px-3.5 py-2.5 bg-muted/30 border border-border rounded-xl focus:bg-card focus:ring-2 focus:ring-primary/15 focus:border-primary outline-none transition-all text-xs font-semibold text-foreground"
+                      value={activeVersion.focusKeyword ?? activeVersion.seoKeywords?.[0] ?? ""}
+                      onChange={(e) => updateActiveVersion({ focusKeyword: e.target.value })}
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <label className="block text-[10px] font-black text-foreground uppercase tracking-widest">
+                        Structured Schema Type (JSON-LD)
+                      </label>
+                      <span className="text-[10px] text-muted-foreground">Rich Results</span>
+                    </div>
+                    <select
+                      value={resolveEffectiveSchemaType(activeVersion)}
+                      onChange={(e) => updateActiveVersion({ schemaType: e.target.value as SchemaMarkupType })}
+                      className="w-full px-3.5 py-2.5 bg-muted/30 border border-border rounded-xl focus:bg-card focus:ring-2 focus:ring-primary/15 focus:border-primary outline-none transition-all text-xs font-semibold text-foreground cursor-pointer"
+                    >
+                      <option value="LearningResource">LearningResource (CBC Notes / Schemes / Assessments)</option>
+                      <option value="Article">Article / NewsArticle (Updates &amp; Guides)</option>
+                      <option value="Course">Course (Full Subject Hub / Series)</option>
+                    </select>
                   </div>
                 </div>
 
@@ -2315,12 +2798,70 @@ export default function ArticleEditor({
               </div>
             )}
 
+            {/* Pre-Publish Quality Gate */}
+            <div className="bg-card rounded-2xl shadow-sm border border-border p-6 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-bold text-foreground flex items-center gap-2">
+                  <ShieldCheck className={`w-4 h-4 ${qualityGate.passed ? "text-emerald-500" : "text-amber-500"}`} />
+                  Pre-Publish Quality Gate
+                </h3>
+                <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold tabular-nums ${
+                  qualityGate.passed
+                    ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                    : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                }`}>
+                  {qualityGate.score}/100 · {qualityGate.passed ? "Ready" : "Needs Fix"}
+                </span>
+              </div>
+
+              <label className="flex items-center justify-between gap-2 text-[11px] font-semibold text-muted-foreground cursor-pointer">
+                <span>Block live publish on blockers</span>
+                <input
+                  type="checkbox"
+                  checked={enforceQualityGate}
+                  onChange={(e) => setEnforceQualityGate(e.target.checked)}
+                  className="rounded border-border text-primary focus:ring-primary"
+                />
+              </label>
+
+              <div className="grid grid-cols-2 gap-1.5 text-[10px] text-muted-foreground tabular-nums">
+                <div className="px-2 py-1 rounded bg-background border border-border">Words: <strong className="text-foreground">{qualityGate.stats.wordCount}</strong></div>
+                <div className="px-2 py-1 rounded bg-background border border-border">H2/H3: <strong className="text-foreground">{qualityGate.stats.headingCount}</strong></div>
+                <div className="px-2 py-1 rounded bg-background border border-border">Unverified Links: <strong className="text-foreground">{qualityGate.stats.unverifiedLinkCount}</strong> ({qualityGate.stats.missingAltCount} no alt)</div>
+                <div className="px-2 py-1 rounded bg-background border border-border">Slug: <strong className="text-foreground">{qualityGate.stats.slugLength}ch</strong></div>
+              </div>
+
+              {qualityGate.issues.length === 0 ? (
+                <p className="text-xs text-emerald-600 dark:text-emerald-400 font-medium">
+                  All SEO, structure, slug, and media checks passed.
+                </p>
+              ) : (
+                <ul className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                  {qualityGate.issues.map((issue) => (
+                    <li
+                      key={issue.id}
+                      className={`text-[11px] px-2.5 py-1.5 rounded-lg border ${
+                        issue.severity === "blocker"
+                          ? "bg-destructive/10 border-destructive/20 text-destructive"
+                          : "bg-amber-500/10 border-amber-500/20 text-amber-800 dark:text-amber-200"
+                      }`}
+                    >
+                      <span className="font-bold uppercase text-[9px] mr-1.5">[{issue.severity}]</span>
+                      <span className="font-semibold">{issue.label}:</span> {issue.detail}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
             {/* SEO Suite */}
             <SEOSuite 
               title={activeVersion.title} 
               content={activeVersion.content} 
+              createdAt={activeVersion.createdAt}
               optimization={settings.apiOptimizationSettings}
               activeVersion={activeVersion}
+              onSchemaTypeChange={(schemaType) => updateActiveVersion({ schemaType })}
             />
 
             {/* SEO Analysis Display */}
@@ -2333,11 +2874,97 @@ export default function ArticleEditor({
                 </ul>
               </div>
             )}
+
+            {/* Reverse Internal Linker ("Push Links from Older Posts") */}
+            {effectiveTargetSite && (
+              <div className="bg-card rounded-2xl shadow-sm border border-border p-6 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-bold text-foreground flex items-center gap-2">
+                      <ArrowUpRight className="w-4 h-4 text-emerald-500" />
+                      Reverse Internal Linker
+                    </h3>
+                    <p className="text-[11px] text-muted-foreground mt-0.5">
+                      Push backlinks from existing posts on {effectiveTargetSite.name} to this article.
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleScanReverseLinks}
+                  disabled={isScanningReverse || !activeVersion.publishedUrl || !isLivePublishedPermalink(activeVersion.publishedUrl)}
+                  className="w-full flex items-center justify-center gap-2 px-3 py-2 bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 rounded-xl text-xs font-bold transition-colors disabled:opacity-50"
+                >
+                  {isScanningReverse ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
+                  {isScanningReverse ? "Scanning Live WP Posts..." : "Scan Older WP Posts to Link Here"}
+                </button>
+
+                {!isLivePublishedPermalink(activeVersion.publishedUrl) && (
+                  <p className="text-[10px] text-muted-foreground italic">
+                    Publish live first so this post has a permanent URL for older posts to reference.
+                  </p>
+                )}
+
+                {reverseStatusMsg && (
+                  <p className="text-[11px] text-muted-foreground font-medium bg-background border border-border rounded-lg px-2.5 py-2">
+                    {reverseStatusMsg}
+                  </p>
+                )}
+
+                {reverseCandidates.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="max-h-52 overflow-y-auto space-y-1.5 pr-1">
+                      {reverseCandidates.map((cand) => {
+                        const key = `${cand.restBase}:${cand.wpPostId}`;
+                        return (
+                          <label
+                            key={key}
+                            className="flex items-start gap-2 p-2 rounded-lg bg-background border border-border text-[11px] cursor-pointer hover:border-emerald-500/40"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={Boolean(selectedReverseIds[key])}
+                              onChange={(e) =>
+                                setSelectedReverseIds((prev) => ({ ...prev, [key]: e.target.checked }))
+                              }
+                              className="mt-0.5 rounded border-border text-emerald-600 focus:ring-emerald-500"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="font-semibold text-foreground truncate">{cand.title}</div>
+                              <div className="text-[10px] text-muted-foreground">
+                                {cand.restBase} · {cand.matchedKeywords.slice(0, 3).join(", ")}
+                              </div>
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleApplyReverseLinks}
+                      disabled={isApplyingReverse || Object.values(selectedReverseIds).filter(Boolean).length === 0}
+                      className="w-full flex items-center justify-center gap-2 px-3 py-2 bg-primary hover:bg-primary-hover text-white rounded-xl text-xs font-bold transition-colors disabled:opacity-50"
+                    >
+                      {isApplyingReverse ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Zap className="w-3.5 h-3.5" />}
+                      {isApplyingReverse
+                        ? "Updating Live Posts..."
+                        : `Inject Link into ${Object.values(selectedReverseIds).filter(Boolean).length} Selected`}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
             
             {/* Internal Linker */}
             <InternalLinker 
               article={{ title: activeVersion.title, content: activeVersion.content }} 
               allDrafts={allDrafts}
+              publishedCatalog={publishedCatalog}
+              targetSite={effectiveTargetSite}
+              onSyncCatalog={handleSyncCatalog}
+              isSyncingCatalog={isSyncingCatalog}
+              downloadUrls={(activeVersion.resourceData?.files || []).map((f) => f.url).filter(Boolean)}
               onUpdateContent={(newContent) => {
                 updateActiveVersion({ content: newContent });
               }}

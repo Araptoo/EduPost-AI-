@@ -162,6 +162,38 @@ service cloud.firestore {
              (!('tokensEstimated' in data) || data.tokensEstimated == null || data.tokensEstimated is number);
     }
 
+    function isValidPublishedCatalogEntry(data) {
+      return data.keys().hasAll([
+               'id', 'userId', 'siteId', 'siteName', 'siteHost', 'postType',
+               'title', 'url', 'categories', 'tags', 'source', 'publishedAt', 'createdAt', 'updatedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'id', 'userId', 'siteId', 'siteName', 'siteHost', 'wpPostId', 'postType',
+               'title', 'url', 'excerpt', 'categories', 'tags', 'grade', 'term', 'year',
+               'source', 'publishedAt', 'createdAt', 'updatedAt'
+             ]) &&
+             isValidId(data.id) &&
+             data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
+             (data.userId == request.auth.uid || isSuperAdmin()) &&
+             data.siteId is string && data.siteId.size() > 0 && data.siteId.size() <= 128 &&
+             data.siteName is string && data.siteName.size() > 0 && data.siteName.size() <= 150 &&
+             data.siteHost is string && data.siteHost.size() > 0 && data.siteHost.size() <= 200 &&
+             (!('wpPostId' in data) || data.wpPostId == null || (data.wpPostId is string && data.wpPostId.size() <= 64)) &&
+             data.postType in ['post', 'page', 'doc'] &&
+             data.title is string && data.title.size() > 0 && data.title.size() <= 400 &&
+             data.url is string && data.url.size() > 0 && data.url.size() <= 1000 && data.url.matches('^https?://.*') &&
+             (!('excerpt' in data) || data.excerpt == null || (data.excerpt is string && data.excerpt.size() <= 1000)) &&
+             data.categories is list && data.categories.size() <= 20 &&
+             data.tags is list && data.tags.size() <= 25 &&
+             (!('grade' in data) || data.grade == null || (data.grade is string && data.grade.size() <= 60)) &&
+             (!('term' in data) || data.term == null || (data.term is string && data.term.size() <= 40)) &&
+             (!('year' in data) || data.year == null || (data.year is string && data.year.size() <= 16)) &&
+             data.source in ['wordpress_sync', 'eduauto_publish', 'notes_pipeline', 'resource_hub'] &&
+             data.publishedAt is number &&
+             data.createdAt is number &&
+             data.updatedAt is number;
+    }
+
     // ===============================================================
     // Rules
     // ===============================================================
@@ -238,6 +270,25 @@ service cloud.firestore {
       allow create: if isAuthenticated() && isValidId(reportId) && isValidGapReport(request.resource.data) && (request.resource.data.userId == request.auth.uid || isSuperAdmin());
       allow update: if isAuthenticated() && isValidId(reportId) && isValidGapReport(request.resource.data) && (resource.data.userId == request.auth.uid || isSuperAdmin()) && request.resource.data.userId == resource.data.userId && request.resource.data.createdAt == resource.data.createdAt;
       allow delete: if isAuthenticated() && isValidId(reportId) && (resource.data.userId == request.auth.uid || isSuperAdmin());
+    }
+
+    match /published_catalog/{catalogId} {
+      allow get: if isAuthenticated() && isValidId(catalogId) && (resource.data.userId == request.auth.uid || isSuperAdmin());
+      allow list: if isAuthenticated() && (resource.data.userId == request.auth.uid || isSuperAdmin());
+      allow create: if isAuthenticated() && isValidId(catalogId) && isValidPublishedCatalogEntry(request.resource.data) && (request.resource.data.userId == request.auth.uid || isSuperAdmin());
+      allow update: if isAuthenticated() &&
+                       isValidId(catalogId) &&
+                       isValidPublishedCatalogEntry(request.resource.data) &&
+                       (resource.data.userId == request.auth.uid || isSuperAdmin()) &&
+                       request.resource.data.userId == resource.data.userId &&
+                       request.resource.data.id == resource.data.id &&
+                       request.resource.data.createdAt == resource.data.createdAt &&
+                       request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                         'siteId', 'siteName', 'siteHost', 'wpPostId', 'postType',
+                         'title', 'url', 'excerpt', 'categories', 'tags',
+                         'grade', 'term', 'year', 'source', 'publishedAt', 'updatedAt'
+                       ]);
+      allow delete: if isAuthenticated() && isValidId(catalogId) && (resource.data.userId == request.auth.uid || isSuperAdmin());
     }
 
     // Collection Group rule for calendar view

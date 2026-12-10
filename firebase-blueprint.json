@@ -161,6 +161,33 @@
         "updatedAt": { "type": "number" }
       },
       "required": ["id", "userId", "targetSiteUrl", "competitorUrls", "gaps", "createdAt", "updatedAt"]
+    },
+    "PublishedCatalogEntry": {
+      "title": "PublishedCatalogEntry",
+      "description": "A cataloged live WordPress post, page, or doc organized by site, categories, tags, grade, and published date.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "siteId": { "type": "string" },
+        "siteName": { "type": "string" },
+        "siteHost": { "type": "string" },
+        "wpPostId": { "type": "string" },
+        "postType": { "type": "string", "enum": ["post", "page", "doc"] },
+        "title": { "type": "string" },
+        "url": { "type": "string" },
+        "excerpt": { "type": "string" },
+        "categories": { "type": "array", "items": { "type": "string" } },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "grade": { "type": "string" },
+        "term": { "type": "string" },
+        "year": { "type": "string" },
+        "source": { "type": "string", "enum": ["wordpress_sync", "eduauto_publish", "notes_pipeline", "resource_hub"] },
+        "publishedAt": { "type": "number" },
+        "createdAt": { "type": "number" },
+        "updatedAt": { "type": "number" }
+      },
+      "required": ["id", "userId", "siteId", "siteName", "siteHost", "postType", "title", "url", "categories", "tags", "source", "publishedAt", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -203,6 +230,10 @@
     "/gap_reports/{reportId}": {
       "schema": "GapReport",
       "description": "Dated competitor gap analysis reports and per-topic tracking."
+    },
+    "/published_catalog/{catalogId}": {
+      "schema": "PublishedCatalogEntry",
+      "description": "Indexed live WordPress posts/pages/docs for verified internal linking."
     }
   }
 }

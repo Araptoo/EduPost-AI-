@@ -985,7 +985,7 @@ function buildSegmentedUnits(params: {
     strandCode: "0.0",
     strandTitle: "Introduction & Overview",
     subStrandCode: "0.0",
-    title: `${level} ${subject} Overview`,
+    title: `${level} ${subject} Notes (Term 1, 2 & 3 Complete Guide)`,
     startPage: pages[0]?.pageNumber || 1,
     endPage: pages[0]?.pageNumber || 1,
     text: "",
@@ -1320,14 +1320,48 @@ function buildSegmentedUnits(params: {
           },
         ];
 
+  // Synthesize a 0.0 Subject Hub segment for multi-lesson documents that jump straight to Strand 1.0
+  const hasOverviewHubSegment = finalSegments.some(
+    (s) => s.subStrandCode === "0.0" || s.isFrontMatter
+  );
+  if (!hasOverviewHubSegment && finalSegments.length >= 2) {
+    const hubSummaryLines: string[] = [
+      `${level} ${subject} Notes (Term 1, 2 & 3 Complete Guide)`,
+      "Complete Kenyan CBC / CBE Curriculum Coverage Across All Strands & Sub-Strands:",
+    ];
+    const seenStrands = new Set<string>();
+    for (const s of finalSegments) {
+      const canonical = normalizeCanonicalStrand(s.strandCode, s.strandTitle);
+      if (!seenStrands.has(canonical.canonicalLabel)) {
+        seenStrands.add(canonical.canonicalLabel);
+        hubSummaryLines.push(`- Strand ${canonical.canonicalLabel}`);
+      }
+      hubSummaryLines.push(`  * ${s.subStrandCode} ${normalizeSubStrandTitle(s.subStrandCode, s.title)}`);
+    }
+    finalSegments.unshift({
+      strandCode: "0.0",
+      strandTitle: "Introduction & Overview",
+      subStrandCode: "0.0",
+      title: `${level} ${subject} Notes (Term 1, 2 & 3 Complete Guide)`,
+      startPage: pages[0]?.pageNumber || 1,
+      endPage: pages[0]?.pageNumber || 1,
+      text: hubSummaryLines.join("\n"),
+      mediaIds: [],
+      isFrontMatter: true,
+    });
+  }
+
   const usedSlugs = new Set<string>();
 
   const preliminaryUnits: StoredLessonUnit[] = finalSegments.map((seg, idx) => {
+    const isHubUnit = seg.subStrandCode === "0.0";
     const isFront = Boolean(
-      seg.isFrontMatter || /^(Introduction & Overview|Table of Contents|How to Use)/i.test(seg.title)
+      isHubUnit || seg.isFrontMatter || /^(Introduction & Overview|Table of Contents|How to Use)/i.test(seg.title)
     );
     const canonicalStrand = normalizeCanonicalStrand(seg.strandCode, seg.strandTitle);
-    const cleanUnitTitle = isFront
+    const cleanUnitTitle = isHubUnit
+      ? `${level} ${subject} Notes (Term 1, 2 & 3 Complete Guide)`
+      : isFront
       ? seg.title
       : normalizeSubStrandTitle(seg.subStrandCode, seg.title);
 
@@ -1335,7 +1369,7 @@ function buildSegmentedUnits(params: {
       grade: level,
       subject,
       subStrandCode: seg.subStrandCode,
-      title: cleanUnitTitle,
+      title: isHubUnit ? "Complete Guide Notes Overview" : cleanUnitTitle,
       isFrontMatter: isFront,
     });
     if (usedSlugs.has(slug)) {
@@ -1368,7 +1402,7 @@ function buildSegmentedUnits(params: {
       estimatedInputTokens: estimateTokens(seg.text),
       rawText: seg.text.trim(),
       mediaIds: seg.mediaIds,
-      selected: !isFront,
+      selected: isHubUnit ? true : !isFront,
       isFrontMatter: isFront,
     };
   });
