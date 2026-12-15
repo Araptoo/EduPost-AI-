@@ -1391,13 +1391,18 @@ export async function generateResourceContent(
 
   const socialLinksRule = formatPromptSocialLinksContext(linkingOptions?.communitySocialLinks);
 
+  const filesListBlock = (resourceData.files || [])
+    .map((f: any, idx: number) => `  ${idx + 1}. Title: "${f.name}" | Subject: "${f.subject || "General"}" | Format: ${f.format} | URL: ${f.url || "#"}`)
+    .join("\n");
+
   const prompt = `Generate an SEO-optimized Kenyan education resource page${linkingOptions?.siteName ? ` (${linkingOptions.siteName})` : ""}.
 Details: Grade ${resourceData.grade} | ${resourceData.term} | Exam: ${resourceData.examType || "N/A"} | Year ${resourceData.year} | Category ${resourceData.category}
-Files: ${resourceData.files.map((f: any) => `${f.name} (${f.format}, ${f.subject}) -> ${f.url || "#"}`).join(", ")}
+Files (${resourceData.files.length} total):
+${filesListBlock}
 
 Requirements:
 1. Title: SEO-optimized (e.g., "Download Free ${resourceData.year} ${resourceData.grade} ${resourceData.category} ${resourceData.term} – All Subjects").
-2. Content HTML: ~260-word curriculum-aligned intro + clean organized download links heading & list/table using the exact file URLs.
+2. Content HTML: ~260-word curriculum-aligned intro + clean organized download links table/list including ALL ${resourceData.files.length} uploaded files with their exact file URLs.
 ${socialLinksRule}
 ${relatedLinksPromptRule}
 3. Meta excerpt (<=160 chars), 10 SEO keywords, tags, categories, and scores.`;

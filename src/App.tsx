@@ -23,7 +23,8 @@ import {
   HelpCircle,
   Sparkles,
   AlertCircle,
-  ShieldCheck
+  ShieldCheck,
+  TrendingUp
 } from "lucide-react";
 import { 
   onAuthStateChanged, 
@@ -65,6 +66,7 @@ import { resolvePublisherById, resolveWpAuthorId, savePublishers } from "./lib/p
 import ResourceGenerator from "./components/ResourceGenerator";
 import StandaloneBranding from "./components/StandaloneBranding";
 import SiteMaintenanceHub from "./components/SiteMaintenanceHub";
+import SearchRankRefresh from "./components/SearchRankRefresh";
 import LoadingScreen from "./components/LoadingScreen";
 import Help from "./components/Help";
 import { ArticleDraft, WPSettings, TeamMember, AppUser, ArticleVersion, WPSite, Persona, BulkPrefillPayload } from "./types";
@@ -121,6 +123,7 @@ type AppTab =
   | "branding"
   | "resources"
   | "seo-health"
+  | "rank-refresh"
   | "help";
 
 const TAB_LABELS: Record<AppTab, string> = {
@@ -139,6 +142,7 @@ const TAB_LABELS: Record<AppTab, string> = {
   branding: "Image Branding",
   resources: "Resource Hub",
   "seo-health": "SEO & Site Health",
+  "rank-refresh": "Rank & Refresh",
   help: "Help Center",
 };
 
@@ -415,6 +419,21 @@ export default function App() {
       }
       setUser(currentUser);
       if (currentUser) {
+        const isQuotaExceeded = localStorage.getItem("eduauto_firestore_quota_exceeded") === "true";
+        if (isQuotaExceeded) {
+          const fallbackUser: AppUser = {
+            id: currentUser.uid,
+            email: currentUser.email || "",
+            role: currentUser.email === SUPER_ADMIN_EMAIL ? "superadmin" : "writer",
+            name: currentUser.displayName || "User",
+            allowedSiteIds: [],
+            createdAt: Date.now()
+          };
+          setAppUser(fallbackUser);
+          setIsAuthReady(true);
+          return;
+        }
+
         // Sync App User Role with onSnapshot for real-time updates
         const userDoc = doc(db, "users", currentUser.uid);
         unsubscribeUser = onSnapshot(userDoc, async (uSnap) => {
@@ -476,8 +495,6 @@ export default function App() {
       return;
     }
 
-    const isSuperAdmin = appUser.role === "superadmin";
-
     // Load Drafts from Local Storage (IndexedDB)
     const loadLocalDrafts = async () => {
       const storedDrafts = await loadDraftsLocally(user.uid);
@@ -487,7 +504,7 @@ export default function App() {
     };
     loadLocalDrafts();
 
-    // Sync Settings (Current User) from LocalStorage + Firestore
+    // Sync Settings (Current User) from LocalStorage
     const localSettings = localStorage.getItem(`settings_${user.uid}`);
     if (localSettings) {
       try {
@@ -495,11 +512,19 @@ export default function App() {
         if (Array.isArray(parsed.publishers) && parsed.publishers.length > 0) {
           savePublishers(parsed.publishers);
         }
-        setSettings(prev => ({ ...parsed, sites: prev.sites }));
+        setSettings(prev => ({ ...parsed, sites: parsed.sites || prev.sites }));
       } catch (e) {
         console.error("Failed to parse local settings", e);
       }
     }
+
+    const isQuotaExceeded = localStorage.getItem("eduauto_firestore_quota_exceeded") === "true";
+    if (isQuotaExceeded) {
+      setQuotaWarning("Firebase quota exceeded. Operating in resilient local storage mode.");
+      return;
+    }
+
+    const isSuperAdmin = appUser.role === "superadmin";
 
     getDoc(doc(db, "settings", user.uid))
       .then((snap) => {
@@ -1105,6 +1130,7 @@ export default function App() {
             { id: "personas", icon: UserIcon, label: "Personas" },
             { id: "team", icon: Users, label: "Team" },
             { id: "analytics", icon: BarChart3, label: "Analytics" },
+            { id: "rank-refresh", icon: TrendingUp, label: "Rank & Refresh" },
             { id: "seo-health", icon: ShieldCheck, label: "SEO & Site Health" },
             { id: "competitors", icon: Target, label: "Competitors" },
             { id: "activity", icon: History, label: "Activity" },
@@ -1367,6 +1393,13 @@ export default function App() {
                 console.error("Failed to sync refreshed draft to Firestore", err);
               }
             }}
+          />
+        )}
+        {visibleBackgroundTab === "rank-refresh" && (
+          <SearchRankRefresh
+            sites={settings.sites}
+            userId={user.uid}
+            optimization={settings.apiOptimizationSettings}
           />
         )}
         {visibleBackgroundTab === "activity" && isSuperAdmin && (

@@ -949,3 +949,210 @@ export interface AnnualRefreshTarget {
   status: string;
 }
 
+export type WpEndpointBase = "posts" | "pages" | "docs";
+
+export interface SyncedWpContentItem {
+  wpPostId: string;
+  endpointBase: WpEndpointBase;
+  postType: "post" | "page" | "doc";
+  slug: string;
+  link: string;
+  status: string;
+  date: string;
+  modified: string;
+  title: string;
+  excerpt: string;
+  wordCount: number;
+  headingsOutline: string[];
+  first200Words: string;
+  shortcodes: string[];
+  internalLinkCount: number;
+}
+
+export interface GscPageQueryItem {
+  query: string;
+  clicks: number;
+  impressions: number;
+  ctr: number;
+  position: number;
+}
+
+export interface GscCachedPageRow {
+  page: string;
+  clicks: number;
+  impressions: number;
+  ctr: number;
+  position: number;
+  topQueries: GscPageQueryItem[];
+}
+
+export interface GscPageQueryCacheDoc {
+  id: string;
+  userId: string;
+  siteId: string;
+  siteUrl: string;
+  periodDays: 28 | 90;
+  source: "gsc_api" | "csv_upload";
+  totalClicks: number;
+  totalImpressions: number;
+  pagesCount: number;
+  pages: GscCachedPageRow[];
+  cachedAt: number;
+  expiresAt: number;
+}
+
+export type RefreshDifficultyTier = "Easy" | "Medium" | "Hard";
+export type RefreshEditMode = "SECTION_PATCH" | "FULL_REWRITE";
+
+export interface CannibalizationPeer {
+  url: string;
+  title: string;
+  wpPostId?: string | null;
+  position: number;
+  impressions: number;
+  clicks: number;
+  sharedQuery: string;
+  queryImpressions: number;
+}
+
+export interface RankRefreshOpportunity {
+  id: string;
+  siteId: string;
+  siteName: string;
+  wpPostId: string | null;
+  endpointBase: WpEndpointBase;
+  postType: "post" | "page" | "doc";
+  slug: string;
+  url: string;
+  title: string;
+  excerpt: string;
+  modified: string;
+  daysSinceModified: number;
+  wordCount: number;
+  headingsOutline: string[];
+  first200Words: string;
+  shortcodes: string[];
+  clicks: number;
+  impressions: number;
+  ctr: number;
+  position: number;
+  topQueries: GscPageQueryItem[];
+  targetCtr: number;
+  estPage1Clicks: number;
+  estClickUplift: number;
+  difficultyTier: RefreshDifficultyTier;
+  easeMultiplier: number;
+  freshnessBoost: number;
+  priorityScore: number;
+  editMode: RefreshEditMode;
+  cannibalizationPeers: CannibalizationPeer[];
+  unmatchedWp?: boolean;
+  customFactSheet?: string;
+}
+
+export interface RankRefreshStageAAudit {
+  seoTitle: string;
+  metaDesc: string;
+  difficulty: RefreshDifficultyTier;
+  editMode: RefreshEditMode;
+  targetKeywords: string[];
+  summaryOfChanges: string[];
+  missingSections: string[];
+  internalLinksToAdd: Array<{
+    anchorText: string;
+    targetUrl: string;
+    reason: string;
+  }>;
+  modelUsed: string;
+  promptTokens: number;
+  candidatesTokens: number;
+  estimatedCostUsd: number;
+}
+
+export interface RankRefreshSectionPatchOutput {
+  seoTitle: string;
+  metaDesc: string;
+  answerSummaryHtml: string;
+  updatedTableOrSectionHtml: string;
+  faqBlockHtml: string;
+  internalLinksBlockHtml: string;
+  patchNotes: string;
+}
+
+export interface RankRefreshFullRewriteOutput {
+  title: string;
+  seoTitle: string;
+  metaDesc: string;
+  contentHtml: string;
+  faqs: FaqItem[];
+  changesSummary: string;
+}
+
+export interface RankRefreshLinkWarning {
+  href: string;
+  statusCode?: number;
+  detail: string;
+}
+
+export type RankRefreshQueueStatus =
+  | "QUEUED"
+  | "AUDITED"
+  | "APPROVED"
+  | "SKIPPED"
+  | "GENERATED"
+  | "APPLIED"
+  | "ROLLED_BACK"
+  | "ERROR";
+
+export interface RankRefreshQueueItem {
+  id: string;
+  batchId: string;
+  opportunity: RankRefreshOpportunity;
+  factSheet: string;
+  editModeOverride?: RefreshEditMode;
+  status: RankRefreshQueueStatus;
+  audit?: RankRefreshStageAAudit;
+  generated?: {
+    editMode: RefreshEditMode;
+    modelUsed: string;
+    promptTokens: number;
+    candidatesTokens: number;
+    estimatedCostUsd: number;
+    seoTitle: string;
+    metaDesc: string;
+    finalTitle: string;
+    finalHtml: string;
+    sectionPatch?: RankRefreshSectionPatchOutput;
+    fullRewrite?: RankRefreshFullRewriteOutput;
+  };
+  wpUpdateResult?: {
+    ok: boolean;
+    statusCode: number;
+    updatedUrl: string;
+    modifiedGmt?: string;
+    appliedAt: number;
+  };
+  linkWarnings?: RankRefreshLinkWarning[];
+  snapshotId?: string;
+  error?: string;
+}
+
+export interface RefreshSnapshot {
+  id: string;
+  batchId: string;
+  userId: string;
+  siteId: string;
+  wpPostId: string;
+  endpointBase: WpEndpointBase;
+  slug: string;
+  url: string;
+  title: string;
+  excerpt: string;
+  content: string;
+  status: string;
+  capturedAt: number;
+  rolledBackAt?: number | null;
+}
+
+
+

@@ -190,6 +190,48 @@
         "updatedAt": { "type": "number" }
       },
       "required": ["id", "userId", "siteId", "siteName", "siteHost", "postType", "title", "url", "categories", "tags", "source", "publishedAt", "createdAt", "updatedAt"]
+    },
+    "GscAnalyticsCache": {
+      "title": "GscAnalyticsCache",
+      "description": "7-day cached Google Search Console page+query metrics per site and period.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "userId": { "type": "string", "maxLength": 128 },
+        "siteId": { "type": "string", "maxLength": 128 },
+        "siteUrl": { "type": "string", "maxLength": 500 },
+        "periodDays": { "type": "number" },
+        "source": { "type": "string", "enum": ["gsc_api", "csv_upload"] },
+        "totalClicks": { "type": "number" },
+        "totalImpressions": { "type": "number" },
+        "pagesCount": { "type": "number" },
+        "pages": { "type": "array", "items": { "type": "object" } },
+        "cachedAt": { "type": "number" },
+        "expiresAt": { "type": "number" }
+      },
+      "required": ["id", "userId", "siteId", "siteUrl", "periodDays", "source", "totalClicks", "totalImpressions", "pagesCount", "pages", "cachedAt", "expiresAt"]
+    },
+    "RefreshSnapshot": {
+      "title": "RefreshSnapshot",
+      "description": "Pre-update WordPress post/page/doc snapshot captured immediately before applying an in-place refresh update, enabling one-click post or batch rollback.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "batchId": { "type": "string", "maxLength": 100 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "siteId": { "type": "string", "maxLength": 128 },
+        "wpPostId": { "type": "string", "maxLength": 64 },
+        "endpointBase": { "type": "string", "enum": ["posts", "pages", "docs"] },
+        "slug": { "type": "string", "maxLength": 240 },
+        "url": { "type": "string", "maxLength": 1000 },
+        "title": { "type": "string", "maxLength": 500 },
+        "excerpt": { "type": "string", "maxLength": 4000 },
+        "content": { "type": "string", "maxLength": 900000 },
+        "status": { "type": "string", "maxLength": 40 },
+        "capturedAt": { "type": "number" },
+        "rolledBackAt": { "type": "number" }
+      },
+      "required": ["id", "batchId", "userId", "siteId", "wpPostId", "endpointBase", "slug", "url", "title", "excerpt", "content", "status", "capturedAt"]
     }
   },
   "firestore": {
@@ -236,6 +278,14 @@
     "/published_catalog/{catalogId}": {
       "schema": "PublishedCatalogEntry",
       "description": "Indexed live WordPress posts/pages/docs for verified internal linking."
+    },
+    "/gsc_cache/{cacheId}": {
+      "schema": "GscAnalyticsCache",
+      "description": "Cached Google Search Console page and query metrics per site (7-day TTL)."
+    },
+    "/refresh_snapshots/{snapshotId}": {
+      "schema": "RefreshSnapshot",
+      "description": "Pre-update WordPress content snapshots for single-post and batch rollback."
     }
   }
 }

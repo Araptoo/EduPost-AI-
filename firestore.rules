@@ -194,6 +194,56 @@ service cloud.firestore {
              data.updatedAt is number;
     }
 
+    function isValidGscCache(data) {
+      return data.keys().hasAll([
+               'id', 'userId', 'siteId', 'siteUrl', 'periodDays', 'source',
+               'totalClicks', 'totalImpressions', 'pagesCount', 'pages', 'cachedAt', 'expiresAt'
+             ]) &&
+             data.keys().hasOnly([
+               'id', 'userId', 'siteId', 'siteUrl', 'periodDays', 'source',
+               'totalClicks', 'totalImpressions', 'pagesCount', 'pages', 'cachedAt', 'expiresAt'
+             ]) &&
+             isValidId(data.id) &&
+             data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
+             (data.userId == request.auth.uid || isSuperAdmin()) &&
+             data.siteId is string && data.siteId.size() > 0 && data.siteId.size() <= 128 &&
+             data.siteUrl is string && data.siteUrl.size() > 0 && data.siteUrl.size() <= 500 &&
+             data.periodDays in [28, 90] &&
+             data.source in ['gsc_api', 'csv_upload'] &&
+             data.totalClicks is number && data.totalClicks >= 0 &&
+             data.totalImpressions is number && data.totalImpressions >= 0 &&
+             data.pagesCount is number && data.pagesCount >= 0 &&
+             data.pages is list && data.pages.size() <= 1500 &&
+             data.cachedAt is number &&
+             data.expiresAt is number;
+    }
+
+    function isValidRefreshSnapshot(data) {
+      return data.keys().hasAll([
+               'id', 'batchId', 'userId', 'siteId', 'wpPostId', 'endpointBase',
+               'slug', 'url', 'title', 'excerpt', 'content', 'status', 'capturedAt'
+             ]) &&
+             data.keys().hasOnly([
+               'id', 'batchId', 'userId', 'siteId', 'wpPostId', 'endpointBase',
+               'slug', 'url', 'title', 'excerpt', 'content', 'status', 'capturedAt', 'rolledBackAt'
+             ]) &&
+             isValidId(data.id) &&
+             data.batchId is string && data.batchId.size() > 0 && data.batchId.size() <= 100 &&
+             data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
+             (data.userId == request.auth.uid || isSuperAdmin()) &&
+             data.siteId is string && data.siteId.size() > 0 && data.siteId.size() <= 128 &&
+             data.wpPostId is string && data.wpPostId.size() > 0 && data.wpPostId.size() <= 64 &&
+             data.endpointBase in ['posts', 'pages', 'docs'] &&
+             data.slug is string && data.slug.size() <= 240 &&
+             data.url is string && data.url.size() > 0 && data.url.size() <= 1000 && data.url.matches('^https?://.*') &&
+             data.title is string && data.title.size() <= 500 &&
+             data.excerpt is string && data.excerpt.size() <= 4000 &&
+             data.content is string && data.content.size() <= 900000 &&
+             data.status is string && data.status.size() > 0 && data.status.size() <= 40 &&
+             data.capturedAt is number &&
+             (!('rolledBackAt' in data) || data.rolledBackAt == null || data.rolledBackAt is number);
+    }
+
     // ===============================================================
     // Rules
     // ===============================================================
@@ -289,6 +339,37 @@ service cloud.firestore {
                          'grade', 'term', 'year', 'source', 'publishedAt', 'updatedAt'
                        ]);
       allow delete: if isAuthenticated() && isValidId(catalogId) && (resource.data.userId == request.auth.uid || isSuperAdmin());
+    }
+
+    match /gsc_cache/{cacheId} {
+      allow get: if isAuthenticated() && isValidId(cacheId) && (resource.data.userId == request.auth.uid || isSuperAdmin());
+      allow list: if isAuthenticated() && (resource.data.userId == request.auth.uid || isSuperAdmin());
+      allow create: if isAuthenticated() && isValidId(cacheId) && isValidGscCache(request.resource.data) && (request.resource.data.userId == request.auth.uid || isSuperAdmin());
+      allow update: if isAuthenticated() &&
+                       isValidId(cacheId) &&
+                       isValidGscCache(request.resource.data) &&
+                       (resource.data.userId == request.auth.uid || isSuperAdmin()) &&
+                       request.resource.data.userId == resource.data.userId &&
+                       request.resource.data.id == resource.data.id;
+      allow delete: if isAuthenticated() && isValidId(cacheId) && (resource.data.userId == request.auth.uid || isSuperAdmin());
+    }
+
+    match /refresh_snapshots/{snapshotId} {
+      allow get: if isAuthenticated() && isValidId(snapshotId) && (resource.data.userId == request.auth.uid || isSuperAdmin());
+      allow list: if isAuthenticated() && (resource.data.userId == request.auth.uid || isSuperAdmin());
+      allow create: if isAuthenticated() && isValidId(snapshotId) && isValidRefreshSnapshot(request.resource.data) && (request.resource.data.userId == request.auth.uid || isSuperAdmin());
+      allow update: if isAuthenticated() &&
+                       isValidId(snapshotId) &&
+                       isValidRefreshSnapshot(request.resource.data) &&
+                       (resource.data.userId == request.auth.uid || isSuperAdmin()) &&
+                       request.resource.data.userId == resource.data.userId &&
+                       request.resource.data.id == resource.data.id &&
+                       request.resource.data.batchId == resource.data.batchId &&
+                       request.resource.data.wpPostId == resource.data.wpPostId &&
+                       request.resource.data.endpointBase == resource.data.endpointBase &&
+                       request.resource.data.capturedAt == resource.data.capturedAt &&
+                       request.resource.data.diff(resource.data).affectedKeys().hasOnly(['rolledBackAt', 'status']);
+      allow delete: if isAuthenticated() && isValidId(snapshotId) && (resource.data.userId == request.auth.uid || isSuperAdmin());
     }
 
     // Collection Group rule for calendar view

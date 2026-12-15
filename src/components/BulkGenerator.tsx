@@ -916,11 +916,14 @@ export default function BulkGenerator({
                   matchedWpSite,
                   article.siteName
                 );
-                const wpRes = await fetch("/api/wp-publish", {
+                const wpRes = await fetch("/api/publish", {
                   method: "POST",
                   headers: { "Content-Type": "application/json" },
                   body: JSON.stringify({
                     site: matchedWpSite,
+                    wpUrl: matchedWpSite.wpUrl,
+                    username: matchedWpSite.username,
+                    password: matchedWpSite.appPassword,
                     title: article.title,
                     seoTitle: article.seoTitle,
                     content: article.content,

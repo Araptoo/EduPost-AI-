@@ -63,7 +63,6 @@ const DEPRECATED_GEMINI_ALIASES = new Set([
   "gemini-2.0-flash-thinking",
   "gemini-3-flash-preview",
   "gemini-3.1-pro-preview",
-  "gemini-3.8-flash",
 ]);
 
 export function normalizeGeminiModelName(model?: string): string {
@@ -125,6 +124,24 @@ export function getModelRateCard(model?: string): ModelRateCard {
       outputPerMillion: 0.40,
       bucket: "image",
       freeTierEligible: false,
+    };
+  }
+
+  if (lower.includes("3.5-flash-lite")) {
+    return {
+      inputPerMillion: 0.30,
+      outputPerMillion: 2.50,
+      bucket: "flash",
+      freeTierEligible: true,
+    };
+  }
+
+  if (lower.includes("3.8-flash")) {
+    return {
+      inputPerMillion: 0.75,
+      outputPerMillion: 3.75,
+      bucket: "flash",
+      freeTierEligible: true,
     };
   }
 

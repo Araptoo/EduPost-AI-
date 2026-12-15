@@ -790,11 +790,14 @@ async function scheduleOrPublishWpServer(params: {
   const targetWpStatus = isFutureSchedule ? "future" : "draft";
 
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/api/wp-publish`, {
+    const res = await fetch(`http://127.0.0.1:${port}/api/publish`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         site: params.site,
+        wpUrl: params.site.wpUrl,
+        username: params.site.username,
+        password: params.site.appPassword,
         title: params.article.title,
         seoTitle: params.article.seoTitle,
         content: params.article.content,

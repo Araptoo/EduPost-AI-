@@ -173,7 +173,11 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
   }
 
   if (message.toLowerCase().includes("quota") || message.toLowerCase().includes("limit exceeded")) {
-    errInfo.error = "Firebase Quota exceeded. This usually means the free tier limits for your project have been reached for today. Please enable billing or wait for the quota to reset tomorrow.";
+    if (typeof window !== "undefined") {
+      localStorage.setItem("eduauto_firestore_quota_exceeded", "true");
+      disableNetwork(db).catch(() => {});
+    }
+    errInfo.error = "Firebase Quota exceeded. Operating in resilient local storage mode.";
   }
 
   if (isOffline) {

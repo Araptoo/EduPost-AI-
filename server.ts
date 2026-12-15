@@ -84,6 +84,14 @@ import {
   uploadBufferToWordPress,
   writeUploadChunk,
 } from "./server/uploadManager";
+import {
+  applyInPlaceRefreshUpdate,
+  fetchGscPageQueryData,
+  rollbackRefreshSnapshot,
+  runRankRefreshStageAAudit,
+  runRankRefreshStageBGenerate,
+  syncWpSiteForRefresh,
+} from "./server/rankRefreshIntelligence";
 
 async function startServer() {
   const app = express();
@@ -224,12 +232,10 @@ async function startServer() {
     }
   });
 
-  app.post("/api/publish", async (req, res) => {
+  async function publishHandler(req: any, res: any) {
     console.log("POST /api/publish - Request received");
     const {
-      wpUrl,
-      username,
-      password,
+      site,
       title,
       content,
       status,
@@ -253,6 +259,10 @@ async function startServer() {
       menuOrder,
     } = req.body;
     
+    const wpUrl = req.body.wpUrl || site?.wpUrl;
+    const username = req.body.username || site?.username;
+    const password = req.body.password || site?.appPassword || site?.password;
+
     if (!wpUrl || !username || !password) {
       console.warn("POST /api/publish - Missing credentials");
       return res.status(400).json({ error: "Missing WordPress credentials" });
@@ -1131,7 +1141,10 @@ async function startServer() {
       const statusCode = error?.statusCode && error.statusCode >= 400 && error.statusCode < 600 ? error.statusCode : 500;
       res.status(statusCode).json({ error: errorMessage });
     }
-  });
+  }
+
+  app.post("/api/publish", publishHandler);
+  app.post("/api/wp-publish", publishHandler);
 
   app.post("/api/wp-upload", async (req, res) => {
     const { wpUrl, username, password, fileData, fileName, mimeType, alt_text, caption, description, tags, title } = req.body;
@@ -2605,6 +2618,133 @@ self.addEventListener("sync", (event) => {
       res.json(refreshed);
     } catch (err: any) {
       res.status(500).json({ error: err?.message || "Annual content refresh failed." });
+    }
+  });
+
+  // ===============================================================
+  // Search Rank & Refresh Intelligence Routes
+  // ===============================================================
+  app.post("/api/rank-refresh/wp-sync", async (req, res) => {
+    try {
+      const { wpSite, maxPerType } = req.body || {};
+      if (!wpSite?.wpUrl || !wpSite?.username || !wpSite?.appPassword) {
+        return res.status(400).json({ error: "Missing WordPress site URL or credentials." });
+      }
+      const result = await syncWpSiteForRefresh({
+        wpSite,
+        maxPerType: typeof maxPerType === "number" ? maxPerType : 300,
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Failed syncing WordPress content." });
+    }
+  });
+
+  app.post("/api/rank-refresh/gsc-sync", async (req, res) => {
+    try {
+      const authHeader = req.headers.authorization || "";
+      const bearerToken = authHeader.toLowerCase().startsWith("bearer ")
+        ? authHeader.slice(7).trim()
+        : "";
+      const accessToken = bearerToken || String(req.body?.accessToken || "").trim();
+      const siteUrl = String(req.body?.siteUrl || "").trim();
+      const periodDays: 28 | 90 = Number(req.body?.periodDays) === 90 ? 90 : 28;
+
+      if (!accessToken || !siteUrl) {
+        return res.status(400).json({ error: "Missing Google Search Console access token or siteUrl." });
+      }
+      const result = await fetchGscPageQueryData({
+        accessToken,
+        siteUrl,
+        periodDays,
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Failed fetching Search Console page/query data." });
+    }
+  });
+
+  app.post("/api/rank-refresh/audit", async (req, res) => {
+    try {
+      const { opportunity, factSheet, siteInternalCandidates, customGeminiApiKey, userId } = req.body || {};
+      if (!opportunity?.url || !opportunity?.title) {
+        return res.status(400).json({ error: "Missing opportunity metadata for Stage A audit." });
+      }
+      const audit = await runRankRefreshStageAAudit({
+        opportunity,
+        factSheet: factSheet ? String(factSheet) : undefined,
+        siteInternalCandidates: Array.isArray(siteInternalCandidates) ? siteInternalCandidates : [],
+        customGeminiApiKey: customGeminiApiKey ? String(customGeminiApiKey) : undefined,
+        userId: userId ? String(userId) : undefined,
+      });
+      res.json(audit);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || "Stage A audit failed." });
+    }
+  });
+
+  app.post("/api/rank-refresh/generate", async (req, res) => {
+    try {
+      const { wpSite, opportunity, audit, factSheet, editModeOverride, customGeminiApiKey, userId } =
+        req.body || {};
+      if (!wpSite?.wpUrl || !opportunity?.wpPostId) {
+        return res.status(400).json({ error: "Missing wpSite credentials or matched wpPostId." });
+      }
+      const generated = await runRankRefreshStageBGenerate({
+        wpSite,
+        opportunity,
+        audit,
+        factSheet: factSheet ? String(factSheet) : undefined,
+        editModeOverride,
+        customGeminiApiKey: customGeminiApiKey ? String(customGeminiApiKey) : undefined,
+        userId: userId ? String(userId) : undefined,
+      });
+      res.json(generated);
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || "Stage B content generation failed." });
+    }
+  });
+
+  app.post("/api/rank-refresh/apply-update", async (req, res) => {
+    try {
+      const { wpSite, wpPostId, endpointBase, title, seoTitle, metaDesc, content, batchId, userId, siteId } =
+        req.body || {};
+      if (!wpSite?.wpUrl || !wpPostId || !endpointBase || !title || !content || !batchId || !userId || !siteId) {
+        return res.status(400).json({
+          error: "Missing required fields for strict in-place WordPress update.",
+        });
+      }
+      const result = await applyInPlaceRefreshUpdate({
+        wpSite,
+        wpPostId: String(wpPostId),
+        endpointBase,
+        title: String(title),
+        seoTitle: seoTitle ? String(seoTitle) : undefined,
+        metaDesc: metaDesc ? String(metaDesc) : undefined,
+        content: String(content),
+        batchId: String(batchId),
+        userId: String(userId),
+        siteId: String(siteId),
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "In-place WordPress update failed." });
+    }
+  });
+
+  app.post("/api/rank-refresh/rollback", async (req, res) => {
+    try {
+      const { wpSite, snapshot } = req.body || {};
+      if (!wpSite?.wpUrl || !snapshot?.wpPostId || !snapshot?.endpointBase) {
+        return res.status(400).json({ error: "Missing wpSite or snapshot for rollback." });
+      }
+      const result = await rollbackRefreshSnapshot({
+        wpSite,
+        snapshot,
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Snapshot rollback failed." });
     }
   });
 

@@ -106,7 +106,7 @@ const GRADE_GROUPS = [
 
 const TERMS = ['Term 1', 'Term 2', 'Term 3'];
 const EXAM_TYPES = ['Term Opener', 'Mid Term', 'End Term', 'End Year', 'CAT', 'Joint', 'Mock', 'KCSE', 'KCPE', 'KPSEA'];
-const DEFAULT_CATEGORIES = ['Assessments', 'Notes', 'Schemes of Work', 'Lesson Plans', 'Revision Materials'];
+const DEFAULT_CATEGORIES = ['Assessments', 'Notes', 'Schemes of Work', 'Lesson Plans', 'Revision Materials', 'Custom'];
 const YEARS = ['2024', '2025', '2026', '2027'];
 
 const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts, setDrafts, onComplete, onEdit, lastEditedDraftId, onOpenSocialSettings }) => {
@@ -185,6 +185,36 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
   const [masterSiteId, setMasterSiteId] = useState<string>(settings.sites[0]?.id || "");
   const [masterUseAiIntro, setMasterUseAiIntro] = useState(false);
   const [isCompilingMaster, setIsCompilingMaster] = useState(false);
+
+  // File selection and publishing strategy state
+  const [selectedFileIds, setSelectedFileIds] = useState<string[]>([]);
+  const [fileScope, setFileScope] = useState<"all" | "selected">("all");
+  const [generationMode, setGenerationMode] = useState<"single_hub" | "grouped_by_subject" | "individual_files">("single_hub");
+  const [fileSearchQuery, setFileSearchQuery] = useState("");
+
+  const filteredFiles = useMemo(() => {
+    const q = fileSearchQuery.trim().toLowerCase();
+    if (!q) return data.files;
+    return data.files.filter(f => 
+      (f.name || "").toLowerCase().includes(q) || 
+      (f.subject || "").toLowerCase().includes(q) ||
+      (f.format || "").toLowerCase().includes(q)
+    );
+  }, [data.files, fileSearchQuery]);
+
+  const toggleSelectAllFiles = () => {
+    if (selectedFileIds.length === data.files.length) {
+      setSelectedFileIds([]);
+    } else {
+      setSelectedFileIds(data.files.map(f => f.id));
+    }
+  };
+
+  const toggleSelectFile = (id: string) => {
+    setSelectedFileIds(prev => 
+      prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]
+    );
+  };
 
   useEffect(() => {
     if ((!selectedSiteId || !settings.sites.some(s => s.id === selectedSiteId)) && settings.sites.length > 0) {
@@ -708,28 +738,61 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
 
     const guessSubject = (name: string): string => {
       const upper = name.toUpperCase();
-      const subjects = [
+      const subjects: [string, string][] = [
+        ["BUILDING CONSTRUCTION", "Building Construction"],
+        ["AGRICULTURE AND NUTRITION", "Agriculture and Nutrition"],
         ["AGRICULTURE", "Agriculture"],
         ["AGRIC", "Agriculture"],
         ["ARABIC", "Arabic"],
+        ["AVIATION", "Aviation"],
+        ["BIOLOGY", "Biology"],
+        ["BUSINESS STUDIES", "Business Studies"],
+        ["BUSINESS", "Business Studies"],
+        ["CHEMISTRY", "Chemistry"],
+        ["COMMUNITY SERVICE LEARNING", "Community Service Learning"],
+        ["CSL", "Community Service Learning"],
+        ["COMPUTER STUDIES", "Computer Studies"],
+        ["COMPUTER", "Computer Studies"],
+        ["CORE MATHEMATICS", "Core Mathematics"],
+        ["ESSENTIAL MATHEMATICS", "Essential Mathematics"],
         ["MATHEMATICS", "Mathematics"],
         ["MATH", "Mathematics"],
+        ["ELECTRICITY", "Electricity"],
         ["ENGLISH", "English"],
-        ["KISWAHILI", "Kiswahili"],
-        ["BIOLOGY", "Biology"],
-        ["CHEMISTRY", "Chemistry"],
-        ["PHYSICS", "Physics"],
-        ["CRE", "CRE"],
-        ["IRE", "IRE"],
+        ["FASIHI YA KISWAHILI", "Fasihi ya Kiswahili"],
+        ["FASIHI", "Fasihi ya Kiswahili"],
+        ["FINE ARTS", "Fine Arts"],
+        ["FRENCH", "French"],
+        ["GENERAL SCIENCE", "General Science"],
         ["GEOGRAPHY", "Geography"],
+        ["GERMAN", "German"],
+        ["HISTORY AND CITIZENSHIP", "History and Citizenship"],
         ["HISTORY", "History"],
-        ["BUSINESS", "Business Studies"],
-        ["COMPUTER", "Computer Studies"],
-        ["HOMESCIENCE", "Home Science"],
         ["HOME SCIENCE", "Home Science"],
+        ["HOMESCIENCE", "Home Science"],
+        ["HRE", "HRE"],
+        ["ICT", "ICT"],
+        ["INDIGENOUS LANGUAGES", "Indigenous Languages"],
         ["INTEGRATED SCIENCE", "Integrated Science"],
+        ["IRE", "IRE"],
+        ["KISWAHILI LUGHA", "Kiswahili Lugha"],
+        ["KISWAHILI", "Kiswahili"],
+        ["LITERATURE IN ENGLISH", "Literature in English"],
+        ["LITERATURE", "Literature in English"],
+        ["MANDARIN", "Mandarin Chinese"],
+        ["MARINE AND FISHERIES", "Marine and Fisheries Technology"],
+        ["MEDIA TECHNOLOGY", "Media Technology"],
+        ["METALWORK", "Metalwork"],
+        ["MUSIC AND DANCE", "Music and Dance"],
+        ["PHYSICAL EDUCATION", "Physical Education"],
+        ["PHYSICS", "Physics"],
+        ["POWER MECHANICS", "Power Mechanics"],
+        ["PRE-TECHNICAL", "Pre-Technical Studies"],
         ["SOCIAL STUDIES", "Social Studies"],
-        ["CREATIVE ARTS", "Creative Arts"],
+        ["SPORTS AND RECREATION", "Sports and Recreation"],
+        ["THEATRE AND FILM", "Theatre and Film"],
+        ["WOODWORK", "Woodwork"],
+        ["CRE", "CRE"],
       ];
       for (const [needle, label] of subjects) {
         if (upper.includes(needle)) return label;
@@ -810,77 +873,209 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
   };
 
   const handleGenerate = async () => {
-    if (data.files.length === 0) {
-      setError("Please add at least one resource file.");
+    const targetFiles = fileScope === "selected"
+      ? data.files.filter(f => selectedFileIds.includes(f.id))
+      : data.files;
+
+    if (targetFiles.length === 0) {
+      setError(fileScope === "selected" ? "Please select at least one file using the checkboxes in the files list." : "Please add at least one resource file.");
       return;
     }
 
     setLoading(true);
     setError(null);
 
+    const user = auth.currentUser;
+    if (!user) {
+      setError("User not authenticated");
+      setLoading(false);
+      return;
+    }
+
     try {
-      const generated = await generateResourceContent(data, settings.apiOptimizationSettings, {
-        verifiedRelatedLinks: activeRelatedLinks,
-        autoAddRelatedLinks,
-        linkOrganizationStyle: linkStyle,
-        siteName: selectedSite?.name,
-        communitySocialLinks: effectiveSocialLinks,
-      });
-      
-      const user = auth.currentUser;
-      if (!user) throw new Error("User not authenticated");
+      if (generationMode === "single_hub") {
+        const resourceDataset = { ...data, files: targetFiles };
+        const generated = await generateResourceContent(resourceDataset, settings.apiOptimizationSettings, {
+          verifiedRelatedLinks: activeRelatedLinks,
+          autoAddRelatedLinks,
+          linkOrganizationStyle: linkStyle,
+          siteName: selectedSite?.name,
+          communitySocialLinks: effectiveSocialLinks,
+        });
 
-      const draftId = Math.random().toString(36).substr(2, 9);
-      const versionId = Math.random().toString(36).substr(2, 9);
+        const draftId = Math.random().toString(36).substr(2, 9);
+        const versionId = Math.random().toString(36).substr(2, 9);
 
-      const version: ArticleVersion = {
-        id: versionId,
-        draftId: draftId,
-        userId: user.uid,
-        versionNumber: 1,
-        title: generated.title,
-        content: generated.content,
-        excerpt: generated.excerpt,
-        seoKeywords: generated.seoKeywords,
-        tags: generated.tags,
-        categories: generated.categories,
-        scores: generated.scores,
-        createdAt: Date.now(),
-        status: 'draft',
-        targetSiteId: selectedSiteId || undefined,
-        siteName: selectedSite?.name || undefined,
-        resourceData: data,
-        socialMediaSnippets: generated.socialMediaSnippets || []
-      };
+        const version: ArticleVersion = {
+          id: versionId,
+          draftId: draftId,
+          userId: user.uid,
+          versionNumber: 1,
+          title: generated.title,
+          content: generated.content,
+          excerpt: generated.excerpt,
+          seoKeywords: generated.seoKeywords,
+          tags: generated.tags,
+          categories: generated.categories,
+          scores: generated.scores,
+          createdAt: Date.now(),
+          status: 'draft',
+          targetSiteId: selectedSiteId || undefined,
+          siteName: selectedSite?.name || undefined,
+          resourceData: resourceDataset,
+          socialMediaSnippets: generated.socialMediaSnippets || []
+        };
 
-      const draft: ArticleDraft = {
-        id: draftId,
-        userId: user.uid,
-        activeVersionId: versionId,
-        type: 'resource',
-        status: 'draft',
-        targetSiteId: selectedSiteId || null,
-        versions: [version],
-        imageSuggestions: [],
-        uploadedImages: [],
-        createdAt: Date.now()
-      };
+        const draft: ArticleDraft = {
+          id: draftId,
+          userId: user.uid,
+          activeVersionId: versionId,
+          type: 'resource',
+          status: 'draft',
+          targetSiteId: selectedSiteId || null,
+          versions: [version],
+          imageSuggestions: [],
+          uploadedImages: [],
+          createdAt: Date.now()
+        };
 
-      // Write draft document to localforage and Firestore
-      try {
         const newDrafts = [...drafts, draft];
         setDrafts(newDrafts);
-        saveDraftsLocally(auth.currentUser.uid, newDrafts);
+        saveDraftsLocally(user.uid, newDrafts);
+        await setDoc(doc(db, "drafts", draft.id), sanitizeForFirestore(draft));
+        onComplete(draft);
+      } else if (generationMode === "grouped_by_subject") {
+        const groups = new Map<string, ResourceFile[]>();
+        for (const file of targetFiles) {
+          const subj = (file.subject || "General Subject").trim();
+          const list = groups.get(subj) || [];
+          list.push(file);
+          groups.set(subj, list);
+        }
 
-        // Sync to Firestore
-        const draftRef = doc(db, "drafts", draft.id);
-        await setDoc(draftRef, sanitizeForFirestore(draft));
-      } catch (error) {
-        console.error("Failed to save resource draft", error);
-        handleFirestoreError(error, OperationType.WRITE, `drafts/${draft.id}`);
+        const newDrafts = [...drafts];
+        let lastCreatedDraft: ArticleDraft | null = null;
+
+        for (const [subj, groupFiles] of groups.entries()) {
+          const subDataset: ResourceData = {
+            ...data,
+            category: `${data.category} - ${subj}`,
+            files: groupFiles,
+          };
+          const generated = await generateResourceContent(subDataset, settings.apiOptimizationSettings, {
+            verifiedRelatedLinks: activeRelatedLinks,
+            autoAddRelatedLinks,
+            linkOrganizationStyle: linkStyle,
+            siteName: selectedSite?.name,
+            communitySocialLinks: effectiveSocialLinks,
+          });
+
+          const draftId = Math.random().toString(36).substr(2, 9);
+          const versionId = Math.random().toString(36).substr(2, 9);
+
+          const version: ArticleVersion = {
+            id: versionId,
+            draftId: draftId,
+            userId: user.uid,
+            versionNumber: 1,
+            title: `${data.grade} ${subj} ${data.category} ${data.term} ${data.year}`.trim(),
+            content: generated.content,
+            excerpt: generated.excerpt,
+            seoKeywords: generated.seoKeywords,
+            tags: [...generated.tags, subj],
+            categories: generated.categories,
+            scores: generated.scores,
+            createdAt: Date.now(),
+            status: 'draft',
+            targetSiteId: selectedSiteId || undefined,
+            siteName: selectedSite?.name || undefined,
+            resourceData: subDataset,
+            socialMediaSnippets: generated.socialMediaSnippets || []
+          };
+
+          const draft: ArticleDraft = {
+            id: draftId,
+            userId: user.uid,
+            activeVersionId: versionId,
+            type: 'resource',
+            status: 'draft',
+            targetSiteId: selectedSiteId || null,
+            versions: [version],
+            imageSuggestions: [],
+            uploadedImages: [],
+            createdAt: Date.now()
+          };
+
+          newDrafts.push(draft);
+          lastCreatedDraft = draft;
+          await setDoc(doc(db, "drafts", draft.id), sanitizeForFirestore(draft));
+        }
+
+        setDrafts(newDrafts);
+        saveDraftsLocally(user.uid, newDrafts);
+        if (lastCreatedDraft) onComplete(lastCreatedDraft);
+      } else if (generationMode === "individual_files") {
+        const newDrafts = [...drafts];
+        let lastCreatedDraft: ArticleDraft | null = null;
+
+        for (const file of targetFiles) {
+          const subDataset: ResourceData = {
+            ...data,
+            files: [file],
+          };
+          const generated = await generateResourceContent(subDataset, settings.apiOptimizationSettings, {
+            verifiedRelatedLinks: activeRelatedLinks,
+            autoAddRelatedLinks,
+            linkOrganizationStyle: linkStyle,
+            siteName: selectedSite?.name,
+            communitySocialLinks: effectiveSocialLinks,
+          });
+
+          const draftId = Math.random().toString(36).substr(2, 9);
+          const versionId = Math.random().toString(36).substr(2, 9);
+
+          const version: ArticleVersion = {
+            id: versionId,
+            draftId: draftId,
+            userId: user.uid,
+            versionNumber: 1,
+            title: file.name || `${data.grade} ${file.subject || data.category} ${data.term}`,
+            content: generated.content,
+            excerpt: generated.excerpt,
+            seoKeywords: generated.seoKeywords,
+            tags: generated.tags,
+            categories: generated.categories,
+            scores: generated.scores,
+            createdAt: Date.now(),
+            status: 'draft',
+            targetSiteId: selectedSiteId || undefined,
+            siteName: selectedSite?.name || undefined,
+            resourceData: subDataset,
+            socialMediaSnippets: generated.socialMediaSnippets || []
+          };
+
+          const draft: ArticleDraft = {
+            id: draftId,
+            userId: user.uid,
+            activeVersionId: versionId,
+            type: 'resource',
+            status: 'draft',
+            targetSiteId: selectedSiteId || null,
+            versions: [version],
+            imageSuggestions: [],
+            uploadedImages: [],
+            createdAt: Date.now()
+          };
+
+          newDrafts.push(draft);
+          lastCreatedDraft = draft;
+          await setDoc(doc(db, "drafts", draft.id), sanitizeForFirestore(draft));
+        }
+
+        setDrafts(newDrafts);
+        saveDraftsLocally(user.uid, newDrafts);
+        if (lastCreatedDraft) onComplete(lastCreatedDraft);
       }
-
-      onComplete(draft);
     } catch (err: any) {
       setError(err.message || "Failed to generate resource page");
     } finally {
@@ -1336,14 +1531,57 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
             )}
 
             <div className="space-y-4">
-              {data.files.map((file) => (
-                <div key={file.id} className="p-6 bg-background rounded-2xl border border-border relative group animate-in fade-in slide-in-from-top-2">
-                  <button
-                    onClick={() => removeFile(file.id)}
-                    className="absolute top-4 right-4 p-2 text-muted-foreground hover:text-destructive transition-colors"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
+              {data.files.length > 0 && (
+                <div className="p-4 bg-muted/30 rounded-2xl border border-border space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={toggleSelectAllFiles}
+                        className="text-xs font-bold text-info hover:underline"
+                      >
+                        {selectedFileIds.length === data.files.length ? "Deselect All Files" : "Select All Files"} ({data.files.length})
+                      </button>
+                      <span className="text-muted-foreground">•</span>
+                      <span className="text-xs font-semibold text-foreground">
+                        {selectedFileIds.length} file{selectedFileIds.length === 1 ? "" : "s"} selected
+                      </span>
+                    </div>
+
+                    <div className="relative w-full sm:w-64">
+                      <Search className="w-3.5 h-3.5 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={fileSearchQuery}
+                        onChange={(e) => setFileSearchQuery(e.target.value)}
+                        placeholder="Search uploaded files by name or subject..."
+                        className="w-full pl-8 pr-3 py-1.5 bg-background border border-border rounded-xl text-xs text-foreground focus:outline-none focus:ring-2 focus:ring-info/30"
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {filteredFiles.map((file) => {
+                const isSelected = selectedFileIds.includes(file.id);
+                return (
+                  <div key={file.id} className={`p-6 bg-background rounded-2xl border relative group animate-in fade-in slide-in-from-top-2 ${isSelected ? "border-info ring-1 ring-info/30 bg-info/5" : "border-border"}`}>
+                    <div className="absolute top-4 left-4 flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        onChange={() => toggleSelectFile(file.id)}
+                        className="w-4 h-4 rounded accent-info cursor-pointer"
+                      />
+                      <span className="text-[10px] font-bold text-muted-foreground uppercase tracking-wider">File #{file.id}</span>
+                    </div>
+
+                    <button
+                      onClick={() => removeFile(file.id)}
+                      className="absolute top-4 right-4 p-2 text-muted-foreground hover:text-destructive transition-colors"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
 
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
                     <div className="space-y-2">
@@ -1392,7 +1630,8 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
                     />
                   </div>
                 </div>
-              ))}
+                );
+              })}
 
               {data.files.length === 0 && (
                 <div className="text-center py-8 px-4 border-2 border-dashed border-border rounded-2xl space-y-4">
@@ -1701,6 +1940,55 @@ const ResourceGenerator: React.FC<ResourceGeneratorProps> = ({ settings, drafts,
                 Configure Social Links
               </button>
             )}
+          </div>
+
+          {/* Generation Scope & Strategy Panel */}
+          <div className="p-5 bg-background rounded-2xl border border-border space-y-4">
+            <h3 className="text-sm font-bold text-foreground flex items-center gap-2">
+              <SettingsIcon className="w-4 h-4 text-info" />
+              Generation Scope &amp; Publishing Strategy
+            </h3>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+              <div className="space-y-2">
+                <label className="font-bold text-muted-foreground uppercase tracking-wider block">File Scope</label>
+                <div className="flex items-center gap-4">
+                  <label className="inline-flex items-center gap-2 font-semibold text-foreground cursor-pointer">
+                    <input
+                      type="radio"
+                      name="fileScope"
+                      checked={fileScope === "all"}
+                      onChange={() => setFileScope("all")}
+                      className="accent-info"
+                    />
+                    All Files ({data.files.length})
+                  </label>
+                  <label className="inline-flex items-center gap-2 font-semibold text-foreground cursor-pointer">
+                    <input
+                      type="radio"
+                      name="fileScope"
+                      checked={fileScope === "selected"}
+                      onChange={() => setFileScope("selected")}
+                      className="accent-info"
+                    />
+                    Selected Files Only ({selectedFileIds.length})
+                  </label>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <label className="font-bold text-muted-foreground uppercase tracking-wider block">Publishing Strategy</label>
+                <select
+                  value={generationMode}
+                  onChange={(e) => setGenerationMode(e.target.value as any)}
+                  className="w-full bg-card border border-border rounded-xl px-3 py-2.5 text-xs font-semibold text-foreground focus:ring-2 focus:ring-info/30 outline-none"
+                >
+                  <option value="single_hub">Single Master Hub Post / Page (All files compiled)</option>
+                  <option value="grouped_by_subject">Grouped by Subject Pages (Batch separate pages per subject)</option>
+                  <option value="individual_files">Individual Posts per File (Batch separate page per file)</option>
+                </select>
+              </div>
+            </div>
           </div>
 
           {error && (
