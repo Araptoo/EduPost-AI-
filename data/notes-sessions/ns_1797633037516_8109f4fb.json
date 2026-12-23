@@ -1,0 +1,107 @@
+{
+  "id": "ns_1797633037516_8109f4fb",
+  "userId": "smoke-test",
+  "fileName": "Grade 8 Math Notes.txt",
+  "sourceFileNames": [
+    "Grade 8 Math Notes.txt"
+  ],
+  "fileType": "txt",
+  "fileSizeBytes": 202,
+  "pageOrSlideCount": 1,
+  "level": "Grade 8",
+  "subject": "Mathematics",
+  "hierarchy": {
+    "resourceType": "Study Notes",
+    "schoolLevel": "Junior School",
+    "grade": "Grade 8",
+    "subject": "Mathematics"
+  },
+  "splitMode": "sub_strands",
+  "outputPackaging": "split",
+  "strippedWatermarksCount": 0,
+  "filteredWatermarkImagesCount": 0,
+  "units": [
+    {
+      "id": "unit_1_bafd72",
+      "index": 0,
+      "strandCode": "0.0",
+      "strandTitle": "Introduction & Overview",
+      "canonicalStrandTitle": "0.0 Introduction & Overview",
+      "subStrandCode": "0.0",
+      "title": "Grade 8 Mathematics Notes (Term 1, 2 & 3 Complete Guide)",
+      "slug": "grade-8-mathematics-0-0-complete-guide-notes-overview",
+      "menuOrder": 0,
+      "sourceRange": "Page 1",
+      "sourceCharCount": 218,
+      "sourceWordCount": 36,
+      "estimatedInputTokens": 55,
+      "rawText": "Grade 8 Mathematics Notes (Term 1, 2 & 3 Complete Guide)\nComplete Kenyan CBC / CBE Curriculum Coverage Across All Strands & Sub-Strands:\n- Strand 1.0 Mathematics\n  * 1.1 Introduction to Algebra\n  * 1.2 Linear Equations",
+      "mediaIds": [],
+      "selected": true,
+      "isFrontMatter": true,
+      "prevUnit": null,
+      "nextUnit": {
+        "code": "1.1",
+        "title": "Introduction to Algebra",
+        "slug": "grade-8-mathematics-1-1-introduction-to-algebra"
+      }
+    },
+    {
+      "id": "unit_2_6995cd",
+      "index": 1,
+      "strandCode": "1.0",
+      "strandTitle": "Mathematics",
+      "canonicalStrandTitle": "1.0 Mathematics",
+      "subStrandCode": "1.1",
+      "title": "Introduction to Algebra",
+      "slug": "grade-8-mathematics-1-1-introduction-to-algebra",
+      "menuOrder": 10100,
+      "sourceRange": "Page 1",
+      "sourceCharCount": 118,
+      "sourceWordCount": 15,
+      "estimatedInputTokens": 50,
+      "rawText": "1.1 Introduction to Algebra\nVariables represent unknown numbers in equations and expressions used across mathematics.",
+      "mediaIds": [],
+      "selected": true,
+      "isFrontMatter": false,
+      "prevUnit": {
+        "code": "0.0",
+        "title": "Grade 8 Mathematics Notes (Term 1, 2 & 3 Complete Guide)",
+        "slug": "grade-8-mathematics-0-0-complete-guide-notes-overview"
+      },
+      "nextUnit": {
+        "code": "1.2",
+        "title": "Linear Equations",
+        "slug": "grade-8-mathematics-1-2-linear-equations"
+      }
+    },
+    {
+      "id": "unit_3_507d2c",
+      "index": 2,
+      "strandCode": "1.0",
+      "strandTitle": "Mathematics",
+      "canonicalStrandTitle": "1.0 Mathematics",
+      "subStrandCode": "1.2",
+      "title": "Linear Equations",
+      "slug": "grade-8-mathematics-1-2-linear-equations",
+      "menuOrder": 10200,
+      "sourceRange": "Page 1",
+      "sourceCharCount": 84,
+      "sourceWordCount": 14,
+      "estimatedInputTokens": 50,
+      "rawText": "1.2 Linear Equations\nSolve for x by balancing both sides of the equation carefully.",
+      "mediaIds": [],
+      "selected": true,
+      "isFrontMatter": false,
+      "prevUnit": {
+        "code": "1.1",
+        "title": "Introduction to Algebra",
+        "slug": "grade-8-mathematics-1-1-introduction-to-algebra"
+      },
+      "nextUnit": null
+    }
+  ],
+  "media": [],
+  "createdAt": 1797633037523,
+  "updatedAt": 1797633037523
+}

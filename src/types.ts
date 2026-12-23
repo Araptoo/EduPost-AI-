@@ -602,9 +602,56 @@ export interface SecurityPinStatus {
   updatedAt?: number;
 }
 
-export type NotesFileType = "pdf" | "docx" | "xlsx" | "csv" | "pptx";
+export type NotesFileType = "pdf" | "docx" | "xlsx" | "csv" | "pptx" | "txt";
 export type NotesSplitMode = "sub_strands" | "strands" | "compact_sections";
+export type NotesOriginalityMode = "preserve" | "rewrite";
+export type NotesOutputPackaging = "single" | "merge" | "split";
 export type NotesPublishDestinationType = "docs" | "posts" | "pages" | "custom";
+export type NotesInputMode =
+  | "KICD_CURRICULUM_DESIGN"
+  | "SAMPLE_EXISTING_NOTES"
+  | "HYBRID_DUAL_INPUT";
+
+export type VisualBudgetTier = "TIER_1_CODE" | "TIER_2_TABLE" | "TIER_3_IMAGE";
+export type VisualBudgetPriority = "P1" | "P2" | "P3";
+
+export interface VisualBudgetItem {
+  id: string;
+  title: string;
+  sectionCode?: string;
+  tier: VisualBudgetTier;
+  priority: VisualBudgetPriority;
+  included: boolean;
+  reason?: string;
+}
+
+export interface VisualBudgetSummary {
+  totalCandidates: number;
+  tier1CodeCount: number;
+  tier2TableCount: number;
+  tier3ImageCount: number;
+  p1Count: number;
+  p2Count: number;
+  p3Count: number;
+  approvedImageCount: number;
+  imageCap: number | null;
+  items: VisualBudgetItem[];
+}
+
+export interface KicdCurriculumReference {
+  level: string;
+  grade: string;
+  subject: string;
+  portalUrl: string;
+  strand?: string;
+  subStrand?: string;
+  learningOutcomes: string[];
+  keyInquiryQuestions: string[];
+  learningExperiences: string[];
+  sources: { title: string; url: string }[];
+  groundingUsed?: boolean;
+  fetchedAt: number;
+}
 
 export type NotesResourceType =
   | "Study Notes"
@@ -682,6 +729,16 @@ export interface NotesLessonUnit {
   mediaIds: string[];
   selected: boolean;
   isFrontMatter?: boolean;
+  slos?: string[];
+  scopeHints?: string[];
+  kiqs?: string[];
+  visualTier?: "tier1_svg" | "tier2_table" | "tier3_ai" | "none";
+  pathway?: string;
+  learningArea?: string;
+  allocatedLessons?: number;
+  targetWordCount?: number;
+  referenceContext?: string;
+  validationWarnings?: string[];
   prevUnit?: NotesUnitRef | null;
   nextUnit?: NotesUnitRef | null;
 }
@@ -690,6 +747,7 @@ export interface NotesExtractionSession {
   id: string;
   userId: string;
   fileName: string;
+  sourceFileNames?: string[];
   fileType: NotesFileType;
   fileSizeBytes: number;
   pageOrSlideCount: number;
@@ -697,6 +755,13 @@ export interface NotesExtractionSession {
   subject: string;
   hierarchy?: NotesCurriculumHierarchy;
   splitMode: NotesSplitMode;
+  outputPackaging?: NotesOutputPackaging;
+  inputMode?: NotesInputMode;
+  blueprintFileNames?: string[];
+  referenceFileNames?: string[];
+  kicdWeeklyLessons?: number;
+  bookTargetWordCount?: number;
+  kicdReference?: KicdCurriculumReference;
   strippedWatermarksCount: number;
   filteredWatermarkImagesCount: number;
   units: NotesLessonUnit[];
@@ -705,14 +770,318 @@ export interface NotesExtractionSession {
   updatedAt: number;
 }
 
+export type HybridDiagramType =
+  | "flowchart"
+  | "graph"
+  | "number_line"
+  | "technical_diagram"
+  | "scientific_illustration";
+
 export interface NotesMediaPlacement {
   mediaId: string;
+  anchorId?: string;
+  targetSection?: string;
   seoFileName: string;
   altText: string;
   caption: string;
+  title?: string;
+  diagramType?: HybridDiagramType;
+  steps?: string[];
+  keyPoint?: string;
+  imagePrompt?: string;
+  reusedFromLibrary?: boolean;
+  libraryEntryId?: string;
   url: string;
+  pngUrl?: string;
+  svgUrl?: string;
+  sourceType?: "original_svg" | "ai_raster" | "extracted";
   wpMediaUrl?: string;
   isFeatured?: boolean;
+}
+
+export interface DiagramLibraryEntry {
+  id: string;
+  subject: string;
+  grade?: string;
+  conceptKeywords: string[];
+  diagramType: HybridDiagramType;
+  title: string;
+  caption: string;
+  altText: string;
+  seoFileName: string;
+  steps?: string[];
+  keyPoint?: string;
+  imagePrompt?: string;
+  pngUrl: string;
+  svgUrl?: string;
+  sourceType: "original_svg" | "ai_raster";
+  usageCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface DryRunDiagramProposal {
+  id: string;
+  anchorId: string;
+  sectionCode?: string;
+  sectionTitle: string;
+  diagramType: HybridDiagramType;
+  title: string;
+  caption: string;
+  altText: string;
+  imagePrompt: string;
+  steps: string[];
+  keyPoint: string;
+  approved: boolean;
+  libraryMatch?: DiagramLibraryEntry | null;
+  useLibraryMatch?: boolean;
+}
+
+export type ImageDistributionMode = "auto" | "unlimited" | "custom";
+export type WorkedExamplesMode = "auto" | "standard" | "extended" | "unlimited" | "custom";
+export type AssessmentTasksMode = "auto" | "standard" | "comprehensive";
+
+export interface NotesGenerationSettings {
+  limitImagesPerDocument: boolean;
+  maxImages: number;
+  imageDistributionMode: ImageDistributionMode;
+  dryRunDiagrams?: boolean;
+  workedExamplesMode: WorkedExamplesMode;
+  customWorkedExamplesCount?: number;
+  includeSubStrandExercises?: boolean;
+  subStrandExercisesCount?: number;
+  assessmentTasksMode: AssessmentTasksMode;
+  assessmentTasksCount?: number;
+  includeAnswerKey?: boolean;
+  queueAsBatchJob?: boolean;
+}
+
+export interface MasterDocWorkedExample {
+  id: string;
+  number: number;
+  difficulty: "Easy" | "Moderate" | "Challenging";
+  problem: string;
+  solutionHtml: string;
+}
+
+export interface MasterDocDiagram {
+  id: string;
+  anchorId: string;
+  diagramType: HybridDiagramType;
+  title: string;
+  caption: string;
+  altText: string;
+  steps: string[];
+  keyPoint: string;
+  imagePrompt?: string;
+  pngUrl?: string;
+  svgUrl?: string;
+  sourceType?: "original_svg" | "ai_raster" | "extracted";
+  reusedFromLibrary?: boolean;
+}
+
+export interface MasterDocExercise {
+  id: string;
+  number: number;
+  questionHtml: string;
+  answerHtml: string;
+  marks?: number;
+  difficulty?: "Easy" | "Moderate" | "Challenging";
+  cognitiveLevel?: "Remember" | "Understand" | "Apply" | "Analyze" | "Evaluate";
+}
+
+export interface MasterDocSection {
+  id: string;
+  code: string;
+  heading: string;
+  isParentOverview?: boolean;
+  bodyHtml: string;
+  tablesHtml: string[];
+  worked_examples: MasterDocWorkedExample[];
+  diagrams: MasterDocDiagram[];
+  exercises: MasterDocExercise[];
+}
+
+export interface MasterDocEndMatter {
+  summaryHtml: string;
+  checklistHtml: string;
+  glossaryHtml: string;
+  mixedExamHtml: string;
+  faqs: FaqItem[];
+}
+
+export interface MasterDocVersionSnapshot {
+  versionId: string;
+  label: string;
+  createdAt: number;
+  sections: MasterDocSection[];
+  end_matter: MasterDocEndMatter;
+}
+
+export interface MasterDocJson {
+  metadata: {
+    level: string;
+    subject: string;
+    strandNumber: string;
+    strandTitle: string;
+    subStrandCode: string;
+    unitTitle: string;
+    term: string;
+    siteName: string;
+  };
+  sections: MasterDocSection[];
+  end_matter: MasterDocEndMatter;
+  version_history: MasterDocVersionSnapshot[];
+}
+
+export interface PreflightLintIssue {
+  id: string;
+  severity: "error" | "warning";
+  category:
+    | "truncation"
+    | "unreplaced_anchor"
+    | "entity_leak"
+    | "duplicate_overview"
+    | "worked_example_sequence"
+    | "metadata_leak"
+    | "numbering_mismatch"
+    | "arithmetic_mismatch"
+    | "html_structure"
+    | "duplicate_heading"
+    | "diagram_mismatch"
+    | "qa_hygiene";
+  sectionId?: string;
+  sectionCode?: string;
+  message: string;
+  autoRepairable: boolean;
+}
+
+export interface PreflightLintReport {
+  checkedAt: number;
+  passed: boolean;
+  errorCount: number;
+  warningCount: number;
+  issues: PreflightLintIssue[];
+}
+
+export interface QuestionBankItem {
+  id: string;
+  strand: string;
+  sub_strand: string;
+  difficulty: "Easy" | "Moderate" | "Challenging";
+  marks: number;
+  cognitive_level: "Remember" | "Understand" | "Apply" | "Analyze" | "Evaluate";
+  question_text: string;
+  marking_points: string[];
+  answer_explanation?: string;
+}
+
+export type ExamType =
+  | "Opener"
+  | "Mid-Term"
+  | "End-Term 1"
+  | "End-Term 2"
+  | "End-Term 3"
+  | "End-Year"
+  | "Topical Exam / CAT"
+  | "Random Quiz"
+  | "Full Question Data Bank + Answers";
+
+export type ExamPaperFormat =
+  | "Section A Structured + Section B Long"
+  | "MCQ + Structured"
+  | "Practical / CBC Project";
+
+export interface GeneratedExamSection {
+  sectionTitle: string;
+  instructions: string;
+  questions: QuestionBankItem[];
+}
+
+export interface GeneratedExamPack {
+  id: string;
+  examType: ExamType;
+  title: string;
+  level: string;
+  subject: string;
+  term: string;
+  totalMarks: number;
+  duration: string;
+  paperFormat: ExamPaperFormat;
+  instructions: string[];
+  sections: GeneratedExamSection[];
+  createdAt: number;
+  modelUsed?: string;
+  cachedTokensSaved?: number;
+}
+
+export interface CbcLessonPlan {
+  id: string;
+  week: number;
+  lesson: number;
+  strand: string;
+  sub_strand: string;
+  specific_learning_outcomes: string[];
+  key_inquiry_question: string;
+  core_competencies: string[];
+  values: string[];
+  pcis: string[];
+  learning_resources: string[];
+  lesson_development: {
+    introduction: string;
+    exploration: string;
+    guided_practice: string;
+    independent_application: string;
+    conclusion_reflection: string;
+  };
+  assessment: string;
+  reflection_notes?: string;
+}
+
+export interface RecordOfWorkRow {
+  id: string;
+  week: number;
+  lessonRange: string;
+  strand: string;
+  subStrand: string;
+  workCovered: string;
+  teachingLearningResources: string;
+  reference: string;
+  remarks: string;
+}
+
+export interface SecondaryResourcesBundle {
+  questionBank?: QuestionBankItem[];
+  exams?: GeneratedExamPack[];
+  lessonPlans?: CbcLessonPlan[];
+  recordsOfWork?: RecordOfWorkRow[];
+  updatedAt?: number;
+}
+
+export interface BatchQueueRecord {
+  id: string;
+  userId: string;
+  jobId: string;
+  unitId?: string;
+  resourceKind: "notes_unit" | "question_bank" | "exam_pack" | "lesson_plans";
+  label: string;
+  providerBatchName?: string;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  model: string;
+  discountPct: number;
+  estimatedCostUsd: number;
+  createdAt: number;
+  updatedAt: number;
+  completedAt?: number;
+  error?: string;
+}
+
+export interface NotesSubSectionProgress {
+  code: string;
+  title: string;
+  status: "pending" | "processing" | "done" | "error";
+  wordCount?: number;
+  error?: string;
 }
 
 export interface NotesGenerationUnitResult {
@@ -738,6 +1107,8 @@ export interface NotesGenerationUnitResult {
   lastWpSyncAt?: number;
   wordCount?: number;
   sourceWordCount?: number;
+  targetWordCount?: number;
+  visualBudgetSummary?: VisualBudgetSummary;
   promptTokens?: number;
   candidatesTokens?: number;
   mediaCount?: number;
@@ -753,6 +1124,10 @@ export interface NotesGenerationUnitResult {
   featuredImageUrl?: string | null;
   faqs?: FaqItem[];
   mediaPlacements?: NotesMediaPlacement[];
+  masterDoc?: MasterDocJson;
+  lintReport?: PreflightLintReport;
+  dryRunDiagrams?: DryRunDiagramProposal[];
+  secondaryResources?: SecondaryResourcesBundle;
   internalLinksUsed?: string[];
   flaggedNotes?: string[];
   scores?: {
@@ -760,6 +1135,11 @@ export interface NotesGenerationUnitResult {
     plagiarism: number;
     aiSearch: number;
   };
+  subSections?: NotesSubSectionProgress[];
+  completedSectionsCount?: number;
+  totalSectionsCount?: number;
+  currentStageLabel?: string;
+  qaWarnings?: string[];
   completedAt?: number;
 }
 
@@ -773,6 +1153,7 @@ export interface NotesGenerationJob {
   hierarchy?: NotesCurriculumHierarchy;
   destination?: NotesPublishDestinationConfig;
   siteName: string;
+  siteLogoUrl?: string;
   targetSiteId?: string;
   urlBasePrefix: string;
   publishMode: "draft" | "publish";
@@ -781,12 +1162,25 @@ export interface NotesGenerationJob {
   personaId?: string;
   modelMode: "balanced" | "quality" | "cost";
   status: "pending" | "processing" | "completed" | "failed" | "cancelled";
+  currentStage?: "parsing" | "outlining" | "generating" | "diagrams_docx" | "completed" | "failed";
+  currentStageLabel?: string;
+  completedSectionsCount?: number;
+  totalSectionsCount?: number;
   progress: number;
   currentUnitIndex: number;
   totalPromptTokens: number;
   totalCandidatesTokens: number;
   estimatedCost: number;
+  cachedTokensSaved?: number;
+  batchQueued?: boolean;
   results: NotesGenerationUnitResult[];
+  designTheme?: string;
+  visualMode?: "original_svg" | "hybrid" | "extracted";
+  originalityMode?: NotesOriginalityMode;
+  outputPackaging?: NotesOutputPackaging;
+  inputMode?: NotesInputMode;
+  generationSettings?: NotesGenerationSettings;
+  kicdReference?: KicdCurriculumReference;
   createdAt: number;
   updatedAt: number;
   completedAt?: number;

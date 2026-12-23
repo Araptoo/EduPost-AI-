@@ -32,14 +32,23 @@ import {
   Smartphone,
   ShieldAlert
 } from "lucide-react";
-import { GoogleAuthProvider, signInWithPopup } from "firebase/auth";
+import { GoogleAuthProvider } from "firebase/auth";
 import { WPSettings, WPSite, SocialMediaConfig, BackupSettings, BrandAssets, Competitor, ApiOptimizationSettings, ImageOptimizationSettings, AiProvider, PublisherProfile, CommunitySocialLinks, CustomSocialLink } from "../types";
 import UsageBillingView from "./UsageBillingView";
 import PublisherManagerModal from "./PublisherManagerModal";
 import { DEFAULT_PUBLISHER_ID, loadPublishers } from "../lib/publishers";
 import { formatWpSiteOptionLabel } from "../lib/editorialConfig";
 import { getFilledSocialLinkItems } from "../lib/socialLinks";
-import { auth, db, handleFirestoreError, OperationType, sanitizeForFirestore } from "../lib/firebase";
+import {
+  auth,
+  db,
+  getGoogleDriveToken,
+  handleFirestoreError,
+  OperationType,
+  sanitizeForFirestore,
+  setGoogleDriveToken,
+  signInWithGooglePopupSafe,
+} from "../lib/firebase";
 import { collection, query, where, getDocs, doc, setDoc, collectionGroup } from "firebase/firestore";
 import { handleExportDatabase } from "../lib/dbExport";
 import { loadDraftsLocally, saveDraftsLocally } from "../lib/storage";
@@ -80,6 +89,7 @@ export default function Settings({
   };
   const [sites, setSites] = useState<WPSite[]>(settings.sites || []);
   const [removedSiteIds, setRemovedSiteIds] = useState<string[]>([]);
+  const [isConnectingDrive, setIsConnectingDrive] = useState(false);
   const sitesDirtyRef = useRef(false);
   const [brandVoice, setBrandVoice] = useState<string>(settings.brandVoice || "");
   const [apiOptimization, setApiOptimization] = useState<"quality" | "balanced" | "cost">(settings.apiOptimization || "balanced");
@@ -601,27 +611,32 @@ export default function Settings({
   };
 
   const handleConnectDrive = async () => {
+    if (isConnectingDrive) return;
+    setIsConnectingDrive(true);
     try {
       const provider = new GoogleAuthProvider();
       provider.addScope("https://www.googleapis.com/auth/drive.file");
-      const result = await signInWithPopup(auth, provider);
+      const result = await signInWithGooglePopupSafe(provider);
       const credential = GoogleAuthProvider.credentialFromResult(result);
       const accessToken = credential?.accessToken;
 
       if (accessToken) {
         setBackup({ ...backup, googleDriveEnabled: true });
-        localStorage.setItem("google_drive_token", accessToken);
+        setGoogleDriveToken(accessToken);
         setStatusBanner({ type: "success", text: "Google Drive connected successfully!" });
       }
     } catch (err: any) {
-      console.error("Google Drive Auth Error:", err);
-      setStatusBanner({ type: "error", text: "Failed to connect Google Drive: " + err.message });
+      console.warn("Google Drive Auth Error:", err);
+      setStatusBanner({ type: "error", text: "Failed to connect Google Drive: " + (err?.message || "Sign-in cancelled") });
+    } finally {
+      setIsConnectingDrive(false);
     }
   };
 
   const handleBackupToDrive = async () => {
-    const token = localStorage.getItem("google_drive_token");
+    const token = getGoogleDriveToken();
     if (!token) {
+      setBackup({ ...backup, googleDriveEnabled: false });
       setStatusBanner({ type: "error", text: "Please connect Google Drive first." });
       return;
     }
@@ -2632,9 +2647,10 @@ export default function Settings({
               <div className="flex items-center gap-4">
                 <button 
                   onClick={backup.googleDriveEnabled ? handleBackupToDrive : handleConnectDrive}
-                  className={`px-4 py-2 rounded-xl text-xs font-bold transition-all ${backup.googleDriveEnabled ? "bg-info text-white" : "bg-card border border-border text-muted-foreground hover:bg-background"}`}
+                  disabled={isConnectingDrive}
+                  className={`px-4 py-2 rounded-xl text-xs font-bold transition-all disabled:opacity-50 ${backup.googleDriveEnabled ? "bg-info text-white" : "bg-card border border-border text-muted-foreground hover:bg-background"}`}
                 >
-                  {backup.googleDriveEnabled ? "Backup to Drive" : "Connect Drive"}
+                  {isConnectingDrive ? "Connecting..." : backup.googleDriveEnabled ? "Backup to Drive" : "Connect Drive"}
                 </button>
                 <div className="flex items-center gap-2">
                   <span className="text-xs text-muted-foreground">Auto-backup</span>

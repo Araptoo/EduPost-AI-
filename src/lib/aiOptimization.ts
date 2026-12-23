@@ -76,6 +76,49 @@ export function normalizeGeminiModelName(model?: string): string {
   return raw;
 }
 
+export type TwoTierTaskRole =
+  | "fast_json"
+  | "fast_utility"
+  | "fast_quiz"
+  | "reasoning_prose"
+  | "reasoning_stem"
+  | "reasoning_exam"
+  | "reasoning_lesson_plan"
+  | "image";
+
+export function selectTwoTierGeminiModel(params: {
+  role: TwoTierTaskRole;
+  requestedModel?: string;
+  modelMode?: "balanced" | "quality" | "cost";
+  conserveCredits?: boolean;
+}): { model: string; tier: "fast" | "reasoning" | "image"; thinkingLevel?: "MINIMAL" | "LOW" | "MEDIUM" } {
+  const { role, requestedModel, modelMode = "balanced", conserveCredits = false } = params;
+  if (role === "image") {
+    return {
+      model: normalizeGeminiModelName(requestedModel || "gemini-3.1-flash-lite-image"),
+      tier: "image",
+    };
+  }
+  const fastModel = modelMode === "quality" ? "gemini-3.5-flash-lite" : "gemini-3.1-flash-lite";
+  if (role === "fast_json" || role === "fast_utility" || role === "fast_quiz") {
+    return { model: fastModel, tier: "fast" };
+  }
+  if (modelMode === "cost" || conserveCredits) {
+    return { model: "gemini-3.5-flash-lite", tier: "fast" };
+  }
+  const reasoningModel =
+    requestedModel && !requestedModel.includes("flash-lite")
+      ? normalizeGeminiModelName(requestedModel)
+      : modelMode === "quality"
+      ? "gemini-4-hydrogen"
+      : "gemini-4-hydrogen";
+  return {
+    model: reasoningModel,
+    tier: "reasoning",
+    thinkingLevel: reasoningModel.startsWith("gemini-4-") ? (modelMode === "quality" ? "MEDIUM" : "LOW") : undefined,
+  };
+}
+
 export function classifyModelBucket(model?: string): ModelBucket {
   const lower = String(model || "").toLowerCase();
   if (!lower) return "other";
@@ -324,7 +367,7 @@ export function selectModelAndThinking(params: {
     (requestedModel && (requestedModel.includes("image") || requestedModel.includes("nano-banana")))
   ) {
     return {
-      model: normalizeGeminiModelName(requestedModel || "gemini-3.1-flash-lite-image"),
+      model: "gemini-nano-banana-3",
       disableOptionalGrounding: true,
       expectedBillableTier: "paid_credit",
     };

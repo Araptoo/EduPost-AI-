@@ -3,9 +3,22 @@ import { db, handleFirestoreError, OperationType, sanitizeForFirestore } from ".
 import {
   ArticleDraft,
   ArticleVersion,
+  BatchQueueRecord,
+  DiagramLibraryEntry,
+  DryRunDiagramProposal,
+  ExamPaperFormat,
+  ExamType,
+  HybridDiagramType,
+  KicdCurriculumReference,
+  MasterDocJson,
   NotesCurriculumHierarchy,
   NotesExtractionSession,
   NotesGenerationJob,
+  NotesGenerationSettings,
+  NotesGenerationUnitResult,
+  NotesInputMode,
+  NotesOriginalityMode,
+  NotesOutputPackaging,
   NotesPublishDestinationConfig,
   NotesSplitMode,
   UploadedImageMetadata,
@@ -28,23 +41,46 @@ async function parseApiJson(res: Response): Promise<any> {
 
 export async function extractNotesDocumentApi(params: {
   userId: string;
-  file: File;
+  file?: File;
+  files?: File[];
+  blueprintFiles?: File[];
+  referenceFiles?: File[];
+  inputMode?: NotesInputMode;
   levelOverride?: string;
   subjectOverride?: string;
   resourceTypeOverride?: string;
   schoolLevelOverride?: string;
   splitMode?: NotesSplitMode;
+  outputPackaging?: NotesOutputPackaging;
   autoMergeShortUnits?: boolean;
   autoMergeMinWords?: number;
+  kicdReference?: KicdCurriculumReference;
 }): Promise<NotesExtractionSession> {
   const form = new FormData();
-  form.append("file", params.file);
+  const orderedFiles = params.files && params.files.length > 0 ? params.files : params.file ? [params.file] : [];
+  const bpFiles = params.blueprintFiles || [];
+  const refFiles = params.referenceFiles || [];
+  if (orderedFiles.length === 0 && bpFiles.length === 0 && refFiles.length === 0) {
+    throw new Error("No file selected for extraction.");
+  }
+  for (const f of orderedFiles) {
+    form.append("files", f);
+  }
+  for (const f of bpFiles) {
+    form.append("blueprintFiles", f);
+  }
+  for (const f of refFiles) {
+    form.append("referenceFiles", f);
+  }
   form.append("userId", params.userId);
+  if (params.inputMode) form.append("inputMode", params.inputMode);
   if (params.levelOverride?.trim()) form.append("level", params.levelOverride.trim());
   if (params.subjectOverride?.trim()) form.append("subject", params.subjectOverride.trim());
   if (params.resourceTypeOverride?.trim()) form.append("resourceType", params.resourceTypeOverride.trim());
   if (params.schoolLevelOverride?.trim()) form.append("schoolLevel", params.schoolLevelOverride.trim());
   if (params.splitMode) form.append("splitMode", params.splitMode);
+  if (params.outputPackaging) form.append("outputPackaging", params.outputPackaging);
+  if (params.kicdReference) form.append("kicdReference", JSON.stringify(params.kicdReference));
   if (typeof params.autoMergeShortUnits === "boolean") {
     form.append("autoMergeShortUnits", params.autoMergeShortUnits ? "true" : "false");
   }
@@ -52,18 +88,204 @@ export async function extractNotesDocumentApi(params: {
     form.append("autoMergeMinWords", String(params.autoMergeMinWords));
   }
 
-  const res = await fetch("/api/notes/extract", {
+  let lastErr: Error | null = null;
+  const MAX_ATTEMPTS = 3;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    try {
+      const res = await fetch("/api/notes/extract", {
+        method: "POST",
+        body: form,
+      });
+      const data = await parseApiJson(res);
+      if (!res.ok) {
+        if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt < MAX_ATTEMPTS) {
+          lastErr = new Error(`Temporary server timeout (HTTP ${res.status}) while parsing document.`);
+          await new Promise((r) => setTimeout(r, attempt * 1500));
+          continue;
+        }
+        const fallbackMsg =
+          res.status === 413
+            ? "File is too large for upload (HTTP 413). Compress the PDF or split it into smaller parts."
+            : res.status === 504 || res.status === 502
+            ? `Parsing timed out on the server (HTTP ${res.status}). Retry or split a very large PDF.`
+            : data?._nonJsonError
+            ? `Failed to extract document (HTTP ${res.status}). Please retry.`
+            : "Failed to extract document notes.";
+        throw new Error(data?.error || fallbackMsg);
+      }
+      if (!data?.session?.id) {
+        throw new Error("Server returned an incomplete extraction session.");
+      }
+      return data.session as NotesExtractionSession;
+    } catch (err: any) {
+      const isNetworkError =
+        err?.name === "TypeError" || /failed to fetch|networkerror|load failed/i.test(String(err?.message || ""));
+      if (isNetworkError && attempt < MAX_ATTEMPTS) {
+        lastErr = err;
+        await new Promise((r) => setTimeout(r, attempt * 1500));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr || new Error("Failed to extract document notes.");
+}
+
+export async function importDriveLinkApi(params: {
+  userId: string;
+  driveUrl: string;
+  level?: string;
+  subject?: string;
+  resourceType?: string;
+  schoolLevel?: string;
+  splitMode?: NotesSplitMode;
+  outputPackaging?: NotesOutputPackaging;
+  kicdReference?: KicdCurriculumReference;
+}): Promise<{ ok: boolean; session?: NotesExtractionSession; restricted?: boolean; error?: string }> {
+  const res = await fetch("/api/notes/import-drive-link", {
     method: "POST",
-    body: form,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
   });
   const data = await parseApiJson(res);
   if (!res.ok) {
-    throw new Error(data?.error || "Failed to extract document notes.");
+    return {
+      ok: false,
+      restricted: Boolean(data?.restricted),
+      error: data?.error || "Could not fetch file from Google Drive link.",
+    };
   }
-  if (!data?.session?.id) {
-    throw new Error("Server returned an incomplete extraction session.");
+  return { ok: true, session: data?.session as NotesExtractionSession };
+}
+
+export async function extractTextNotesApi(params: {
+  userId: string;
+  title?: string;
+  rawText: string;
+  level?: string;
+  subject?: string;
+  resourceType?: string;
+  schoolLevel?: string;
+  splitMode?: NotesSplitMode;
+  outputPackaging?: NotesOutputPackaging;
+  kicdReference?: KicdCurriculumReference;
+}): Promise<NotesExtractionSession> {
+  const res = await fetch("/api/notes/extract-text", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  const data = await parseApiJson(res);
+  if (!res.ok || !data?.session?.id) {
+    throw new Error(data?.error || "Failed to extract pasted curriculum text.");
   }
   return data.session as NotesExtractionSession;
+}
+
+export async function lookupKicdCurriculumApi(params: {
+  level: string;
+  grade: string;
+  subject: string;
+  url?: string;
+}): Promise<KicdCurriculumReference> {
+  const res = await fetch("/api/notes/kicd-lookup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  const data = await parseApiJson(res);
+  if (!res.ok || !data?.reference) {
+    throw new Error(data?.error || "Failed to fetch KICD curriculum reference.");
+  }
+  return data.reference as KicdCurriculumReference;
+}
+
+export async function downloadJobZipApi(params: {
+  jobId: string;
+  userId: string;
+  isSuperAdmin?: boolean;
+  unitIds?: string[];
+  siteName?: string;
+  mode?: NotesOriginalityMode;
+  outputPackaging?: NotesOutputPackaging;
+  selectedThemeOverride?: string;
+}): Promise<Blob> {
+  const res = await fetch("/api/notes/download-zip", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  if (!res.ok) {
+    const err = await parseApiJson(res);
+    throw new Error(err?.error || "Failed to download ZIP package.");
+  }
+  return await res.blob();
+}
+
+export async function downloadBookDocxApi(params: {
+  jobId: string;
+  userId: string;
+  isSuperAdmin?: boolean;
+  unitIds?: string[];
+  siteName?: string;
+  mode?: NotesOriginalityMode;
+  selectedThemeOverride?: string;
+}): Promise<Blob> {
+  const res = await fetch("/api/notes/download-book-docx", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  if (!res.ok) {
+    const err = await parseApiJson(res);
+    throw new Error(err?.error || "Failed to download Complete Book (.docx).");
+  }
+  return await res.blob();
+}
+
+export interface QaPolishStats {
+  unitsAudited: number;
+  spacingAndLatexFixes: number;
+  currencyFixes: number;
+  openerFixes: number;
+  duplicateFiguresRemoved: number;
+  leakedTokensStripped: number;
+  verifiedFigures: number;
+}
+
+export async function polishBookDocxApi(params: {
+  jobId: string;
+  userId: string;
+  isSuperAdmin?: boolean;
+  unitIds?: string[];
+  siteName?: string;
+  mode?: NotesOriginalityMode;
+  selectedThemeOverride?: string;
+  designTheme?: string;
+}): Promise<{ blob: Blob; fileName: string; qaStats: QaPolishStats | null }> {
+  const res = await fetch("/api/notes/qa-polish-docx", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  if (!res.ok) {
+    const err = await parseApiJson(res);
+    throw new Error(err?.error || "Failed to run Final KICD QA Polish (.docx).");
+  }
+  let qaStats: QaPolishStats | null = null;
+  const statsHeader = res.headers.get("X-QA-Polish-Stats");
+  if (statsHeader) {
+    try {
+      qaStats = JSON.parse(statsHeader) as QaPolishStats;
+    } catch {
+      qaStats = null;
+    }
+  }
+  const cd = res.headers.get("Content-Disposition") || "";
+  const match = cd.match(/filename="([^"]+)"/i);
+  const fileName = match?.[1] || "complete-study-book-qa-polished.docx";
+  const blob = await res.blob();
+  return { blob, fileName, qaStats };
 }
 
 export async function listNotesSessionsApi(
@@ -112,6 +334,21 @@ export async function updateNotesSessionApi(params: {
   return data.session as NotesExtractionSession;
 }
 
+export async function deleteNotesSessionApi(
+  sessionId: string,
+  userId: string,
+  isSuperAdmin = false
+): Promise<boolean> {
+  if (!sessionId || !userId) return false;
+  const res = await fetch(
+    `/api/notes/sessions/${encodeURIComponent(sessionId)}?userId=${encodeURIComponent(userId)}&all=${isSuperAdmin ? "true" : "false"}`,
+    { method: "DELETE" }
+  );
+  if (!res.ok) return false;
+  const data = await parseApiJson(res);
+  return Boolean(data?.success);
+}
+
 export async function fetchNotesJobsApi(
   userId: string,
   isSuperAdmin = false
@@ -127,10 +364,11 @@ export async function fetchNotesJobsApi(
     : [];
 }
 
-export async function createNotesJobApi(payload: {
+export type CreateNotesJobPayload = {
   userId: string;
   sessionId: string;
   siteName: string;
+  siteLogoUrl?: string;
   targetSiteId?: string;
   urlBasePrefix?: string;
   destination?: NotesPublishDestinationConfig;
@@ -141,12 +379,31 @@ export async function createNotesJobApi(payload: {
   personaId?: string;
   personaInstructions?: string;
   modelMode?: "balanced" | "quality" | "cost";
+  designTheme?: string;
+  visualMode?: "original_svg" | "hybrid" | "extracted";
+  originalityMode?: NotesOriginalityMode;
+  outputPackaging?: NotesOutputPackaging;
+  generationSettings?: NotesGenerationSettings;
+  kicdReference?: KicdCurriculumReference;
   optimization?: any;
-}): Promise<NotesGenerationJob> {
+};
+
+function sanitizeCreateNotesPayload(payload: CreateNotesJobPayload): CreateNotesJobPayload {
+  if (!payload.generationSettings) return payload;
+  return {
+    ...payload,
+    generationSettings: {
+      ...payload.generationSettings,
+      maxImages: Math.max(1, Math.min(200, Number(payload.generationSettings.maxImages ?? 200) || 200)),
+    },
+  };
+}
+
+export async function createNotesJobApi(payload: CreateNotesJobPayload): Promise<NotesGenerationJob> {
   const res = await fetch("/api/notes-jobs", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
+    body: JSON.stringify(sanitizeCreateNotesPayload(payload)),
   });
   const data = await parseApiJson(res);
   if (!res.ok) throw new Error(data?.error || "Failed to start Notes-to-Posts generation job.");
@@ -154,6 +411,359 @@ export async function createNotesJobApi(payload: {
     throw new Error("Server returned an incomplete job record.");
   }
   return data.job as NotesGenerationJob;
+}
+
+export async function bulkCreateNotesJobsApi(
+  items: CreateNotesJobPayload[]
+): Promise<{ jobs: NotesGenerationJob[]; activeWorkers: number; maxConcurrentBooks: number }> {
+  const res = await fetch("/api/notes-jobs/bulk", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ items: items.map(sanitizeCreateNotesPayload) }),
+  });
+  const data = await parseApiJson(res);
+  if (!res.ok) throw new Error(data?.error || "Failed to queue bulk Notes-to-Posts books.");
+  return {
+    jobs: Array.isArray(data?.jobs) ? (data.jobs as NotesGenerationJob[]) : [],
+    activeWorkers: Number(data?.activeWorkers || 0),
+    maxConcurrentBooks: Number(data?.maxConcurrentBooks || 3),
+  };
+}
+
+export async function regenerateUnitDiagramsApi(payload: {
+  jobId: string;
+  unitId: string;
+  userId: string;
+  isSuperAdmin?: boolean;
+  designTheme?: string;
+  maxDiagrams?: number;
+  generationSettings?: NotesGenerationSettings;
+}): Promise<{ job: NotesGenerationJob; unit: NotesGenerationUnitResult }> {
+  const res = await fetch(
+    `/api/notes-jobs/${encodeURIComponent(payload.jobId)}/units/${encodeURIComponent(payload.unitId)}/regenerate-diagrams`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        userId: payload.userId,
+        isSuperAdmin: payload.isSuperAdmin,
+        designTheme: payload.designTheme,
+        maxDiagrams: payload.maxDiagrams,
+        generationSettings: payload.generationSettings,
+      }),
+    }
+  );
+  const data = await parseApiJson(res);
+  if (!res.ok) throw new Error(data?.error || "Failed to generate original diagrams.");
+  return data;
+}
+
+export async function listDiagramLibraryApi(subject?: string): Promise<DiagramLibraryEntry[]> {
+  const q = subject ? `?subject=${encodeURIComponent(subject)}` : "";
+  const res = await fetch(`/api/notes/diagram-library${q}`);
+  if (!res.ok) return [];
+  const data = await parseApiJson(res);
+  return Array.isArray(data?.entries) ? data.entries : [];
+}
+
+export async function ensureUnitMasterDocApi(params: {
+  jobId: string;
+  unitId: string;
+  userId: string;
+  isSuperAdmin?: boolean;
+}): Promise<{ job: NotesGenerationJob; unit: NotesGenerationUnitResult; masterDoc: MasterDocJson }> {
+  const res = await fetch(
+    `/api/notes-jobs/${encodeURIComponent(params.jobId)}/units/${encodeURIComponent(params.unitId)}/ensure-master-doc`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    }
+  );
+  const data = await parseApiJson(res);
+  if (!res.ok) throw new Error(data?.error || "Failed to load master_doc.json.");
+  return data;
+}
+
+export async function retryFailedUnitSectionsApi(params: {
+  jobId: string;
+  unitId: string;
+  userId: string;
+  isSuperAdmin?: boolean;
+}): Promise<{
+  job: NotesGenerationJob;
+  unit: NotesGenerationUnitResult;
+  retriedCount: number;
+  remainingErrors: number;
+}> {
+  const res = await fetch(
+    `/api/notes-jobs/${encodeURIComponent(params.jobId)}/units/${encodeURIComponent(params.unitId)}/retry-failed-sections`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    }
+  );
+  const data = await parseApiJson(res);
+  if (!res.ok) throw new Error(data?.error || "Failed to retry failed sub-sections.");
+  return data;
+}
+
+export async function approveDryRunDiagramsApi(params: {
+  jobId: string;
+  unitId: string;
+  userId: string;
+  isSuperAdmin?: boolean;
+  proposals: DryRunDiagramProposal[];
+}): Promise<{ job: NotesGenerationJob; unit: NotesGenerationUnitResult }> {
+  const res = await fetch(
+    `/api/notes-jobs/${encodeURIComponent(params.jobId)}/units/${encodeURIComponent(params.unitId)}/dry-run-approve`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    }
+  );
+  const data = await parseApiJson(res);
+  if (!res.ok) throw new Error(data?.error || "Failed to generate approved diagrams.");
+  return data;
+}
+
+export async function editUnitSectionInPlaceApi(params: {
+  jobId: string;
+  unitId: string;
+  userId: string;
+  isSuperAdmin?: boolean;
+  sectionId: string;
+  action:
+    | "rewrite_simplify"
+    | "add_kenyan_example"
+    | "fix_expand"
+    | "regenerate_qa"
+    | "change_difficulty_mix"
+    | "add_diagram"
+    | "edit_diagram"
+    | "reuse_diagram";
+  customInstruction?: string;
+  difficultyMix?: string;
+  diagramPayload?: {
+    diagramId?: string;
+    libraryEntryId?: string;
+    title?: string;
+    diagramType?: HybridDiagramType;
+    imagePrompt?: string;
+    steps?: string[];
+    keyPoint?: string;
+  };
+}): Promise<{ job: NotesGenerationJob; unit: NotesGenerationUnitResult }> {
+  const res = await fetch(
+    `/api/notes-jobs/${encodeURIComponent(params.jobId)}/units/${encodeURIComponent(params.unitId)}/in-place-edit`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    }
+  );
+  const data = await parseApiJson(res);
+  if (!res.ok) throw new Error(data?.error || "Failed to edit section in place.");
+  return data;
+}
+
+export async function restoreUnitVersionApi(params: {
+  jobId: string;
+  unitId: string;
+  versionId: string;
+  userId: string;
+  isSuperAdmin?: boolean;
+}): Promise<{ job: NotesGenerationJob; unit: NotesGenerationUnitResult }> {
+  const res = await fetch(
+    `/api/notes-jobs/${encodeURIComponent(params.jobId)}/units/${encodeURIComponent(params.unitId)}/restore-version`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    }
+  );
+  const data = await parseApiJson(res);
+  if (!res.ok) throw new Error(data?.error || "Failed to restore snapshot version.");
+  return data;
+}
+
+export async function runPreflightLintApi(params: {
+  jobId: string;
+  unitId: string;
+  userId: string;
+  isSuperAdmin?: boolean;
+  repair?: boolean;
+}): Promise<{ job: NotesGenerationJob; unit: NotesGenerationUnitResult }> {
+  const res = await fetch(
+    `/api/notes-jobs/${encodeURIComponent(params.jobId)}/units/${encodeURIComponent(params.unitId)}/preflight-lint`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    }
+  );
+  const data = await parseApiJson(res);
+  if (!res.ok) throw new Error(data?.error || "Preflight lint failed.");
+  return data;
+}
+
+export async function exportUnitZeroTokenFormatApi(params: {
+  jobId: string;
+  unitId: string;
+  userId: string;
+  isSuperAdmin?: boolean;
+  format: "questions_docx" | "marking_docx" | "tts_txt" | "tts_md" | "print_html" | "master_json";
+  selectedThemeOverride?: string;
+}): Promise<{ blob: Blob; fileName: string }> {
+  const res = await fetch(
+    `/api/notes-jobs/${encodeURIComponent(params.jobId)}/units/${encodeURIComponent(params.unitId)}/export-format`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    }
+  );
+  if (!res.ok) {
+    const err = await parseApiJson(res);
+    throw new Error(err?.error || "Zero-token export failed.");
+  }
+  const cd = res.headers.get("Content-Disposition") || "";
+  const match = cd.match(/filename="([^"]+)"/i);
+  const blob = await res.blob();
+  return { blob, fileName: match?.[1] || `export-${params.format}` };
+}
+
+export async function generateSecondaryResourceApi(params: {
+  jobId: string;
+  unitId: string;
+  userId: string;
+  isSuperAdmin?: boolean;
+  kind: "question_bank" | "exam_pack" | "lesson_plans" | "records_of_work";
+  selectedSectionCodes?: string[];
+  questionCount?: number;
+  difficultyFocus?: string;
+  examType?: ExamType;
+  totalMarks?: number;
+  duration?: string;
+  paperFormat?: ExamPaperFormat;
+  term?: string;
+  startingWeek?: number;
+  lessonsPerWeek?: number;
+  queueAsBatch?: boolean;
+}): Promise<{
+  job: NotesGenerationJob;
+  unit: NotesGenerationUnitResult;
+  queuedBatch?: BatchQueueRecord;
+  cachedTokensSaved?: number;
+}> {
+  const res = await fetch(
+    `/api/notes-jobs/${encodeURIComponent(params.jobId)}/units/${encodeURIComponent(params.unitId)}/secondary/generate`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    }
+  );
+  const data = await parseApiJson(res);
+  if (!res.ok) throw new Error(data?.error || "Failed to generate secondary curriculum resource.");
+  return data;
+}
+
+export async function exportSecondaryResourceApi(params: {
+  jobId: string;
+  unitId: string;
+  userId: string;
+  isSuperAdmin?: boolean;
+  exportKind:
+    | "student_exam_docx"
+    | "teacher_marking_docx"
+    | "qa_questions_docx"
+    | "qa_answers_docx"
+    | "lesson_plans_docx"
+    | "records_work_docx"
+    | "records_work_csv"
+    | "records_work_xlsx";
+  examId?: string;
+}): Promise<{ blob: Blob; fileName: string }> {
+  const res = await fetch(
+    `/api/notes-jobs/${encodeURIComponent(params.jobId)}/units/${encodeURIComponent(params.unitId)}/secondary/export`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+    }
+  );
+  if (!res.ok) {
+    const err = await parseApiJson(res);
+    throw new Error(err?.error || "Failed to export secondary resource.");
+  }
+  const cd = res.headers.get("Content-Disposition") || "";
+  const match = cd.match(/filename="([^"]+)"/i);
+  const blob = await res.blob();
+  return { blob, fileName: match?.[1] || `${params.exportKind}.docx` };
+}
+
+export async function listBatchQueueApi(userId: string, isSuperAdmin = false): Promise<BatchQueueRecord[]> {
+  const res = await fetch(
+    `/api/notes/batches?userId=${encodeURIComponent(userId)}&all=${isSuperAdmin ? "true" : "false"}`
+  );
+  if (!res.ok) return [];
+  const data = await parseApiJson(res);
+  return Array.isArray(data?.batches) ? data.batches : [];
+}
+
+export async function refreshBatchStatusApi(batchId: string): Promise<BatchQueueRecord | null> {
+  const res = await fetch(`/api/notes/batches/${encodeURIComponent(batchId)}/refresh`, {
+    method: "POST",
+  });
+  if (!res.ok) return null;
+  const data = await parseApiJson(res);
+  return data?.batch || null;
+}
+
+export async function resumeNotesJobApi(
+  jobId: string,
+  userId: string,
+  isSuperAdmin = false
+): Promise<NotesGenerationJob> {
+  const res = await fetch(`/api/notes-jobs/${encodeURIComponent(jobId)}/resume`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ userId, isSuperAdmin }),
+  });
+  const data = await parseApiJson(res);
+  if (!res.ok) {
+    const err = new Error(data?.error || "Failed to resume curriculum batch job.") as Error & { status?: number };
+    err.status = res.status;
+    throw err;
+  }
+  if (!data?.job?.id) {
+    throw new Error("Server returned an incomplete resumed job record.");
+  }
+  return data.job as NotesGenerationJob;
+}
+
+export async function restoreNotesJobApi(params: {
+  userId: string;
+  isSuperAdmin?: boolean;
+  job: NotesGenerationJob;
+}): Promise<{ job: NotesGenerationJob; sessionMissing: boolean; resumed: boolean }> {
+  const res = await fetch("/api/notes-jobs/restore", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(params),
+  });
+  const data = await parseApiJson(res);
+  if (!res.ok || !data?.job?.id) {
+    throw new Error(data?.error || "Failed to restore saved batch job.");
+  }
+  return {
+    job: data.job as NotesGenerationJob,
+    sessionMissing: Boolean(data?.sessionMissing),
+    resumed: Boolean(data?.resumed),
+  };
 }
 
 export async function cancelNotesJobApi(

@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 480" width="800" height="480">
+  <style>text, tspan { font-family: DejaVu Sans, Arial, Helvetica, sans-serif"DejaVu Sans", Arial, Helvetica, sans-serif; }</style>
+  <defs>
+    <marker id="arr-eq" markerWidth="8" markerHeight="8" refX="6" refY="3.5" orient="auto"><polygon points="0 0, 7 3.5, 0 7" fill="#0F172A"/></marker>
+  </defs>
+  <rect x="0" y="0" width="800" height="480" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="2" rx="14" />
+  <rect x="0" y="0" width="800" height="72" fill="#0F4C5C" rx="14" />
+  <rect x="0" y="54" width="800" height="18" fill="#0F4C5C" />
+  <rect x="0" y="72" width="800" height="5" fill="#F59E0B" />
+  <text x="400" y="34" font-size="18" font-weight="bold" fill="#FFFFFF" text-anchor="middle">Effect of an Increase in Demand on Market Equilibrium</text>
+  <text x="400" y="58" font-size="12" fill="#E2E8F0" text-anchor="middle">Price (KSh) vs. Quantity Demanded &amp; Supplied</text>
+  <line x1="120" y1="100" x2="120" y2="410" stroke="#1E293B" stroke-width="2.5" />
+  <line x1="120" y1="410" x2="680" y2="410" stroke="#1E293B" stroke-width="2.5" />
+  <text x="64" y="255" font-size="13" font-weight="bold" fill="#1E293B" text-anchor="middle" transform="rotate(-90 64 255)">Price (KSh)</text>
+  <text x="400" y="458" font-size="13" font-weight="bold" fill="#1E293B" text-anchor="middle">Quantity</text>
+  <text x="110" y="426" font-size="12" fill="#475569" text-anchor="end">0</text>
+  <line x1="190" y1="125" x2="540" y2="380" stroke="#0F4C5C" stroke-width="3.2" />
+  <text x="550" y="384" font-size="14" font-weight="bold" fill="#0F4C5C">D<tspan dy="3.5" font-size="72%">1</tspan><tspan dy="-3.5" font-size="100%">&#8203;</tspan></text>
+  <line x1="190" y1="380" x2="540" y2="125" stroke="#F59E0B" stroke-width="3.2" />
+  <text x="550" y="130" font-size="14" font-weight="bold" fill="#0F766E">S<tspan dy="3.5" font-size="72%">1</tspan><tspan dy="-3.5" font-size="100%">&#8203;</tspan></text>
+  <circle cx="365" cy="252" r="5.5" fill="#0F172A" />
+  <line x1="120" y1="252" x2="365" y2="252" stroke="#64748B" stroke-width="1.5" stroke-dasharray="5,4" />
+  <line x1="365" y1="252" x2="365" y2="410" stroke="#64748B" stroke-width="1.5" stroke-dasharray="5,4" />
+  <text x="108" y="256" font-size="13" font-weight="bold" fill="#0F172A" text-anchor="end">P*</text>
+  <text x="365" y="432" font-size="13" font-weight="bold" fill="#0F172A" text-anchor="middle">Q*</text>
+  <text x="378" y="246" font-size="12" font-weight="bold" fill="#0F172A">E<tspan dy="3.5" font-size="72%">1</tspan><tspan dy="-3.5" font-size="100%">&#8203;</tspan></text>
+  
+      <line x1="270" y1="120" x2="625" y2="375" stroke="#DC2626" stroke-width="3" />
+      <text x="635" y="380" font-size="14" font-weight="bold" fill="#DC2626">D<tspan dy="3.5" font-size="72%">2</tspan><tspan dy="-3.5" font-size="100%">&#8203;</tspan></text>
+      <path d="M 300 205 L 365 205" stroke="#DC2626" stroke-width="2.5" marker-end="url(#arr-eq)" />
+      <circle cx="430" cy="235" r="5" fill="#DC2626" />
+      <line x1="120" y1="235" x2="430" y2="235" stroke="#DC2626" stroke-width="1.5" stroke-dasharray="5,4" />
+      <line x1="430" y1="235" x2="430" y2="410" stroke="#DC2626" stroke-width="1.5" stroke-dasharray="5,4" />
+      <text x="108" y="239" font-size="13" font-weight="bold" fill="#DC2626" text-anchor="end">P<tspan dy="3.5" font-size="72%">2</tspan><tspan dy="-3.5" font-size="100%">&#8203;</tspan></text>
+      <text x="430" y="432" font-size="13" font-weight="bold" fill="#DC2626" text-anchor="middle">Q<tspan dy="3.5" font-size="72%">2</tspan><tspan dy="-3.5" font-size="100%">&#8203;</tspan></text>
+      <text x="444" y="230" font-size="12" font-weight="bold" fill="#DC2626">E<tspan dy="3.5" font-size="72%">2</tspan><tspan dy="-3.5" font-size="100%">&#8203;</tspan> (New Equilibrium)</text>
+      
+</svg>

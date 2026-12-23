@@ -26,8 +26,13 @@ import {
   Wand2,
   X,
 } from "lucide-react";
-import { GoogleAuthProvider, signInWithPopup } from "firebase/auth";
-import { auth } from "../lib/firebase";
+import { GoogleAuthProvider } from "firebase/auth";
+import {
+  clearGscToken,
+  getGscToken,
+  setGscToken,
+  signInWithGooglePopupSafe,
+} from "../lib/firebase";
 import { formatWpSiteOptionLabel } from "../lib/editorialConfig";
 import {
   normalizeUrlForJoin,
@@ -58,7 +63,7 @@ import {
   WPSite,
 } from "../types";
 
-const GSC_TOKEN_SESSION_KEY = "eduauto_gsc_token_session";
+
 
 interface SearchRankRefreshProps {
   sites: WPSite[];
@@ -105,14 +110,8 @@ export default function SearchRankRefresh({
   const [periodDays, setPeriodDays] = useState<28 | 90>(28);
   const [subView, setSubView] = useState<RefreshSubView>("opportunities");
 
-  // GSC Auth + Cached Data
-  const [gscAccessToken, setGscAccessToken] = useState<string>(() => {
-    try {
-      return sessionStorage.getItem(GSC_TOKEN_SESSION_KEY) || "";
-    } catch {
-      return "";
-    }
-  });
+  // GSC Auth + Cached Data (token stays in memory only, never persisted to storage/Firestore)
+  const [gscAccessToken, setGscAccessToken] = useState<string>(() => getGscToken());
   const [gscCacheDoc, setGscCacheDoc] = useState<GscPageQueryCacheDoc | null>(null);
   const [wpItems, setWpItems] = useState<SyncedWpContentItem[]>([]);
   const [wpSyncedAt, setWpSyncedAt] = useState<number | null>(null);
@@ -365,9 +364,7 @@ export default function SearchRankRefresh({
       if (!res.ok) {
         if (res.status === 401 || res.status === 403) {
           setGscAccessToken("");
-          try {
-            sessionStorage.removeItem(GSC_TOKEN_SESSION_KEY);
-          } catch {}
+          clearGscToken();
         }
         throw new Error(data?.error || `GSC sync failed (HTTP ${res.status})`);
       }
@@ -394,22 +391,21 @@ export default function SearchRankRefresh({
   };
 
   const handleConnectGsc = async () => {
+    if (isConnectingGsc) return;
     setIsConnectingGsc(true);
     setBannerError("");
     try {
       const provider = new GoogleAuthProvider();
       provider.addScope("https://www.googleapis.com/auth/webmasters.readonly");
       provider.setCustomParameters({ prompt: "consent" });
-      const result = await signInWithPopup(auth, provider);
+      const result = await signInWithGooglePopupSafe(provider);
       const credential = GoogleAuthProvider.credentialFromResult(result);
       const token = credential?.accessToken;
       if (!token) {
         throw new Error("Google did not return a Search Console OAuth access token.");
       }
       setGscAccessToken(token);
-      try {
-        sessionStorage.setItem(GSC_TOKEN_SESSION_KEY, token);
-      } catch {}
+      setGscToken(token);
       await handleSyncGsc(true, token);
     } catch (err: any) {
       setBannerError(err?.message || "Failed connecting Google Search Console.");
@@ -1313,6 +1309,7 @@ export default function SearchRankRefresh({
                             setSelectedIds(new Set());
                           }
                         }}
+                        className="w-4 h-4 rounded accent-primary cursor-pointer"
                       />
                     </th>
                     <th className="p-3">Page / Top Query</th>
@@ -1340,6 +1337,8 @@ export default function SearchRankRefresh({
                               type="checkbox"
                               checked={isChecked}
                               onChange={() => toggleSelect(op.id)}
+                              onClick={(e) => e.stopPropagation()}
+                              className="w-4 h-4 rounded accent-primary cursor-pointer"
                             />
                           </td>
                           <td className="p-3 align-top max-w-md">

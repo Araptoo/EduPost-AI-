@@ -1,7 +1,16 @@
 import express from "express";
 console.log("SERVER BOOTING...");
+import crypto from "crypto";
+import fs from "fs";
 import http from "http";
 import path from "path";
+
+process.on("unhandledRejection", (reason: any) => {
+  console.error("[Server] Unhandled promise rejection (caught to prevent worker crash):", reason?.stack || reason?.message || reason);
+});
+process.on("uncaughtException", (err: any) => {
+  console.error("[Server] Uncaught exception:", err?.stack || err?.message || err);
+});
 
 import { GoogleGenAI, ThinkingLevel } from "@google/genai";
 import {
@@ -21,6 +30,7 @@ import {
   updatePinPolicy,
   verifyUserPin,
 } from "./server/securityPin";
+import JSZip from "jszip";
 import multer from "multer";
 import {
   cancelBackgroundBulkJob,
@@ -31,26 +41,69 @@ import {
   resumePendingBackgroundJobs,
 } from "./server/bulkWorker";
 import {
-  extractDocumentSession,
+  deleteStoredSession,
+  extractMultiDocumentSession,
+  extractTextSession,
   listStoredSessions,
   resolveSafeMediaPath,
   updateSessionUnitsConfig,
 } from "./server/notesExtractor";
+import { resolveExportTheme } from "./src/lib/designThemes";
 import {
+  approveDryRunDiagramsApi,
   cancelNotesGenerationJob,
+  createBulkNotesGenerationJobs,
   createNotesGenerationJob,
   deleteNotesGenerationJob,
+  editUnitSectionInPlaceApi,
+  ensureUnitMasterDoc,
+  getNotesUnitForAction,
   listNotesGenerationJobs,
   markNotesUnitsSynced,
   publishNotesJobSeriesToWp,
+  restoreNotesJobFromClient,
+  restoreUnitMasterDocVersionApi,
   resumePendingNotesJobs,
+  resumeSingleNotesJob,
+  retryFailedUnitSectionsApi,
+  runUnitPreflightLintAndRepairApi,
+  saveUnitSecondaryResourcesApi,
 } from "./server/notesJobWorker";
+import {
+  listLibraryEntriesForUi,
+  renderMasterDocToHtml,
+  renderPrintableStudyGuideHtml,
+  renderTtsNarrationScript,
+} from "./server/masterDocEngine";
+import {
+  buildMasterDocCompactDigest,
+  buildRecordsOfWorkFromMasterDoc,
+  exportLessonPlansDocxBuffer,
+  exportQuestionBankDocxBuffer,
+  exportRecordsOfWorkCsv,
+  exportRecordsOfWorkDocxBuffer,
+  exportRecordsOfWorkXlsxBuffer,
+  exportStudentExamDocxBuffer,
+  exportTeacherMarkingSchemeDocxBuffer,
+  generateCbcLessonPlans,
+  generateExamPackJson,
+  generateTopicalQuestionBank,
+  queueSecondaryBatchJob,
+  readBatchQueueRecords,
+  refreshBatchQueueStatus,
+} from "./server/secondaryResourcesEngine";
 import {
   ensureWpSeriesParentPage,
   resolveWpFlatTerms,
   resolveWpHierarchyChain,
 } from "./server/wpPublishHelper";
 import {
+  generateFullBookDocxBuffer,
+  generateNotesDocxBuffer,
+  polishCompletedBookDocxBuffer,
+} from "./server/docxArchiver";
+import {
+  buildCleanExportFilename,
   normalizeDestinationConfig,
   resolveWpEndpointsForDestination,
   slugifyCurriculumText,
@@ -171,6 +224,286 @@ async function startServer() {
     } catch (error: any) {
       console.error("Drive API Error:", error);
       res.status(500).json({ error: error.message || "Failed to upload to Google Drive" });
+    }
+  });
+
+  app.post("/api/notes/download-docx", async (req, res) => {
+    try {
+      const { unit, hierarchy, siteName, mode, outputPackaging, selectedThemeOverride, designTheme } = req.body || {};
+      if (!unit) {
+        return res.status(400).json({ error: "Missing unit data" });
+      }
+      const safeHierarchy = hierarchy || {
+        resourceType: "Study Notes",
+        schoolLevel: "Senior School (Grade 10-12)",
+        grade: "Grade 11",
+        subject: "Curriculum Notes",
+      };
+      const requestedOverride = selectedThemeOverride ?? designTheme ?? "auto";
+      const exportTheme = resolveExportTheme(requestedOverride, safeHierarchy.grade, safeHierarchy.subject);
+      const docxBuffer = await generateNotesDocxBuffer({
+        unit,
+        hierarchy: safeHierarchy,
+        siteName: siteName || "Teacher.co.ke",
+        selectedThemeOverride: exportTheme.selectedThemeOverride,
+        designTheme: exportTheme.resolvedThemeId,
+        mode: mode === "rewrite" ? "rewrite" : "preserve",
+        outputPackaging:
+          outputPackaging === "merge" || outputPackaging === "split" ? outputPackaging : "single",
+      });
+
+      const fileName = buildCleanExportFilename({
+        grade: safeHierarchy.grade || "Grade 11",
+        subject: safeHierarchy.subject || "Notes",
+        slug: unit.slug,
+        title: unit.title,
+        ext: "docx",
+      });
+
+      res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+      res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+      res.setHeader("X-EduAuto-Theme", exportTheme.resolvedThemeId);
+      res.setHeader("X-EduAuto-Secondary", exportTheme.secondaryHex);
+      res.send(docxBuffer);
+    } catch (err: any) {
+      console.error("Error generating .docx download:", err);
+      res.status(500).json({ error: err?.message || "Failed to generate .docx document" });
+    }
+  });
+
+  app.post("/api/notes/download-zip", async (req, res) => {
+    try {
+      const { jobId, userId, isSuperAdmin, unitIds, siteName, mode, outputPackaging, selectedThemeOverride, designTheme } = req.body || {};
+      if (!jobId || !userId) {
+        return res.status(400).json({ error: "Missing jobId or userId." });
+      }
+      const allJobs = listNotesGenerationJobs(String(userId), Boolean(isSuperAdmin));
+      const job = allJobs.find((j) => j.id === jobId);
+      if (!job) {
+        return res.status(404).json({ error: "Notes job not found." });
+      }
+      const allowedIds =
+        Array.isArray(unitIds) && unitIds.length > 0 ? new Set(unitIds.map(String)) : null;
+      const doneUnits = (job.results || []).filter(
+        (u) => u.status === "done" && u.contentHtml && (!allowedIds || allowedIds.has(u.unitId))
+      );
+      if (doneUnits.length === 0) {
+        return res.status(400).json({ error: "No completed documents available to package into ZIP." });
+      }
+
+      const safeHierarchy = job.hierarchy || {
+        resourceType: "Study Notes",
+        schoolLevel: "Senior School (Grade 10-12)",
+        grade: job.level || "Grade 11",
+        subject: job.subject || "Curriculum Notes",
+      };
+      const exportTheme = resolveExportTheme(
+        selectedThemeOverride ?? designTheme ?? "auto",
+        safeHierarchy.grade,
+        safeHierarchy.subject
+      );
+
+      const zip = new JSZip();
+      for (let i = 0; i < doneUnits.length; i++) {
+        const u = doneUnits[i];
+        const buf = await generateNotesDocxBuffer({
+          unit: u,
+          hierarchy: safeHierarchy,
+          siteName: siteName || job.siteName || "Teacher.co.ke",
+          selectedThemeOverride: exportTheme.selectedThemeOverride,
+          designTheme: exportTheme.resolvedThemeId,
+          mode: mode === "rewrite" || job.originalityMode === "rewrite" ? "rewrite" : "preserve",
+          outputPackaging: outputPackaging || job.outputPackaging || "split",
+        });
+        const prefix = String(i + 1).padStart(2, "0");
+        const entryCore = buildCleanExportFilename({
+          grade: safeHierarchy.grade,
+          subject: safeHierarchy.subject,
+          slug: u.slug,
+          title: u.title,
+          ext: "docx",
+        });
+        const entryName = `${prefix}-${entryCore}`;
+        zip.file(entryName, buf);
+      }
+
+      const zipBuffer = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+      const zipName = buildCleanExportFilename({
+        grade: safeHierarchy.grade,
+        subject: safeHierarchy.subject,
+        slug: "study-pack",
+        ext: "zip",
+      });
+
+      res.setHeader("Content-Type", "application/zip");
+      res.setHeader("Content-Disposition", `attachment; filename="${zipName}"`);
+      res.send(zipBuffer);
+    } catch (err: any) {
+      console.error("Error generating ZIP download:", err);
+      res.status(500).json({ error: err?.message || "Failed to package documents into ZIP" });
+    }
+  });
+
+  app.post("/api/notes/download-book-docx", async (req, res) => {
+    try {
+      const { jobId, userId, isSuperAdmin, unitIds, siteName, mode, selectedThemeOverride, designTheme } = req.body || {};
+      if (!jobId || !userId) {
+        return res.status(400).json({ error: "Missing jobId or userId." });
+      }
+      const allJobs = listNotesGenerationJobs(String(userId), Boolean(isSuperAdmin));
+      const job = allJobs.find((j) => j.id === jobId);
+      if (!job) {
+        return res.status(404).json({ error: "Notes job not found." });
+      }
+      const allowedIds =
+        Array.isArray(unitIds) && unitIds.length > 0 ? new Set(unitIds.map(String)) : null;
+      const doneUnits = (job.results || []).filter(
+        (u) => u.status === "done" && u.contentHtml && (!allowedIds || allowedIds.has(u.unitId))
+      );
+      if (doneUnits.length === 0) {
+        return res.status(400).json({ error: "No completed lessons available to assemble complete Book .docx." });
+      }
+
+      const safeHierarchy = job.hierarchy || {
+        resourceType: "Study Notes",
+        schoolLevel: "Senior School (Grade 10-12)",
+        grade: job.level || "Grade 11",
+        subject: job.subject || "Curriculum Notes",
+      };
+      const exportTheme = resolveExportTheme(
+        selectedThemeOverride ?? designTheme ?? job.designTheme ?? "auto",
+        safeHierarchy.grade,
+        safeHierarchy.subject
+      );
+
+      const bookBuffer = await generateFullBookDocxBuffer({
+        job,
+        units: doneUnits,
+        siteName: siteName || job.siteName || "Teacher.co.ke",
+        selectedThemeOverride: exportTheme.selectedThemeOverride,
+        designTheme: exportTheme.resolvedThemeId,
+        mode: mode === "rewrite" || job.originalityMode === "rewrite" ? "rewrite" : "preserve",
+      });
+
+      const fileName = buildCleanExportFilename({
+        grade: safeHierarchy.grade,
+        subject: safeHierarchy.subject,
+        slug: "complete-study-book",
+        ext: "docx",
+      });
+
+      res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+      res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+      res.setHeader("X-EduAuto-Theme", exportTheme.resolvedThemeId);
+      res.send(bookBuffer);
+    } catch (err: any) {
+      console.error("Error generating full-book .docx download:", err);
+      res.status(500).json({ error: err?.message || "Failed to assemble complete Book .docx" });
+    }
+  });
+
+  app.post("/api/notes/qa-polish-docx", async (req, res) => {
+    try {
+      const { jobId, userId, isSuperAdmin, unitIds, siteName, mode, selectedThemeOverride, designTheme } = req.body || {};
+      if (!jobId || !userId) {
+        return res.status(400).json({ error: "Missing jobId or userId." });
+      }
+      const allJobs = listNotesGenerationJobs(String(userId), Boolean(isSuperAdmin));
+      const job = allJobs.find((j) => j.id === jobId);
+      if (!job) {
+        return res.status(404).json({ error: "Notes job not found." });
+      }
+      const allowedIds =
+        Array.isArray(unitIds) && unitIds.length > 0 ? new Set(unitIds.map(String)) : null;
+      const doneUnits = (job.results || []).filter(
+        (u) => u.status === "done" && u.contentHtml && (!allowedIds || allowedIds.has(u.unitId))
+      );
+      if (doneUnits.length === 0) {
+        return res.status(400).json({ error: "No completed lessons available to QA polish." });
+      }
+
+      const safeHierarchy = job.hierarchy || {
+        resourceType: "Study Notes",
+        schoolLevel: "Senior School (Grade 10-12)",
+        grade: job.level || "Grade 11",
+        subject: job.subject || "Curriculum Notes",
+      };
+      const exportTheme = resolveExportTheme(
+        selectedThemeOverride ?? designTheme ?? job.designTheme ?? "auto",
+        safeHierarchy.grade,
+        safeHierarchy.subject
+      );
+
+      const { buffer, qaStats } = await polishCompletedBookDocxBuffer({
+        job,
+        units: doneUnits,
+        siteName: siteName || job.siteName || "Teacher.co.ke",
+        selectedThemeOverride: exportTheme.selectedThemeOverride,
+        designTheme: exportTheme.resolvedThemeId,
+        mode: mode === "rewrite" || job.originalityMode === "rewrite" ? "rewrite" : "preserve",
+      });
+
+      const fileName = buildCleanExportFilename({
+        grade: safeHierarchy.grade,
+        subject: safeHierarchy.subject,
+        slug: "complete-study-book-qa-polished",
+        ext: "docx",
+      });
+
+      res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+      res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+      res.setHeader("X-EduAuto-Theme", exportTheme.resolvedThemeId);
+      res.setHeader("X-QA-Polish-Stats", JSON.stringify(qaStats));
+      res.setHeader("Access-Control-Expose-Headers", "X-QA-Polish-Stats, Content-Disposition, X-EduAuto-Theme");
+      res.send(buffer);
+    } catch (err: any) {
+      console.error("Error running final KICD QA polish on Book .docx:", err);
+      res.status(500).json({ error: err?.message || "Failed to polish Book .docx" });
+    }
+  });
+
+  app.post("/api/drive/upload-buffer", async (req, res) => {
+    const { token, fileName, mimeType, base64Data } = req.body;
+    if (!token || !base64Data) {
+      return res.status(400).json({ error: "Missing token or file data" });
+    }
+
+    try {
+      const fileMetadata = {
+        name: fileName || `eduauto-document-${Date.now()}.docx`,
+        mimeType: mimeType || "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      };
+      const boundary = `eduauto_boundary_${Date.now().toString(36)}`;
+      const multipartBody = Buffer.concat([
+        Buffer.from(
+          `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(fileMetadata)}\r\n--${boundary}\r\nContent-Type: ${fileMetadata.mimeType}\r\nContent-Transfer-Encoding: base64\r\n\r\n`,
+          "utf8"
+        ),
+        Buffer.from(base64Data, "utf8"),
+        Buffer.from(`\r\n--${boundary}--\r\n`, "utf8"),
+      ]);
+
+      const driveRes = await fetch(
+        "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink",
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": `multipart/related; boundary=${boundary}`,
+          },
+          body: multipartBody,
+        }
+      );
+
+      const driveData: any = await driveRes.json().catch(() => ({}));
+      if (!driveRes.ok || !driveData?.id) {
+        throw new Error(driveData?.error?.message || `Failed to upload file to Google Drive (HTTP ${driveRes.status})`);
+      }
+
+      res.json({ success: true, fileId: driveData.id, webViewLink: driveData.webViewLink });
+    } catch (error: any) {
+      console.error("Drive Buffer Upload Error:", error);
+      res.status(500).json({ error: error.message || "Failed to upload file to Google Drive" });
     }
   });
 
@@ -395,7 +728,14 @@ async function startServer() {
             buffer = fsMod.readFileSync(localDiskPath);
             fileName = localFileName;
             const ext = path.extname(localFileName).toLowerCase();
-            mimeType = ext === ".png" ? "image/png" : ext === ".jpg" || ext === ".jpeg" ? "image/jpeg" : "image/webp";
+            mimeType =
+              ext === ".png"
+                ? "image/png"
+                : ext === ".svg"
+                ? "image/svg+xml"
+                : ext === ".jpg" || ext === ".jpeg"
+                ? "image/jpeg"
+                : "image/webp";
           } else if (imageUrl.startsWith("data:")) {
             const matches = imageUrl.match(/^data:([^;]+);base64,(.+)$/);
             if (!matches) throw new Error("Invalid data URL");
@@ -2172,25 +2512,142 @@ self.addEventListener("sync", (event) => {
   // ===============================================================
   // Curriculum Notes-to-Posts Pipeline Endpoints (PDF, DOCX, XLSX, PPTX)
   // ===============================================================
+  const extractTmpDir = path.resolve(process.cwd(), "data", "upload-chunks", "extract-tmp");
+  const ensureExtractTmpDir = () => {
+    if (!fs.existsSync(extractTmpDir)) {
+      fs.mkdirSync(extractTmpDir, { recursive: true });
+    }
+  };
+
   const notesUpload = multer({
-    storage: multer.memoryStorage(),
-    limits: { fileSize: 60 * 1024 * 1024 },
+    storage: multer.diskStorage({
+      destination: (_req, _file, cb) => {
+        try {
+          ensureExtractTmpDir();
+          cb(null, extractTmpDir);
+        } catch (dirErr: any) {
+          cb(dirErr, extractTmpDir);
+        }
+      },
+      filename: (_req, file, cb) => {
+        const ext = path.extname(file.originalname || "").replace(/[^a-zA-Z0-9.]/g, "").slice(0, 10) || ".bin";
+        cb(null, `ex_${Date.now()}_${crypto.randomBytes(5).toString("hex")}${ext}`);
+      },
+    }),
+    limits: { fileSize: 100 * 1024 * 1024 },
   });
 
-  app.post("/api/notes/extract", notesUpload.single("file"), async (req: any, res) => {
+  const extractMultiUpload = notesUpload.fields([
+    { name: "file", maxCount: 1 },
+    { name: "files", maxCount: 20 },
+    { name: "blueprintFiles", maxCount: 10 },
+    { name: "referenceFiles", maxCount: 20 },
+  ]);
+
+  const runExtractUpload = (req: any, res: any): Promise<void> =>
+    new Promise((resolve, reject) => {
+      extractMultiUpload(req, res, (err: any) => {
+        if (err) return reject(err);
+        resolve();
+      });
+    });
+
+  const safeRemoveTempFiles = (files: Express.Multer.File[]) => {
+    for (const f of files) {
+      if (f?.path) {
+        try {
+          if (fs.existsSync(f.path)) fs.unlinkSync(f.path);
+        } catch {
+          // ignore cleanup failure
+        }
+      }
+    }
+  };
+
+  app.post("/api/notes/extract", async (req: any, res) => {
+    let allTempFiles: Express.Multer.File[] = [];
     try {
-      const file = req.file;
+      try {
+        await runExtractUpload(req, res);
+      } catch (uploadErr: any) {
+        if (uploadErr?.code === "LIMIT_FILE_SIZE") {
+          return res.status(413).json({
+            error: "Uploaded file exceeds the 100 MB limit. Compress the PDF or split it into smaller parts.",
+          });
+        }
+        return res.status(400).json({
+          error: uploadErr?.message || "Failed to receive uploaded file(s). Please retry.",
+        });
+      }
+
       const userId = typeof req.body?.userId === "string" ? req.body.userId.trim() : "";
+      const uploadedFiles: Express.Multer.File[] = [
+        ...(Array.isArray(req.files?.files) ? req.files.files : []),
+        ...(Array.isArray(req.files?.file) ? req.files.file : []),
+      ];
+      const bpFiles: Express.Multer.File[] = Array.isArray(req.files?.blueprintFiles)
+        ? req.files.blueprintFiles
+        : [];
+      const refFiles: Express.Multer.File[] = Array.isArray(req.files?.referenceFiles)
+        ? req.files.referenceFiles
+        : [];
+      allTempFiles = [...uploadedFiles, ...bpFiles, ...refFiles];
+
       if (!userId) {
         return res.status(400).json({ error: "Missing userId." });
       }
-      if (!file || !file.buffer) {
-        return res.status(400).json({ error: "No curriculum file uploaded." });
+      if (allTempFiles.length === 0) {
+        return res.status(400).json({ error: "No curriculum file(s) uploaded." });
       }
-      const session = await extractDocumentSession({
+
+      const readUploadedBuffer = (f: Express.Multer.File): Buffer => {
+        if (f.buffer && f.buffer.length > 0) return f.buffer;
+        if (f.path && fs.existsSync(f.path)) return fs.readFileSync(f.path);
+        throw new Error(`Uploaded file "${f.originalname || "file"}" could not be read from temporary storage.`);
+      };
+
+      const rawInputMode = typeof req.body?.inputMode === "string" ? req.body.inputMode.trim() : "";
+      const inputMode =
+        rawInputMode === "KICD_CURRICULUM_DESIGN" ||
+        rawInputMode === "SAMPLE_EXISTING_NOTES" ||
+        rawInputMode === "HYBRID_DUAL_INPUT"
+          ? rawInputMode
+          : undefined;
+
+      const totalCount = uploadedFiles.length + bpFiles.length + refFiles.length;
+      const outputPackaging: "single" | "merge" | "split" =
+        req.body?.outputPackaging === "merge"
+          ? "merge"
+          : req.body?.outputPackaging === "split"
+          ? "split"
+          : totalCount > 1 && inputMode !== "HYBRID_DUAL_INPUT"
+          ? "merge"
+          : "single";
+
+      let parsedKicd: any = undefined;
+      if (typeof req.body?.kicdReference === "string" && req.body.kicdReference.trim()) {
+        try {
+          parsedKicd = JSON.parse(req.body.kicdReference);
+        } catch {
+          parsedKicd = undefined;
+        }
+      }
+
+      const session = await extractMultiDocumentSession({
         userId,
-        fileName: file.originalname || "curriculum-notes.pdf",
-        fileBuffer: file.buffer,
+        files: uploadedFiles.map((f) => ({
+          fileName: f.originalname || "curriculum-notes.pdf",
+          fileBuffer: readUploadedBuffer(f),
+        })),
+        blueprintFiles: bpFiles.map((f) => ({
+          fileName: f.originalname || "kicd-curriculum-design.pdf",
+          fileBuffer: readUploadedBuffer(f),
+        })),
+        referenceFiles: refFiles.map((f) => ({
+          fileName: f.originalname || "sample-notes.pdf",
+          fileBuffer: readUploadedBuffer(f),
+        })),
+        inputMode,
         levelOverride: typeof req.body?.level === "string" ? req.body.level : undefined,
         subjectOverride: typeof req.body?.subject === "string" ? req.body.subject : undefined,
         resourceTypeOverride: typeof req.body?.resourceType === "string" ? req.body.resourceType : undefined,
@@ -2199,14 +2656,304 @@ self.addEventListener("sync", (event) => {
           req.body?.splitMode === "strands" || req.body?.splitMode === "compact_sections"
             ? req.body.splitMode
             : "sub_strands",
+        outputPackaging,
         autoMergeShortUnits:
           req.body?.autoMergeShortUnits === "true" || req.body?.autoMergeShortUnits === true,
         autoMergeMinWords: req.body?.autoMergeMinWords ? Number(req.body.autoMergeMinWords) : undefined,
+        kicdReference: parsedKicd,
       });
       res.status(201).json({ session });
     } catch (err: any) {
       console.error("[Notes Extract] Error:", err);
       res.status(400).json({ error: err?.message || "Failed to extract document." });
+    } finally {
+      safeRemoveTempFiles(allTempFiles);
+    }
+  });
+
+  app.post("/api/notes/extract-text", async (req, res) => {
+    try {
+      const {
+        userId,
+        title,
+        rawText,
+        level,
+        subject,
+        resourceType,
+        schoolLevel,
+        splitMode,
+        outputPackaging,
+        kicdReference,
+      } = req.body || {};
+      if (!userId || !String(rawText || "").trim()) {
+        return res.status(400).json({ error: "Missing userId or pasted curriculum text." });
+      }
+      const session = await extractTextSession({
+        userId: String(userId).trim(),
+        title: typeof title === "string" ? title : undefined,
+        rawText: String(rawText),
+        levelOverride: typeof level === "string" ? level : undefined,
+        subjectOverride: typeof subject === "string" ? subject : undefined,
+        resourceTypeOverride: typeof resourceType === "string" ? resourceType : undefined,
+        schoolLevelOverride: typeof schoolLevel === "string" ? schoolLevel : undefined,
+        splitMode:
+          splitMode === "strands" || splitMode === "compact_sections" ? splitMode : "sub_strands",
+        outputPackaging:
+          outputPackaging === "merge" || outputPackaging === "split" ? outputPackaging : "single",
+        kicdReference: kicdReference && typeof kicdReference === "object" ? kicdReference : undefined,
+      });
+      res.status(201).json({ session });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Failed to extract pasted text." });
+    }
+  });
+
+  app.post("/api/notes/import-drive-link", async (req, res) => {
+    try {
+      const {
+        userId,
+        driveUrl,
+        level,
+        subject,
+        resourceType,
+        schoolLevel,
+        splitMode,
+        outputPackaging,
+        kicdReference,
+      } = req.body || {};
+      if (!userId || !driveUrl) {
+        return res.status(400).json({ error: "Missing userId or Google Drive link." });
+      }
+      const rawUrl = String(driveUrl).trim();
+      const fileIdMatch =
+        rawUrl.match(/\/file\/d\/([a-zA-Z0-9_-]{10,80})/) ||
+        rawUrl.match(/\/document\/d\/([a-zA-Z0-9_-]{10,80})/) ||
+        rawUrl.match(/\/presentation\/d\/([a-zA-Z0-9_-]{10,80})/) ||
+        rawUrl.match(/\/spreadsheets\/d\/([a-zA-Z0-9_-]{10,80})/) ||
+        rawUrl.match(/[?&]id=([a-zA-Z0-9_-]{10,80})/);
+
+      if (!fileIdMatch?.[1]) {
+        return res.status(400).json({
+          ok: false,
+          restricted: false,
+          error:
+            "Could not find a Google Drive FILE_ID in that link. Supported formats: /file/d/<ID>/, /document/d/<ID>/, or ?id=<ID>.",
+        });
+      }
+
+      const fileId = fileIdMatch[1];
+      const isGoogleDoc = /docs\.google\.com\/document\//i.test(rawUrl);
+      const isGoogleSlide = /docs\.google\.com\/presentation\//i.test(rawUrl);
+      const isGoogleSheet = /docs\.google\.com\/spreadsheets\//i.test(rawUrl);
+
+      // Strictly allowlisted Google export endpoints constructed ONLY from validated fileId
+      const candidateUrls: { url: string; fallbackExt: string }[] = isGoogleDoc
+        ? [
+            { url: `https://docs.google.com/document/d/${fileId}/export?format=txt`, fallbackExt: ".txt" },
+            { url: `https://docs.google.com/document/d/${fileId}/export?format=pdf`, fallbackExt: ".pdf" },
+          ]
+        : isGoogleSlide
+        ? [{ url: `https://docs.google.com/presentation/d/${fileId}/export/pptx`, fallbackExt: ".pptx" }]
+        : isGoogleSheet
+        ? [{ url: `https://docs.google.com/spreadsheets/d/${fileId}/export?format=xlsx`, fallbackExt: ".xlsx" }]
+        : [
+            { url: `https://drive.google.com/uc?export=download&id=${fileId}`, fallbackExt: ".pdf" },
+            { url: `https://docs.google.com/document/d/${fileId}/export?format=txt`, fallbackExt: ".txt" },
+          ];
+
+      for (const candidate of candidateUrls) {
+        try {
+          const resp = await fetch(candidate.url, {
+            redirect: "follow",
+            headers: { "User-Agent": "EduAutoPost/3.0" },
+          });
+          if (!resp.ok) continue;
+
+          const contentType = String(resp.headers.get("content-type") || "").toLowerCase();
+          const disposition = String(resp.headers.get("content-disposition") || "");
+          const arrBuf = await resp.arrayBuffer();
+          const buffer = Buffer.from(arrBuf);
+          if (buffer.length === 0) continue;
+
+          // Detect Google login / permission HTML wall
+          if (contentType.includes("text/html")) {
+            const snippet = buffer.toString("utf8", 0, Math.min(2000, buffer.length)).toLowerCase();
+            if (
+              snippet.includes("accounts.google.com") ||
+              snippet.includes("sign in") ||
+              snippet.includes("request access") ||
+              snippet.includes("you need permission") ||
+              snippet.includes("virus scan warning")
+            ) {
+              continue;
+            }
+            continue;
+          }
+
+          let fileName = `gdrive-${fileId.slice(0, 8)}${candidate.fallbackExt}`;
+          const nameMatch = disposition.match(/filename\*?=(?:UTF-8'')?["']?([^"';]+)["']?/i);
+          if (nameMatch?.[1]) {
+            fileName = decodeURIComponent(nameMatch[1]).replace(/[/\\]/g, "_");
+          } else if (contentType.includes("pdf")) {
+            fileName = `gdrive-${fileId.slice(0, 8)}.pdf`;
+          } else if (contentType.includes("wordprocessingml")) {
+            fileName = `gdrive-${fileId.slice(0, 8)}.docx`;
+          } else if (contentType.includes("presentationml")) {
+            fileName = `gdrive-${fileId.slice(0, 8)}.pptx`;
+          } else if (contentType.includes("spreadsheetml")) {
+            fileName = `gdrive-${fileId.slice(0, 8)}.xlsx`;
+          } else if (contentType.includes("text/plain")) {
+            fileName = `gdrive-${fileId.slice(0, 8)}.txt`;
+          }
+
+          const session = await extractMultiDocumentSession({
+            userId: String(userId).trim(),
+            files: [{ fileName, fileBuffer: buffer }],
+            levelOverride: typeof level === "string" ? level : undefined,
+            subjectOverride: typeof subject === "string" ? subject : undefined,
+            resourceTypeOverride: typeof resourceType === "string" ? resourceType : undefined,
+            schoolLevelOverride: typeof schoolLevel === "string" ? schoolLevel : undefined,
+            splitMode:
+              splitMode === "strands" || splitMode === "compact_sections" ? splitMode : "sub_strands",
+            outputPackaging:
+              outputPackaging === "merge" || outputPackaging === "split" ? outputPackaging : "single",
+            kicdReference: kicdReference && typeof kicdReference === "object" ? kicdReference : undefined,
+          });
+          return res.status(201).json({ ok: true, session, fileId, fetchedVia: candidate.url });
+        } catch {
+          // Try next allowlisted Google export endpoint
+        }
+      }
+
+      return res.status(403).json({
+        ok: false,
+        restricted: true,
+        fileId,
+        error:
+          "Google Drive blocked direct download (the file may be private, restricted, or view-only). Ensure sharing is set to 'Anyone with the link can view', OR paste the extracted text in the fallback box below.",
+      });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || "Failed to import Google Drive link." });
+    }
+  });
+
+  app.post("/api/notes/kicd-lookup", async (req, res) => {
+    try {
+      const { level, grade, subject, url, customGeminiApiKey } = req.body || {};
+      const safeGrade = String(grade || "Grade 11").trim();
+      const safeSubject = String(subject || "Chemistry").trim();
+      const safeLevel = String(level || "Senior School").trim();
+
+      // Strictly allowlist kicd.ac.ke URLs for safety
+      const defaultPortalUrl = "https://kicd.ac.ke/cbc-materials/curriculum-designs/";
+      let portalUrl = defaultPortalUrl;
+      if (typeof url === "string" && url.trim()) {
+        try {
+          const parsed = new URL(url.trim());
+          if (parsed.protocol === "https:" && (parsed.hostname === "kicd.ac.ke" || parsed.hostname.endsWith(".kicd.ac.ke"))) {
+            portalUrl = parsed.toString();
+          }
+        } catch {
+          portalUrl = defaultPortalUrl;
+        }
+      }
+
+      const apiKey = customGeminiApiKey || process.env.GEMINI_API_KEY || process.env.API_KEY;
+      if (!apiKey) {
+        return res.status(500).json({ error: "Gemini API key is missing on the server." });
+      }
+
+      const genAI = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+      });
+
+      const prompt = `Search official KICD Kenyan CBC/CBE Curriculum Designs (prioritizing ${portalUrl} and kicd.ac.ke) for:
+- Level: ${safeLevel}
+- Grade: ${safeGrade}
+- Learning Area / Subject: ${safeSubject}
+
+Return ONLY valid JSON (no markdown fences) with these exact fields:
+{
+  "strand": "Representative official strand name",
+  "subStrand": "Representative official sub-strand name",
+  "learningOutcomes": ["3 to 5 specific learning outcomes from the KICD design"],
+  "keyInquiryQuestions": ["2 to 4 official key inquiry questions"],
+  "learningExperiences": ["3 to 5 suggested learning experiences"]
+}`;
+
+      let response: any;
+      let groundingUsed = false;
+      try {
+        response = await genAI.models.generateContent({
+          model: "gemini-3.5-flash-lite",
+          contents: prompt,
+          config: {
+            tools: [{ googleSearch: {} }],
+          },
+        });
+        groundingUsed = true;
+      } catch {
+        response = await genAI.models.generateContent({
+          model: "gemini-3.1-flash-lite",
+          contents: prompt,
+        });
+      }
+
+      const rawText = String(response?.text || "").trim();
+      const cleaned = rawText
+        .replace(/^```(?:json)?\s*[\r\n]*/i, "")
+        .replace(/[\r\n]*```\s*$/i, "")
+        .trim();
+      let parsed: any = {};
+      try {
+        const first = cleaned.indexOf("{");
+        const last = cleaned.lastIndexOf("}");
+        parsed = first !== -1 && last > first ? JSON.parse(cleaned.slice(first, last + 1)) : {};
+      } catch {
+        parsed = {};
+      }
+
+      const groundingChunks =
+        response?.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+      const sources: { title: string; url: string }[] = Array.isArray(groundingChunks)
+        ? groundingChunks
+            .map((c: any) => ({
+              title: String(c?.web?.title || "KICD Curriculum Design"),
+              url: String(c?.web?.uri || ""),
+            }))
+            .filter((s: { url: string }) => /^https?:\/\//i.test(s.url))
+            .slice(0, 6)
+        : [];
+
+      if (sources.length === 0) {
+        sources.push({ title: "KICD Curriculum Designs Portal", url: portalUrl });
+      }
+
+      res.json({
+        reference: {
+          level: safeLevel,
+          grade: safeGrade,
+          subject: safeSubject,
+          portalUrl,
+          strand: String(parsed?.strand || `${safeGrade} ${safeSubject}`),
+          subStrand: String(parsed?.subStrand || "Core Curriculum Sub-Strands"),
+          learningOutcomes: Array.isArray(parsed?.learningOutcomes)
+            ? parsed.learningOutcomes.map(String).filter(Boolean).slice(0, 8)
+            : [],
+          keyInquiryQuestions: Array.isArray(parsed?.keyInquiryQuestions)
+            ? parsed.keyInquiryQuestions.map(String).filter(Boolean).slice(0, 6)
+            : [],
+          learningExperiences: Array.isArray(parsed?.learningExperiences)
+            ? parsed.learningExperiences.map(String).filter(Boolean).slice(0, 8)
+            : [],
+          sources,
+          groundingUsed,
+          fetchedAt: Date.now(),
+        },
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || "Failed to look up KICD curriculum design." });
     }
   });
 
@@ -2253,6 +3000,20 @@ self.addEventListener("sync", (event) => {
     }
   });
 
+  app.delete("/api/notes/sessions/:sessionId", (req, res) => {
+    try {
+      const { sessionId } = req.params;
+      const userId = typeof req.query.userId === "string" ? req.query.userId : req.body?.userId || "";
+      const includeAll = req.query.all === "true" || Boolean(req.body?.isSuperAdmin);
+      if (!userId) return res.status(400).json({ error: "Missing userId." });
+      const ok = deleteStoredSession(sessionId, userId, includeAll);
+      if (!ok) return res.status(404).json({ error: "Extraction session not found." });
+      res.json({ success: true });
+    } catch (err: any) {
+      res.status(err?.message === "Forbidden" ? 403 : 400).json({ error: err?.message || "Failed to delete session." });
+    }
+  });
+
   app.get("/api/notes-media/:sessionId/:fileName", (req, res) => {
     const { sessionId, fileName } = req.params;
     const safePath = resolveSafeMediaPath(sessionId, fileName);
@@ -2278,6 +3039,7 @@ self.addEventListener("sync", (event) => {
         userId,
         sessionId,
         siteName,
+        siteLogoUrl,
         targetSiteId,
         urlBasePrefix,
         destination,
@@ -2288,13 +3050,26 @@ self.addEventListener("sync", (event) => {
         personaId,
         personaInstructions,
         modelMode,
+        designTheme,
+        visualMode,
+        originalityMode,
+        outputPackaging,
+        generationSettings,
+        kicdReference,
         optimization,
         customGeminiApiKey,
       } = req.body || {};
+      const sanitizedGenSettings = generationSettings
+        ? {
+            ...generationSettings,
+            maxImages: Math.max(1, Math.min(200, Number(generationSettings.maxImages ?? 200) || 200)),
+          }
+        : undefined;
       const job = createNotesGenerationJob({
         userId,
         sessionId,
         siteName,
+        siteLogoUrl: typeof siteLogoUrl === "string" && siteLogoUrl.trim() ? siteLogoUrl.trim() : undefined,
         targetSiteId,
         urlBasePrefix,
         destination,
@@ -2305,12 +3080,567 @@ self.addEventListener("sync", (event) => {
         personaId,
         personaInstructions,
         modelMode,
+        designTheme,
+        visualMode,
+        originalityMode,
+        outputPackaging,
+        generationSettings: sanitizedGenSettings,
+        kicdReference,
         optimization,
         customGeminiApiKey,
       });
       res.status(201).json({ job });
     } catch (err: any) {
       res.status(400).json({ error: err?.message || "Failed to start Notes-to-Posts job." });
+    }
+  });
+
+  app.post("/api/notes-jobs/bulk", (req, res) => {
+    try {
+      const rawItems = Array.isArray(req.body?.items) ? req.body.items : [];
+      if (rawItems.length === 0) {
+        return res.status(400).json({ error: "Provide at least one book session in items[]." });
+      }
+      if (rawItems.length > 20) {
+        return res.status(400).json({ error: "Bulk queue supports up to 20 books per request." });
+      }
+      const sanitizedItems = rawItems.map((item: any) => ({
+        userId: item?.userId,
+        sessionId: item?.sessionId,
+        siteName: item?.siteName,
+        siteLogoUrl: typeof item?.siteLogoUrl === "string" && item.siteLogoUrl.trim() ? item.siteLogoUrl.trim() : undefined,
+        targetSiteId: item?.targetSiteId,
+        urlBasePrefix: item?.urlBasePrefix,
+        destination: item?.destination,
+        hierarchy: item?.hierarchy,
+        publishMode: item?.publishMode,
+        publisherId: item?.publisherId,
+        publisherProfile: item?.publisherProfile,
+        personaId: item?.personaId,
+        personaInstructions: item?.personaInstructions,
+        modelMode: item?.modelMode,
+        designTheme: item?.designTheme,
+        visualMode: item?.visualMode,
+        originalityMode: item?.originalityMode,
+        outputPackaging: item?.outputPackaging,
+        generationSettings: item?.generationSettings
+          ? {
+              ...item.generationSettings,
+              maxImages: Math.max(1, Math.min(200, Number(item.generationSettings.maxImages ?? 200) || 200)),
+            }
+          : undefined,
+        kicdReference: item?.kicdReference,
+        optimization: item?.optimization,
+        customGeminiApiKey: item?.customGeminiApiKey,
+      }));
+      const result = createBulkNotesGenerationJobs(sanitizedItems);
+      res.status(201).json(result);
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Failed to queue bulk Notes-to-Posts books." });
+    }
+  });
+
+  app.post("/api/notes-jobs/:jobId/units/:unitId/regenerate-diagrams", async (req, res) => {
+    try {
+      const { jobId, unitId } = req.params;
+      const { userId, isSuperAdmin, designTheme, maxDiagrams, generationSettings, customGeminiApiKey } = req.body || {};
+      const { regenerateUnitOriginalDiagrams } = await import("./server/notesJobWorker");
+      const clampedMaxDiagrams =
+        typeof maxDiagrams === "number" ? Math.max(0, Math.min(200, maxDiagrams)) : undefined;
+      const sanitizedGenSettings = generationSettings
+        ? {
+            ...generationSettings,
+            maxImages: Math.max(1, Math.min(200, Number(generationSettings.maxImages ?? 200) || 200)),
+          }
+        : undefined;
+      const result = await regenerateUnitOriginalDiagrams({
+        jobId,
+        unitId,
+        userId,
+        isSuperAdmin: Boolean(isSuperAdmin),
+        designTheme,
+        maxDiagrams: clampedMaxDiagrams,
+        generationSettings: sanitizedGenSettings,
+        customGeminiApiKey,
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(err?.message === "Forbidden" ? 403 : 400).json({
+        error: err?.message || "Failed to generate original diagrams for this unit.",
+      });
+    }
+  });
+
+  app.get("/api/notes/diagram-library", (req, res) => {
+    try {
+      const subject = typeof req.query.subject === "string" ? req.query.subject : undefined;
+      res.json({ entries: listLibraryEntriesForUi(subject) });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || "Failed to list diagram library." });
+    }
+  });
+
+  app.post("/api/notes-jobs/:jobId/units/:unitId/ensure-master-doc", (req, res) => {
+    try {
+      const { jobId, unitId } = req.params;
+      const { userId, isSuperAdmin } = req.body || {};
+      const result = ensureUnitMasterDoc({
+        jobId,
+        unitId,
+        userId,
+        isSuperAdmin: Boolean(isSuperAdmin),
+      });
+      res.json({ job: result.job, unit: result.unit, masterDoc: result.masterDoc });
+    } catch (err: any) {
+      res.status(err?.message === "Forbidden" ? 403 : 400).json({
+        error: err?.message || "Failed to load master_doc.json.",
+      });
+    }
+  });
+
+  app.post("/api/notes-jobs/:jobId/units/:unitId/retry-failed-sections", async (req, res) => {
+    try {
+      const { jobId, unitId } = req.params;
+      const { userId, isSuperAdmin } = req.body || {};
+      const result = await retryFailedUnitSectionsApi({
+        jobId,
+        unitId,
+        userId,
+        isSuperAdmin: Boolean(isSuperAdmin),
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(err?.message === "Forbidden" ? 403 : 400).json({
+        error: err?.message || "Failed to retry failed sub-sections.",
+      });
+    }
+  });
+
+  app.post("/api/notes-jobs/:jobId/units/:unitId/dry-run-approve", async (req, res) => {
+    try {
+      const { jobId, unitId } = req.params;
+      const { userId, isSuperAdmin, proposals } = req.body || {};
+      const result = await approveDryRunDiagramsApi({
+        jobId,
+        unitId,
+        userId,
+        isSuperAdmin: Boolean(isSuperAdmin),
+        proposals: Array.isArray(proposals) ? proposals : [],
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(err?.message === "Forbidden" ? 403 : 400).json({
+        error: err?.message || "Failed to generate approved dry-run diagrams.",
+      });
+    }
+  });
+
+  app.post("/api/notes-jobs/:jobId/units/:unitId/in-place-edit", async (req, res) => {
+    try {
+      const { jobId, unitId } = req.params;
+      const {
+        userId,
+        isSuperAdmin,
+        sectionId,
+        action,
+        customInstruction,
+        difficultyMix,
+        diagramPayload,
+      } = req.body || {};
+      const result = await editUnitSectionInPlaceApi({
+        jobId,
+        unitId,
+        userId,
+        isSuperAdmin: Boolean(isSuperAdmin),
+        sectionId,
+        action,
+        customInstruction,
+        difficultyMix,
+        diagramPayload,
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(err?.message === "Forbidden" ? 403 : 400).json({
+        error: err?.message || "Failed to edit section in place.",
+      });
+    }
+  });
+
+  app.post("/api/notes-jobs/:jobId/units/:unitId/restore-version", (req, res) => {
+    try {
+      const { jobId, unitId } = req.params;
+      const { userId, isSuperAdmin, versionId } = req.body || {};
+      const result = restoreUnitMasterDocVersionApi({
+        jobId,
+        unitId,
+        versionId,
+        userId,
+        isSuperAdmin: Boolean(isSuperAdmin),
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(err?.message === "Forbidden" ? 403 : 400).json({
+        error: err?.message || "Failed to restore document version.",
+      });
+    }
+  });
+
+  app.post("/api/notes-jobs/:jobId/units/:unitId/preflight-lint", async (req, res) => {
+    try {
+      const { jobId, unitId } = req.params;
+      const { userId, isSuperAdmin, repair } = req.body || {};
+      const result = await runUnitPreflightLintAndRepairApi({
+        jobId,
+        unitId,
+        userId,
+        isSuperAdmin: Boolean(isSuperAdmin),
+        repair: Boolean(repair),
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(err?.message === "Forbidden" ? 403 : 400).json({
+        error: err?.message || "Failed to run preflight linter.",
+      });
+    }
+  });
+
+  // Zero-Token Multi-Format Re-Exporter (Questions-Only DOCX, Marking DOCX, TTS TXT/MD, Print HTML, Master JSON)
+  app.post("/api/notes-jobs/:jobId/units/:unitId/export-format", async (req, res) => {
+    try {
+      const { jobId, unitId } = req.params;
+      const { userId, isSuperAdmin, format, selectedThemeOverride, designTheme } = req.body || {};
+      const { job, unit, masterDoc } = ensureUnitMasterDoc({
+        jobId,
+        unitId,
+        userId,
+        isSuperAdmin: Boolean(isSuperAdmin),
+      });
+      const safeHierarchy = job.hierarchy || {
+        resourceType: "Study Notes",
+        schoolLevel: "Senior School (Grade 10-12)",
+        grade: job.level || "Grade 11",
+        subject: job.subject || "Curriculum Notes",
+      };
+      const baseSlug = buildCleanExportFilename({
+        grade: safeHierarchy.grade,
+        subject: safeHierarchy.subject,
+        slug: unit.slug,
+        title: unit.title,
+      });
+      const themeChoice = selectedThemeOverride ?? designTheme ?? job.designTheme ?? "savanna_spark";
+      const exportTheme = resolveExportTheme(themeChoice, safeHierarchy.grade, safeHierarchy.subject);
+
+      if (format === "master_json") {
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        res.setHeader("Content-Disposition", `attachment; filename="${baseSlug}-master_doc.json"`);
+        return res.send(JSON.stringify(masterDoc, null, 2));
+      }
+
+      if (format === "tts_txt" || format === "tts_md") {
+        const ext = format === "tts_md" ? "md" : "txt";
+        const script = renderTtsNarrationScript(masterDoc, ext);
+        res.setHeader("Content-Type", ext === "md" ? "text/markdown; charset=utf-8" : "text/plain; charset=utf-8");
+        res.setHeader("Content-Disposition", `attachment; filename="${baseSlug}-narration.${ext}"`);
+        return res.send(script);
+      }
+
+      if (format === "print_html") {
+        const html = renderPrintableStudyGuideHtml(masterDoc, exportTheme.resolvedThemeId);
+        res.setHeader("Content-Type", "text/html; charset=utf-8");
+        res.setHeader("Content-Disposition", `attachment; filename="${baseSlug}-printable.html"`);
+        return res.send(html);
+      }
+
+      if (format === "questions_docx" || format === "marking_docx") {
+        const includeAnswers = format === "marking_docx";
+        const customHtml = renderMasterDocToHtml(masterDoc, {
+          includeAnswers,
+          preserveExistingFooterHtml: unit.contentHtml,
+        });
+        const buf = await generateNotesDocxBuffer({
+          unit: { ...unit, contentHtml: customHtml },
+          hierarchy: safeHierarchy,
+          siteName: job.siteName || "Teacher.co.ke",
+          selectedThemeOverride: exportTheme.selectedThemeOverride,
+          designTheme: exportTheme.resolvedThemeId,
+          mode: job.originalityMode === "rewrite" ? "rewrite" : "preserve",
+          outputPackaging: job.outputPackaging || "single",
+        });
+        const suffix = includeAnswers ? "with-marking-scheme" : "questions-only";
+        res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+        res.setHeader("Content-Disposition", `attachment; filename="${baseSlug}-${suffix}.docx"`);
+        return res.send(buf);
+      }
+
+      return res.status(400).json({ error: `Unsupported export format: ${format}` });
+    } catch (err: any) {
+      res.status(err?.message === "Forbidden" ? 403 : 400).json({
+        error: err?.message || "Failed to export document format.",
+      });
+    }
+  });
+
+  app.post("/api/notes-jobs/:jobId/units/:unitId/secondary/generate", async (req, res) => {
+    try {
+      const { jobId, unitId } = req.params;
+      const {
+        userId,
+        isSuperAdmin,
+        kind,
+        selectedSectionCodes,
+        questionCount,
+        difficultyFocus,
+        examType,
+        totalMarks,
+        duration,
+        paperFormat,
+        term,
+        startingWeek,
+        lessonsPerWeek,
+        queueAsBatch,
+      } = req.body || {};
+
+      const ensured = ensureUnitMasterDoc({
+        jobId,
+        unitId,
+        userId,
+        isSuperAdmin: Boolean(isSuperAdmin),
+      });
+      const { apiKey } = getNotesUnitForAction({
+        jobId,
+        unitId,
+        userId,
+        isSuperAdmin: Boolean(isSuperAdmin),
+      });
+      const masterDoc = ensured.masterDoc;
+      const resolvedKey = apiKey || process.env.GEMINI_API_KEY || process.env.API_KEY || "";
+
+      // Records of Work is 100% deterministic ($0.00 tokens, instant)
+      if (kind === "records_of_work") {
+        const rows = buildRecordsOfWorkFromMasterDoc({
+          masterDoc,
+          lessonPlans: ensured.unit.secondaryResources?.lessonPlans,
+          lessonsPerWeek: Number(lessonsPerWeek || 3),
+          startingWeek: Number(startingWeek || 1),
+        });
+        const saved = saveUnitSecondaryResourcesApi({
+          jobId,
+          unitId,
+          userId,
+          isSuperAdmin: Boolean(isSuperAdmin),
+          secondaryResources: { recordsOfWork: rows },
+        });
+        return res.json({ ...saved, generatedKind: kind, cachedTokensSaved: 0 });
+      }
+
+      if (queueAsBatch) {
+        const digest = buildMasterDocCompactDigest(masterDoc, selectedSectionCodes);
+        const batchRecord = await queueSecondaryBatchJob({
+          userId: ensured.job.userId,
+          apiKey: resolvedKey,
+          jobId,
+          unitId,
+          resourceKind: kind,
+          label: `${masterDoc.metadata.level} ${masterDoc.metadata.subject} — ${kind}`,
+          promptText: `Generate ${kind} for ${masterDoc.metadata.unitTitle}:\n\n${digest}`,
+        });
+        return res.json({ job: ensured.job, unit: ensured.unit, queuedBatch: batchRecord });
+      }
+
+      if (kind === "question_bank") {
+        const qb = await generateTopicalQuestionBank({
+          userId: ensured.job.userId,
+          apiKey: resolvedKey,
+          masterDoc,
+          selectedSectionCodes,
+          questionCount: Number(questionCount || 20),
+          difficultyFocus,
+          modelMode: ensured.job.modelMode,
+        });
+        const saved = saveUnitSecondaryResourcesApi({
+          jobId,
+          unitId,
+          userId,
+          isSuperAdmin: Boolean(isSuperAdmin),
+          secondaryResources: { questionBank: qb.items },
+          cachedTokensSaved: qb.cachedTokensSaved,
+        });
+        return res.json({ ...saved, generatedKind: kind, cachedTokensSaved: qb.cachedTokensSaved });
+      }
+
+      if (kind === "exam_pack") {
+        const ex = await generateExamPackJson({
+          userId: ensured.job.userId,
+          apiKey: resolvedKey,
+          masterDoc,
+          examType: examType || "Mid-Term",
+          totalMarks: Number(totalMarks || 50),
+          duration: String(duration || "1 hr 30 mins"),
+          paperFormat: paperFormat || "Section A Structured + Section B Long",
+          term: term || masterDoc.metadata.term,
+          selectedSectionCodes,
+          modelMode: ensured.job.modelMode,
+        });
+        const existingExams = ensured.unit.secondaryResources?.exams || [];
+        const saved = saveUnitSecondaryResourcesApi({
+          jobId,
+          unitId,
+          userId,
+          isSuperAdmin: Boolean(isSuperAdmin),
+          secondaryResources: { exams: [ex.exam, ...existingExams] },
+          cachedTokensSaved: ex.cachedTokensSaved,
+        });
+        return res.json({ ...saved, exam: ex.exam, generatedKind: kind, cachedTokensSaved: ex.cachedTokensSaved });
+      }
+
+      if (kind === "lesson_plans") {
+        const lp = await generateCbcLessonPlans({
+          userId: ensured.job.userId,
+          apiKey: resolvedKey,
+          masterDoc,
+          selectedSectionCodes,
+          startingWeek: Number(startingWeek || 1),
+          modelMode: ensured.job.modelMode,
+        });
+        const saved = saveUnitSecondaryResourcesApi({
+          jobId,
+          unitId,
+          userId,
+          isSuperAdmin: Boolean(isSuperAdmin),
+          secondaryResources: { lessonPlans: lp.lessonPlans },
+          cachedTokensSaved: lp.cachedTokensSaved,
+        });
+        return res.json({ ...saved, generatedKind: kind, cachedTokensSaved: lp.cachedTokensSaved });
+      }
+
+      return res.status(400).json({ error: `Unknown secondary resource kind: ${kind}` });
+    } catch (err: any) {
+      res.status(err?.message === "Forbidden" ? 403 : 400).json({
+        error: err?.message || "Failed to generate secondary curriculum resource.",
+      });
+    }
+  });
+
+  app.post("/api/notes-jobs/:jobId/units/:unitId/secondary/export", async (req, res) => {
+    try {
+      const { jobId, unitId } = req.params;
+      const { userId, isSuperAdmin, exportKind, examId } = req.body || {};
+      const ensured = ensureUnitMasterDoc({
+        jobId,
+        unitId,
+        userId,
+        isSuperAdmin: Boolean(isSuperAdmin),
+      });
+      const bundle = ensured.unit.secondaryResources || {};
+      const designTheme = ensured.job.designTheme || "savanna_spark";
+      const slug = (ensured.unit.slug || "unit").toLowerCase().replace(/[^a-z0-9._-]/g, "-");
+
+      if (exportKind === "student_exam_docx" || exportKind === "teacher_marking_docx") {
+        const exam = (bundle.exams || []).find((e) => !examId || e.id === examId) || bundle.exams?.[0];
+        if (!exam) return res.status(400).json({ error: "No generated exam found to export." });
+        const buf =
+          exportKind === "student_exam_docx"
+            ? await exportStudentExamDocxBuffer(exam, designTheme)
+            : await exportTeacherMarkingSchemeDocxBuffer(exam, designTheme);
+        const fname =
+          exportKind === "student_exam_docx"
+            ? `${slug}-Student_Exam_Paper.docx`
+            : `${slug}-Teacher_Marking_Scheme.docx`;
+        res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+        res.setHeader("Content-Disposition", `attachment; filename="${fname}"`);
+        return res.send(buf);
+      }
+
+      if (exportKind === "qa_questions_docx" || exportKind === "qa_answers_docx") {
+        const questions = bundle.questionBank || [];
+        if (questions.length === 0) return res.status(400).json({ error: "Generate Topical Q&A Bank first." });
+        const includeAnswers = exportKind === "qa_answers_docx";
+        const buf = await exportQuestionBankDocxBuffer({
+          questions,
+          title: `${ensured.masterDoc.metadata.level} ${ensured.masterDoc.metadata.subject} — Topical Question Bank`,
+          includeAnswers,
+          designTheme,
+        });
+        res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+        res.setHeader(
+          "Content-Disposition",
+          `attachment; filename="${slug}-qa-${includeAnswers ? "marking-scheme" : "questions-only"}.docx"`
+        );
+        return res.send(buf);
+      }
+
+      if (exportKind === "lesson_plans_docx") {
+        const lessonPlans = bundle.lessonPlans || [];
+        if (lessonPlans.length === 0) return res.status(400).json({ error: "Generate CBC Lesson Plans first." });
+        const buf = await exportLessonPlansDocxBuffer({
+          lessonPlans,
+          metadata: ensured.masterDoc.metadata,
+          designTheme,
+        });
+        res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+        res.setHeader("Content-Disposition", `attachment; filename="${slug}-CBC-Lesson-Plans.docx"`);
+        return res.send(buf);
+      }
+
+      if (
+        exportKind === "records_work_docx" ||
+        exportKind === "records_work_csv" ||
+        exportKind === "records_work_xlsx"
+      ) {
+        const rows =
+          bundle.recordsOfWork && bundle.recordsOfWork.length > 0
+            ? bundle.recordsOfWork
+            : buildRecordsOfWorkFromMasterDoc({
+                masterDoc: ensured.masterDoc,
+                lessonPlans: bundle.lessonPlans,
+              });
+        if (exportKind === "records_work_csv") {
+          const csv = exportRecordsOfWorkCsv(rows);
+          res.setHeader("Content-Type", "text/csv; charset=utf-8");
+          res.setHeader("Content-Disposition", `attachment; filename="${slug}-Records-of-Work.csv"`);
+          return res.send(csv);
+        }
+        if (exportKind === "records_work_xlsx") {
+          const buf = exportRecordsOfWorkXlsxBuffer(rows, ensured.masterDoc.metadata);
+          res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+          res.setHeader("Content-Disposition", `attachment; filename="${slug}-Records-of-Work.xlsx"`);
+          return res.send(buf);
+        }
+        const buf = await exportRecordsOfWorkDocxBuffer({
+          rows,
+          metadata: ensured.masterDoc.metadata,
+          designTheme,
+        });
+        res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+        res.setHeader("Content-Disposition", `attachment; filename="${slug}-Records-of-Work.docx"`);
+        return res.send(buf);
+      }
+
+      return res.status(400).json({ error: `Unsupported secondary export kind: ${exportKind}` });
+    } catch (err: any) {
+      res.status(err?.message === "Forbidden" ? 403 : 400).json({
+        error: err?.message || "Failed to export secondary resource.",
+      });
+    }
+  });
+
+  app.get("/api/notes/batches", (req, res) => {
+    const userId = typeof req.query.userId === "string" ? req.query.userId : "";
+    const isSuperAdmin = req.query.all === "true";
+    const all = readBatchQueueRecords();
+    const filtered = isSuperAdmin || !userId ? all : all.filter((b) => b.userId === userId);
+    res.json({ batches: filtered });
+  });
+
+  app.post("/api/notes/batches/:batchId/refresh", async (req, res) => {
+    try {
+      const { batchId } = req.params;
+      const apiKey = process.env.GEMINI_API_KEY || process.env.API_KEY || "";
+      const record = await refreshBatchQueueStatus(batchId, apiKey);
+      if (!record) return res.status(404).json({ error: "Batch record not found." });
+      res.json({ batch: record });
+    } catch (err: any) {
+      res.status(400).json({ error: err?.message || "Failed to refresh batch status." });
     }
   });
 
@@ -2328,6 +3658,36 @@ self.addEventListener("sync", (event) => {
       res.json({ job });
     } catch (err: any) {
       res.status(err?.message === "Forbidden" ? 403 : 400).json({ error: err?.message || "Failed to mark synced." });
+    }
+  });
+
+  app.post("/api/notes-jobs/:jobId/resume", (req, res) => {
+    try {
+      const { jobId } = req.params;
+      const { userId, isSuperAdmin } = req.body || {};
+      const job = resumeSingleNotesJob(jobId, userId, Boolean(isSuperAdmin));
+      if (!job) return res.status(404).json({ error: "Notes job not found." });
+      res.json({ job });
+    } catch (err: any) {
+      res.status(err?.message === "Forbidden" ? 403 : 400).json({
+        error: err?.message || "Failed to resume Notes-to-Posts job.",
+      });
+    }
+  });
+
+  app.post("/api/notes-jobs/restore", (req, res) => {
+    try {
+      const { userId, isSuperAdmin, job } = req.body || {};
+      const result = restoreNotesJobFromClient({
+        job,
+        userId,
+        isSuperAdmin: Boolean(isSuperAdmin),
+      });
+      res.json(result);
+    } catch (err: any) {
+      res.status(err?.message === "Forbidden" ? 403 : 400).json({
+        error: err?.message || "Failed to restore Notes-to-Posts job.",
+      });
     }
   });
 

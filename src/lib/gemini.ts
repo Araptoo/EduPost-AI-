@@ -38,6 +38,7 @@ import {
   replaceOrInjectCommunityCtaHtml,
 } from "./socialLinks";
 import { CommunitySocialLinks } from "../types";
+import { buildDownloadCardsHtml } from "./resourceMasterHub";
 
 export { logApiUsage, withRetry, checkBudget };
 
@@ -1456,6 +1457,13 @@ ${relatedLinksPromptRule}
   if (!text) throw new Error("No content generated for resource");
   const parsed = safeParseJson(text, "Failed to parse resource data");
 
+  const cardsHtml = buildDownloadCardsHtml(resourceData.files || [], {
+    grade: resourceData.grade,
+    term: resourceData.term,
+    year: resourceData.year,
+  });
+  const contentWithCards = `${parsed?.content || ""}\n\n${cardsHtml}`.trim();
+
   const verifiedBlockHtml = shouldIncludeRelated
     ? buildOrganizedRelatedLinksHtml({
         links: verifiedLinks,
@@ -1463,7 +1471,7 @@ ${relatedLinksPromptRule}
         style: linkingOptions?.linkOrganizationStyle || "grouped",
       })
     : "";
-  const withRelated = replaceOrInjectRelatedLinksHtml(parsed?.content || "", verifiedBlockHtml);
+  const withRelated = replaceOrInjectRelatedLinksHtml(contentWithCards, verifiedBlockHtml);
   const communityCtaHtml = buildCommunityCtaHtml(
     linkingOptions?.communitySocialLinks,
     linkingOptions?.siteName

@@ -99,6 +99,129 @@ export function inferResourceTypeFromDocument(fileName: string, fileType?: strin
   return "Study Notes";
 }
 
+export interface KicdWeeklyBaselineConfig {
+  schoolLevel: NotesSchoolLevel;
+  weeklyLessons: number;
+  lessonDurationMinutes: number;
+  coreNoteDensityRule: string;
+  bookTargetWordsMin: number;
+  bookTargetWordsMax: number;
+  perSubStrandWordsMin: number;
+  perSubStrandWordsMax: number;
+}
+
+export const KICD_WEEKLY_LESSON_BASELINE: KicdWeeklyBaselineConfig[] = [
+  {
+    schoolLevel: "Pre-Primary (PP0-PP2)",
+    weeklyLessons: 25,
+    lessonDurationMinutes: 30,
+    coreNoteDensityRule: "5/wk Language, 5 Math, 6 Creative, 5 Environmental, 3 Religious",
+    bookTargetWordsMin: 12000,
+    bookTargetWordsMax: 18000,
+    perSubStrandWordsMin: 900,
+    perSubStrandWordsMax: 1600,
+  },
+  {
+    schoolLevel: "Lower Primary (Grade 1-3)",
+    weeklyLessons: 31,
+    lessonDurationMinutes: 30,
+    coreNoteDensityRule: "5/wk English, 5 Math, 4 Kiswahili/KSL, 4 Environmental, 7 Creative",
+    bookTargetWordsMin: 20000,
+    bookTargetWordsMax: 28000,
+    perSubStrandWordsMin: 1400,
+    perSubStrandWordsMax: 2400,
+  },
+  {
+    schoolLevel: "Upper Primary (Grade 4-6)",
+    weeklyLessons: 35,
+    lessonDurationMinutes: 35,
+    coreNoteDensityRule: "5/wk English, 5 Math, 4 Kiswahili, 4 Science & Tech, 4 Agriculture, 3 Social Studies",
+    bookTargetWordsMin: 30000,
+    bookTargetWordsMax: 40000,
+    perSubStrandWordsMin: 2200,
+    perSubStrandWordsMax: 3200,
+  },
+  {
+    schoolLevel: "Junior School (Grade 7-9)",
+    weeklyLessons: 40,
+    lessonDurationMinutes: 40,
+    coreNoteDensityRule: "5/wk English, 5 Math, 5 Integrated Science, 4 Pre-Tech, 4 Social Studies, 4 Agriculture",
+    bookTargetWordsMin: 40000,
+    bookTargetWordsMax: 50000,
+    perSubStrandWordsMin: 2600,
+    perSubStrandWordsMax: 3600,
+  },
+  {
+    schoolLevel: "Senior School (Grade 10-12)",
+    weeklyLessons: 40,
+    lessonDurationMinutes: 40,
+    coreNoteDensityRule: "5–6 lessons/wk per Core/Pathway Subject (~42,000–52,000 words / 100–130 A4 pages full book)",
+    bookTargetWordsMin: 42000,
+    bookTargetWordsMax: 52000,
+    perSubStrandWordsMin: 2800,
+    perSubStrandWordsMax: 3800,
+  },
+];
+
+export function getKicdWeeklyBaseline(
+  schoolLevelOrGrade?: string,
+  subject?: string
+): KicdWeeklyBaselineConfig & { subjectLessonsPerWeek: number } {
+  const inferredLevel = inferSchoolLevelFromGrade(schoolLevelOrGrade);
+  const matched =
+    KICD_WEEKLY_LESSON_BASELINE.find(
+      (b) =>
+        b.schoolLevel === schoolLevelOrGrade ||
+        b.schoolLevel === inferredLevel
+    ) || KICD_WEEKLY_LESSON_BASELINE[4];
+
+  const lowSub = String(subject || "").toLowerCase();
+  let subjectLessonsPerWeek = matched.schoolLevel.startsWith("Senior") ? 6 : 4;
+  if (/math|english|kiswahili|chem|phys|bio|business|integrated\s*science/.test(lowSub)) {
+    subjectLessonsPerWeek = matched.schoolLevel.startsWith("Senior") ? 6 : 5;
+  } else if (/cre|ire|hre|relig|life\s*skills|pe|physical/.test(lowSub)) {
+    subjectLessonsPerWeek = 3;
+  }
+
+  return {
+    ...matched,
+    subjectLessonsPerWeek,
+  };
+}
+
+export function computeTargetWordCountForUnit(params: {
+  grade?: string;
+  schoolLevel?: string;
+  subject?: string;
+  allocatedLessons?: number;
+  totalUnitsInBook?: number;
+  sourceWordCount?: number;
+  isFrontMatter?: boolean;
+}): number {
+  if (params.isFrontMatter) return 950;
+  const baseline = getKicdWeeklyBaseline(params.schoolLevel || params.grade, params.subject);
+  const midBookTarget = Math.round((baseline.bookTargetWordsMin + baseline.bookTargetWordsMax) / 2);
+  const totalUnits = Math.max(1, params.totalUnitsInBook || 1);
+  const sourceWords = Math.max(0, params.sourceWordCount || 0);
+
+  let proportional = Math.round(midBookTarget / totalUnits);
+  if (typeof params.allocatedLessons === "number" && params.allocatedLessons > 0) {
+    // 2026 KICD CBE rule of thumb: ~320–420 rich textbook words per 40-min lesson
+    const perLessonWords = Math.round(360 * (baseline.lessonDurationMinutes / 40));
+    proportional = Math.max(baseline.perSubStrandWordsMin, params.allocatedLessons * perLessonWords);
+  }
+
+  // Clamp individual split sub-strands reasonably while respecting merged full books
+  if (totalUnits === 1 && sourceWords >= 4000) {
+    return Math.max(baseline.bookTargetWordsMin, Math.round(sourceWords * 1.05));
+  }
+  const clamped = Math.max(
+    baseline.perSubStrandWordsMin,
+    Math.min(Math.max(baseline.perSubStrandWordsMax, Math.round(midBookTarget / Math.min(totalUnits, 10))), proportional)
+  );
+  return Math.max(clamped, Math.round(sourceWords * 0.95));
+}
+
 export function buildDefaultHierarchy(params: {
   level?: string;
   subject?: string;
@@ -133,16 +256,97 @@ export function slugifyCurriculumText(input: string, maxLen = 78): string {
     .replace(/(\d)\.(\d)/g, "$1-$2") // run twice for chained 3.3.1
     .replace(/(\d)\.(\d)/g, "$1-$2");
 
-  return normalizedDots
+  const fullSlug = normalizedDots
     .toLowerCase()
     .replace(/&/g, " ")
     .replace(/[^a-z0-9\s-]/g, " ")
     .trim()
     .replace(/\s+/g, "-")
     .replace(/-+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, maxLen)
-    .replace(/-+$/g, "");
+    .replace(/^-+|-+$/g, "");
+
+  if (fullSlug.length <= maxLen) return fullSlug;
+
+  // Snap truncation back to the nearest hyphen word boundary so slugs never clip mid-word
+  const clipped = fullSlug.slice(0, maxLen);
+  const lastHyphen = clipped.lastIndexOf("-");
+  const wordSafe = lastHyphen >= Math.floor(maxLen * 0.45) ? clipped.slice(0, lastHyphen) : clipped;
+  return wordSafe.replace(/-+$/g, "");
+}
+
+/**
+ * Strips repeated leading "{grade} {subject}" prefixes from document/unit titles
+ * (e.g. "Grade 11 Business Studies: Grade 11 Business Studies: ..." -> "Grade 11 Business Studies: ...").
+ */
+export function dedupeLeadGradeSubjectTitle(
+  level: string | undefined,
+  subject: string | undefined,
+  rawTitle: string
+): string {
+  let clean = String(rawTitle || "").replace(/\s+/g, " ").trim();
+  const cleanLevel = normalizeGradeLabel(level || "");
+  const cleanSubject = String(subject || "").replace(/\s+/g, " ").trim();
+  if (!clean) return [cleanLevel, cleanSubject].filter(Boolean).join(" ") || "Study Notes";
+
+  const escapeRx = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+  // Strip consecutive repeated "Grade X Subject" prefixes
+  if (cleanLevel && cleanSubject) {
+    const pairRx = new RegExp(
+      `^(?:${escapeRx(cleanLevel)}\\s+${escapeRx(cleanSubject)}\\s*[:\\-–—]?\\s*)+`,
+      "i"
+    );
+    const stripped = clean.replace(pairRx, "").trim();
+    if (stripped.length >= 6) {
+      // Remove any stray leading "&" or ":" left behind
+      const tidyTail = stripped.replace(/^[:\-–—\s]+/, "").trim();
+      // If tail still starts cleanly with something distinct (e.g. "Complete Notes Term 1, 2 and 3"), prepend once cleanly
+      return `${cleanLevel} ${cleanSubject}: ${tidyTail}`;
+    }
+    return `${cleanLevel} ${cleanSubject}`;
+  }
+  return clean;
+}
+
+/**
+ * Produces clean, deduplicated, word-boundary-safe download filenames for .docx / .zip / .html / .md exports
+ * without ever double- or triple-stuffing "{grade}-{subject}".
+ */
+export function buildCleanExportFilename(params: {
+  grade?: string;
+  subject?: string;
+  slug?: string;
+  title?: string;
+  ext?: string;
+  maxLen?: number;
+}): string {
+  const maxLen = params.maxLen ?? 84;
+  const cleanPrefix = slugifyCurriculumText(
+    [normalizeGradeLabel(params.grade || ""), params.subject || ""].filter(Boolean).join(" "),
+    40
+  );
+  let baseSlug = slugifyCurriculumText(params.slug || params.title || "study-notes", 120);
+
+  // Strip repeated grade-subject prefixes at the front of baseSlug
+  if (cleanPrefix) {
+    while (baseSlug.startsWith(`${cleanPrefix}-`)) {
+      const remainder = baseSlug.slice(cleanPrefix.length + 1);
+      if (remainder.length >= 6) {
+        baseSlug = remainder;
+      } else {
+        break;
+      }
+    }
+    // Re-attach cleanPrefix once unless baseSlug itself equals cleanPrefix
+    if (baseSlug !== cleanPrefix && !baseSlug.startsWith(`${cleanPrefix}-`)) {
+      baseSlug = `${cleanPrefix}-${baseSlug}`;
+    }
+  }
+
+  // Also collapse consecutive identical segments inside baseSlug (e.g. "...-and-and")
+  baseSlug = slugifyCurriculumText(baseSlug, maxLen).replace(/-+(?:and|or|the|of|in)$/i, "") || "study-notes";
+  const extClean = params.ext ? `.${params.ext.replace(/^\./, "")}` : "";
+  return `${baseSlug}${extClean}`;
 }
 
 /**

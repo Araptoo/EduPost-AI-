@@ -1,0 +1,48 @@
+{
+  "id": "ns_1797633065187_6677dd16",
+  "userId": "smoke-test",
+  "fileName": "part1-merged-2-files",
+  "sourceFileNames": [
+    "part1.txt",
+    "part2.txt"
+  ],
+  "fileType": "txt",
+  "fileSizeBytes": 164,
+  "pageOrSlideCount": 2,
+  "level": "Grade 11",
+  "subject": "Chemistry",
+  "hierarchy": {
+    "resourceType": "Study Notes",
+    "schoolLevel": "Senior School",
+    "grade": "Grade 11",
+    "subject": "Chemistry"
+  },
+  "splitMode": "sub_strands",
+  "outputPackaging": "merge",
+  "strippedWatermarksCount": 0,
+  "filteredWatermarkImagesCount": 0,
+  "units": [
+    {
+      "id": "unit_merged_e22f15",
+      "index": 0,
+      "strandCode": "1.0",
+      "strandTitle": "Chemistry",
+      "canonicalStrandTitle": "1.0 Chemistry",
+      "subStrandCode": "1.0",
+      "title": "Grade 11 Chemistry: Combined Study Guide",
+      "slug": "grade-11-chemistry-combined-study-guide",
+      "menuOrder": 10000,
+      "sourceRange": "Pages 1–2 (2 files)",
+      "sourceCharCount": 190,
+      "sourceWordCount": 31,
+      "estimatedInputTokens": 50,
+      "rawText": "## 1. part1\n1.1 Atomic Structure\nProtons, neutrons and electrons make up every atom in chemistry.\n\n## 2. part2\n1.2 Chemical Bonding\nIonic and covalent bonds hold atoms together in compounds.",
+      "mediaIds": [],
+      "selected": true,
+      "isFrontMatter": false
+    }
+  ],
+  "media": [],
+  "createdAt": 1797633065193,
+  "updatedAt": 1797633065193
+}

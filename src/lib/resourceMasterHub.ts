@@ -190,6 +190,46 @@ export function suggestMasterHubTitle(selectedDrafts: ArticleDraft[]): string {
   return `${parts.join(" ")}${termPart} – All Subjects`;
 }
 
+const ACCENT_PALETTE = [
+  { accent: "#0284c7", tint: "#e0f2fe", text: "#0369a1" }, // Blue
+  { accent: "#16a34a", tint: "#dcfce7", text: "#15803d" }, // Green
+  { accent: "#9333ea", tint: "#f3e8ff", text: "#7e22ce" }, // Purple
+  { accent: "#d97706", tint: "#fef3c7", text: "#b45309" }, // Amber
+  { accent: "#dc2626", tint: "#fee2e2", text: "#b91c1c" }, // Red
+  { accent: "#0d9488", tint: "#ccfbf1", text: "#0f766e" }, // Teal
+];
+
+export function buildDownloadCardsHtml(files: ResourceFile[], contextMeta?: { grade?: string; term?: string; year?: string }): string {
+  if (!files || files.length === 0) return "";
+  const cards = files.map((file, idx) => {
+    const palette = ACCENT_PALETTE[idx % ACCENT_PALETTE.length];
+    const format = String(file.format || "pdf").toUpperCase();
+    const grade = (contextMeta?.grade || "").toUpperCase();
+    const year = contextMeta?.year || "";
+    const term = contextMeta?.term || "";
+    const tagText = [grade, year, format].filter(Boolean).join(" • ");
+    const subject = file.subject || "General";
+    const subtitleParts = [subject, term, year].filter(Boolean);
+    const url = file.url || "#";
+    const title = file.name || `${subject} Resource`;
+
+    return `  <div class="eduauto-download-card" style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;padding:14px 18px;border:1px solid #cbd5e1;border-radius:10px;background:#f8fafc;border-left:4px solid ${palette.accent};">
+    <div style="min-width:0;flex:1;">
+      <span style="display:inline-block;padding:2px 8px;margin-bottom:6px;border-radius:999px;background:${palette.tint};color:${palette.text};font-size:11px;font-weight:700;letter-spacing:0.04em;text-transform:uppercase;">${escapeHtml(tagText || `RESOURCE • ${format}`)}</span>
+      <h4 style="margin:0 0 2px 0;font-size:15px;font-weight:700;color:#0f172a;">${escapeHtml(title)}</h4>
+      <p style="margin:0;font-size:13px;color:#475569;">${escapeHtml(subtitleParts.join(" &bull; "))}</p>
+    </div>
+    <div>
+      <a href="${escapeHtml(url)}" target="_blank" rel="noopener" style="display:inline-flex;align-items:center;gap:6px;padding:8px 14px;background:${palette.accent};color:#ffffff;border-radius:6px;font-size:13px;font-weight:700;text-decoration:none;box-shadow:0 1px 2px rgba(0,0,0,0.05);">&#8681; Download ${escapeHtml(format)}</a>
+    </div>
+  </div>`;
+  }).join("\n");
+
+  return `<div class="eduauto-download-grid" style="display:flex;flex-direction:column;gap:12px;margin:16px 0 28px 0;">
+${cards}
+</div>`;
+}
+
 export function buildMasterResourceHubHtml(params: {
   title: string;
   introParagraphs?: string[];
@@ -239,8 +279,8 @@ export function buildMasterResourceHubHtml(params: {
           layoutMode === "pages_grid"
             ? `Select any subject card below to open its dedicated download page with curriculum summaries and direct file downloads.`
             : layoutMode === "files_table"
-              ? `Use the subject table below to download all ${totalFiles} verified files (${entries.map((e) => e.subject).slice(0, 4).join(", ")}) directly without switching pages.`
-              : `Browse the Subject Directory Cards to visit any dedicated subject page, or use the Complete Subject Files Table below to download any of the ${totalFiles} uploaded files directly.`,
+              ? `Use the download cards below to access all ${totalFiles} verified files (${entries.map((e) => e.subject).slice(0, 4).join(", ")}) directly.`
+              : `Browse the Subject Directory Cards to visit any dedicated subject page, or use the Complete Subject Download Cards below to download any of the ${totalFiles} uploaded files directly.`,
         ];
 
   const introHtml = resolvedIntro
@@ -289,65 +329,20 @@ ${cards}
 </section>`;
   }
 
-  // Section 2: Master Files Table grouped by Subject with direct file download links
+  // Section 2: Master Download Cards grouped by Subject
   let filesTableHtml = "";
   if (layoutMode === "files_table" || layoutMode === "combined") {
-    const rows: string[] = [];
-    for (const entry of entries) {
-      if (entry.files.length === 0) {
-        rows.push(`      <tr>
-        <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;font-weight:700;color:#0f172a;">${escapeHtml(entry.subject)}</td>
-        <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;">${escapeHtml(entry.title)}</td>
-        <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;text-transform:uppercase;font-size:12px;color:#475569;">PAGE</td>
-        <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;">${
-          entry.isLivePublished
-            ? `<a href="${escapeHtml(entry.publishedUrl)}" style="color:#0284c7;font-weight:700;">Open Subject Page</a>`
-            : `<span style="color:#64748b;">No files attached</span>`
-        }</td>
-      </tr>`);
-        continue;
-      }
-
-      for (const file of entry.files) {
-        const cleanFileUrl = String(file.url || "").trim();
-        const isValidDownload = /^https?:\/\//i.test(cleanFileUrl);
-        const fileSubject = (file.subject || entry.subject).trim();
-        const downloadCell = isValidDownload
-          ? `<a href="${escapeHtml(cleanFileUrl)}" target="_blank" rel="noopener noreferrer" style="display:inline-block;padding:5px 11px;border-radius:6px;background:#0284c7;color:#ffffff;font-size:12px;font-weight:700;text-decoration:none;">Download</a>`
-          : entry.isLivePublished
-            ? `<a href="${escapeHtml(entry.publishedUrl)}" style="color:#0284c7;font-weight:700;">View Subject Page</a>`
-            : `<span style="color:#64748b;font-size:12px;">Pending URL</span>`;
-
-        rows.push(`      <tr>
-        <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;font-weight:700;color:#0f172a;">${escapeHtml(fileSubject)}</td>
-        <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;">${escapeHtml(file.name || entry.title)}${
-          entry.isLivePublished
-            ? ` <span style="font-size:12px;color:#64748b;">(<a href="${escapeHtml(entry.publishedUrl)}" style="color:#0369a1;">Subject Page</a>)</span>`
-            : ""
-        }</td>
-        <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;text-transform:uppercase;font-size:12px;font-weight:700;color:#475569;">${escapeHtml((file.format || "pdf").toUpperCase())}</td>
-        <td style="padding:10px 12px;border-bottom:1px solid #e2e8f0;white-space:nowrap;">${downloadCell}</td>
-      </tr>`);
-      }
-    }
+    const allMasterFiles: ResourceFile[] = entries.flatMap((entry) =>
+      entry.files.map((f) => ({
+        ...f,
+        subject: f.subject || entry.subject,
+      }))
+    );
+    const downloadCardsMarkup = buildDownloadCardsHtml(allMasterFiles, { grade: commonGrade, year: commonYear });
 
     filesTableHtml = `<section class="eduauto-master-files-table" style="margin:28px 0;">
   <h2>Complete Subject Files &amp; Direct Downloads (${totalFiles} Files)</h2>
-  <div style="overflow-x:auto;border:1px solid #cbd5e1;border-radius:10px;background:#ffffff;margin-top:12px;">
-    <table style="width:100%;border-collapse:collapse;font-size:14px;text-align:left;">
-      <thead>
-        <tr style="background:#f8fafc;border-bottom:2px solid #cbd5e1;">
-          <th style="padding:11px 12px;font-weight:700;color:#0f172a;">Subject</th>
-          <th style="padding:11px 12px;font-weight:700;color:#0f172a;">Resource Title</th>
-          <th style="padding:11px 12px;font-weight:700;color:#0f172a;">Format</th>
-          <th style="padding:11px 12px;font-weight:700;color:#0f172a;">Download</th>
-        </tr>
-      </thead>
-      <tbody>
-${rows.join("\n")}
-      </tbody>
-    </table>
-  </div>
+  ${downloadCardsMarkup}
 </section>`;
   }
 

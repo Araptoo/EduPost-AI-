@@ -39,6 +39,7 @@ import {
   parseEatDateTime,
 } from "../src/lib/bulkBatchParser";
 import { getQuotaStatus, markServerCreditDepleted, recordServerAiUsage } from "./aiUsageLedger";
+import { generateContentWithWaterfall, resolveGeminiKeyConfig } from "./geminiWaterfall";
 import { isValidUserId } from "./securityPin";
 
 interface InternalJobRecord extends BackgroundBulkJob {
@@ -214,16 +215,15 @@ function computeCanonicalSiteUrl(
 }
 
 function getGenAiClient(job: InternalJobRecord): {
-  genAI: GoogleGenAI;
+  customPaidApiKey?: string;
   hasCustomKey: boolean;
 } {
-  const apiKey =
+  const customPaidApiKey =
     job.customGeminiApiKey ||
     job.optimization?.aiProviders?.find((p) => p.type === "gemini" && p.apiKey)?.apiKey ||
-    process.env.GEMINI_API_KEY ||
-    process.env.API_KEY;
-
-  if (!apiKey) {
+    undefined;
+  const { hasAnyKey } = resolveGeminiKeyConfig(customPaidApiKey);
+  if (!hasAnyKey) {
     throw new Error("Gemini API key is missing on the server.");
   }
 
@@ -232,14 +232,7 @@ function getGenAiClient(job: InternalJobRecord): {
       job.optimization?.aiProviders?.find((p) => p.type === "gemini" && p.isEnabled && p.apiKey)?.apiKey
   );
 
-  const genAI = new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: { "User-Agent": "aistudio-build" },
-    },
-  });
-
-  return { genAI, hasCustomKey };
+  return { customPaidApiKey, hasCustomKey };
 }
 
 function buildArticlePayloadFromParsed(
@@ -333,7 +326,7 @@ async function generateBackgroundArticle(
   targetKeyword: string;
   publisher: PublisherProfile;
 }> {
-  const { genAI, hasCustomKey } = getGenAiClient(job);
+  const { customPaidApiKey, hasCustomKey } = getGenAiClient(job);
   const opts = sanitizeOptions(job.generationOptions);
   const targetWordCount = batchItem?.targetWordCount || opts.targetWordCount;
   const postType: EditorialPostType =
@@ -375,12 +368,13 @@ async function generateBackgroundArticle(
       const researchPrompt = `Research and compile concise verified source notes (RAW_FACTS) for a Kenyan education ${postType} guide (~${targetWordCount}w) on: "${researchSubject}".
 Include ONLY verifiable details found via search: official agencies (TSC/KNEC/MoE/KICD/KUCCPS/HELB/HEF), official portal URLs, dates, KES figures/fees, T-Scale grades, codes, eligibility/verification steps, and real edge cases (delays, mismatches, common errors). Format concisely as bullets.`;
 
-      const researchRes = await genAI.models.generateContent({
+      const { response: researchRes, keyTier: rKeyTier } = await generateContentWithWaterfall({
         model: researchModel,
         contents: researchPrompt,
         config: {
           tools: [{ googleSearch: {} }],
         },
+        customPaidApiKey,
       });
       const researched = (researchRes.text || "").trim().slice(0, 5000);
       if (researched) {
@@ -399,6 +393,7 @@ Include ONLY verifiable details found via search: official agencies (TSC/KNEC/Mo
         promptTokens: rPromptTokens,
         candidatesTokens: rCandTokens,
         hasCustomKey,
+        apiKeyTier: rKeyTier,
       });
       totalCallCost += rEntry.estimatedCost;
     } catch (e: any) {
@@ -454,12 +449,16 @@ Include ONLY verifiable details found via search: official agencies (TSC/KNEC/Mo
 
   let effectiveWriterModel = writerModel;
   let response;
+  let writerKeyTier: "FREE" | "PAID" = "PAID";
   try {
-    response = await genAI.models.generateContent({
+    const wf = await generateContentWithWaterfall({
       model: effectiveWriterModel,
       contents: userPrompt,
       config,
+      customPaidApiKey,
     });
+    response = wf.response;
+    writerKeyTier = wf.keyTier;
   } catch (err: any) {
     const errLower = String(err?.message || "").toLowerCase();
     const isQuotaOrCredit =
@@ -473,11 +472,14 @@ Include ONLY verifiable details found via search: official agencies (TSC/KNEC/Mo
       }
       effectiveWriterModel = "gemini-3.1-flash-lite";
       const { thinkingConfig: _t, tools: _g, ...fallbackConfig } = config;
-      response = await genAI.models.generateContent({
+      const wf = await generateContentWithWaterfall({
         model: effectiveWriterModel,
         contents: userPrompt,
         config: fallbackConfig,
+        customPaidApiKey,
       });
+      response = wf.response;
+      writerKeyTier = wf.keyTier;
     } else {
       throw err;
     }
@@ -508,6 +510,7 @@ Include ONLY verifiable details found via search: official agencies (TSC/KNEC/Mo
     promptTokens,
     candidatesTokens: candidateTokens,
     hasCustomKey,
+    apiKeyTier: writerKeyTier,
   });
   const estCost = Number((totalCallCost + wEntry.estimatedCost).toFixed(6));
 
@@ -531,7 +534,6 @@ async function runServerAutoAudit(
   if (opt.level === "cost") return null;
 
   try {
-    const { genAI, hasCustomKey } = getGenAiClient(job);
     const cleanBody = stripHtmlForAudit(article.content);
     const excerpts = extractDistinctiveExcerpts(cleanBody, 4);
     const excerptsBlock =
@@ -568,12 +570,13 @@ Return ONLY valid raw JSON (no markdown code fences) with these exact keys:
 }`;
 
     const auditModel = "gemini-3.1-flash-lite";
-    const response = await genAI.models.generateContent({
+    const { response, keyTier: auditKeyTier } = await generateContentWithWaterfall({
       model: auditModel,
       contents: prompt,
       config: {
         tools: [{ googleSearch: {} }],
       },
+      customPaidApiKey: getGenAiClient(job).customPaidApiKey,
     });
 
     const parsed = safeParseAiJson(response.text || "{}");
@@ -630,7 +633,8 @@ Return ONLY valid raw JSON (no markdown code fences) with these exact keys:
       source: "bulk_worker",
       promptTokens: response.usageMetadata?.promptTokenCount || 900,
       candidatesTokens: response.usageMetadata?.candidatesTokenCount || 450,
-      hasCustomKey,
+      hasCustomKey: getGenAiClient(job).hasCustomKey,
+      apiKeyTier: auditKeyTier,
     });
 
     return { liveAudit, estCost: entry.estimatedCost };
@@ -657,7 +661,7 @@ async function runServerAuditOptimize(
   resolvedInternalLinkTarget?: string
 ): Promise<{ article: BackgroundBulkArticlePayload; estCost: number } | null> {
   try {
-    const { genAI, hasCustomKey } = getGenAiClient(job);
+    const { customPaidApiKey, hasCustomKey } = getGenAiClient(job);
     const opt = mergeOptimizationSettings(job.optimization);
     const quota = getQuotaStatus({
       freeDailyTokenLimit: opt.freeDailyTokenLimit,
@@ -676,10 +680,11 @@ async function runServerAuditOptimize(
     let gapNotes = "";
     if (audit.competitorGaps.length > 0) {
       try {
-        const res = await genAI.models.generateContent({
+        const { response: res } = await generateContentWithWaterfall({
           model: "gemini-3.1-flash-lite",
           contents: `Verify official Kenyan facts (portal URLs, status: proposed vs gazetted, KES fees, steps) for "${article.title}" covering ONLY these gaps: ${audit.competitorGaps.join("; ")}. Keep concise as bullets.`,
           config: { tools: [{ googleSearch: {} }] },
+          customPaidApiKey,
         });
         gapNotes = (res.text || "").trim().slice(0, 2500);
       } catch {
@@ -727,19 +732,26 @@ async function runServerAuditOptimize(
 
     let model = writerSelection.model;
     let response;
+    let optKeyTier: "FREE" | "PAID" = "PAID";
     try {
-      response = await genAI.models.generateContent({
+      const wf = await generateContentWithWaterfall({
         model,
         contents: userPrompt,
         config,
+        customPaidApiKey,
       });
+      response = wf.response;
+      optKeyTier = wf.keyTier;
     } catch {
       model = "gemini-3.1-flash-lite";
-      response = await genAI.models.generateContent({
+      const wf = await generateContentWithWaterfall({
         model,
         contents: userPrompt,
         config,
+        customPaidApiKey,
       });
+      response = wf.response;
+      optKeyTier = wf.keyTier;
     }
 
     const parsed = safeParseAiJson(response.text || "");
@@ -760,6 +772,7 @@ async function runServerAuditOptimize(
       promptTokens: response.usageMetadata?.promptTokenCount || 1800,
       candidatesTokens: response.usageMetadata?.candidatesTokenCount || Math.round(targetWordCount * 1.4),
       hasCustomKey,
+      apiKeyTier: optKeyTier,
     });
 
     return { article: upgraded, estCost: wEntry.estimatedCost };

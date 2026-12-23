@@ -1,5 +1,11 @@
 import { initializeApp } from "firebase/app";
-import { getAuth, GoogleAuthProvider } from "firebase/auth";
+import {
+  getAuth,
+  GoogleAuthProvider,
+  onAuthStateChanged,
+  signInWithPopup,
+  UserCredential,
+} from "firebase/auth";
 import {
   initializeFirestore,
   memoryLocalCache,
@@ -50,6 +56,132 @@ export const db = initializeFirestore(app, {
 }, firebaseConfig.firestoreDatabaseId);
 export const storage = getStorage(app);
 export const googleProvider = new GoogleAuthProvider();
+
+// In-memory OAuth access tokens only (never persisted to localStorage/sessionStorage)
+let inMemoryGoogleDriveToken = "";
+let inMemoryGscToken = "";
+
+const LEGACY_DRIVE_TOKEN_KEY = "google_drive_token";
+const LEGACY_GSC_TOKEN_KEY = "eduauto_gsc_token_session";
+
+function scrubLegacyOAuthStorage() {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.removeItem(LEGACY_DRIVE_TOKEN_KEY);
+  } catch {}
+  try {
+    sessionStorage.removeItem(LEGACY_GSC_TOKEN_KEY);
+  } catch {}
+}
+
+export function getGoogleDriveToken(): string {
+  return inMemoryGoogleDriveToken;
+}
+
+export function setGoogleDriveToken(token: string) {
+  inMemoryGoogleDriveToken = token || "";
+  scrubLegacyOAuthStorage();
+}
+
+export function clearGoogleDriveToken() {
+  inMemoryGoogleDriveToken = "";
+  scrubLegacyOAuthStorage();
+}
+
+export function getGscToken(): string {
+  return inMemoryGscToken;
+}
+
+export function setGscToken(token: string) {
+  inMemoryGscToken = token || "";
+  scrubLegacyOAuthStorage();
+}
+
+export function clearGscToken() {
+  inMemoryGscToken = "";
+  scrubLegacyOAuthStorage();
+}
+
+export function clearAllGoogleOAuthTokens() {
+  inMemoryGoogleDriveToken = "";
+  inMemoryGscToken = "";
+  scrubLegacyOAuthStorage();
+}
+
+// Clear any legacy persisted tokens immediately and clear in-memory tokens on sign-out
+if (typeof window !== "undefined") {
+  scrubLegacyOAuthStorage();
+  onAuthStateChanged(auth, (currentUser) => {
+    if (!currentUser) {
+      clearAllGoogleOAuthTokens();
+    }
+  });
+}
+
+// Guard against known @firebase/auth 12.10.0 _PopupOperation race where a late
+// onAuthEvent fires after the 8s window-close poll or cancellation already cleared
+// pendingPromise, throwing "INTERNAL ASSERTION FAILED: Pending promise was never set".
+export function isFirebasePopupPendingPromiseBug(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || "");
+  return msg.includes("Pending promise was never set");
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("unhandledrejection", (event) => {
+    if (isFirebasePopupPendingPromiseBug(event.reason)) {
+      event.preventDefault();
+      console.warn(
+        "Ignored late Firebase Auth popup event after popup closed/cancelled."
+      );
+    }
+  });
+}
+
+// Global mutex preventing concurrent signInWithPopup calls from cancelling each other's
+// internal _PopupOperation state and triggering Firebase Auth assertion failures.
+let activePopupPromise: Promise<UserCredential> | null = null;
+let lastPopupSettledAt = 0;
+const POPUP_COOLDOWN_MS = 400;
+
+export function isGooglePopupInFlight(): boolean {
+  return activePopupPromise !== null;
+}
+
+export async function signInWithGooglePopupSafe(
+  provider: GoogleAuthProvider = googleProvider
+): Promise<UserCredential> {
+  if (activePopupPromise) {
+    const inFlightErr = new Error(
+      "A Google sign-in window is already open. Please finish or close it first."
+    ) as Error & { code?: string };
+    inFlightErr.code = "auth/popup-in-progress";
+    throw inFlightErr;
+  }
+
+  const elapsed = Date.now() - lastPopupSettledAt;
+  if (elapsed < POPUP_COOLDOWN_MS) {
+    await new Promise((resolve) => setTimeout(resolve, POPUP_COOLDOWN_MS - elapsed));
+  }
+
+  const popupPromise = signInWithPopup(auth, provider);
+  activePopupPromise = popupPromise;
+
+  try {
+    return await popupPromise;
+  } catch (err) {
+    if (isFirebasePopupPendingPromiseBug(err)) {
+      const friendly = new Error(
+        "Sign-in took too long to finish after the popup closed. Please check your connection and try again."
+      ) as Error & { code?: string };
+      friendly.code = "auth/popup-timeout-race";
+      throw friendly;
+    }
+    throw err;
+  } finally {
+    activePopupPromise = null;
+    lastPopupSettledAt = Date.now();
+  }
+}
 
 // Pause Firestore network retries cleanly only on actual offline/online transitions
 if (typeof window !== "undefined") {

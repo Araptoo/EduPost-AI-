@@ -16,8 +16,13 @@ import {
   Eye,
   Search,
 } from "lucide-react";
-import { GoogleAuthProvider, signInWithPopup } from "firebase/auth";
-import { auth } from "../lib/firebase";
+import { GoogleAuthProvider } from "firebase/auth";
+import {
+  clearGscToken,
+  getGscToken,
+  setGscToken,
+  signInWithGooglePopupSafe,
+} from "../lib/firebase";
 import { getPerformanceInsights } from "../lib/gemini";
 import { formatWpSiteOptionLabel } from "../lib/editorialConfig";
 import {
@@ -39,7 +44,7 @@ interface PerformanceAnalyticsProps {
   onOpenDraft?: (draft: ArticleDraft) => void;
 }
 
-const GSC_TOKEN_SESSION_KEY = "eduauto_gsc_token_session";
+
 
 function normalizePathnameForMatch(url?: string | null): string {
   if (!url) return "";
@@ -92,14 +97,8 @@ export default function PerformanceAnalytics({
     return publishedCount;
   }, [drafts, effectiveSiteId, publishedCount]);
 
-  // Real Google Search Console State (token stays in session memory only, never persisted to disk/Firestore)
-  const [gscAccessToken, setGscAccessToken] = useState<string>(() => {
-    try {
-      return sessionStorage.getItem(GSC_TOKEN_SESSION_KEY) || "";
-    } catch {
-      return "";
-    }
-  });
+  // Real Google Search Console State (token stays in memory only, never persisted to storage/Firestore)
+  const [gscAccessToken, setGscAccessToken] = useState<string>(() => getGscToken());
   const [gscDays, setGscDays] = useState<number>(28);
   const [gscReport, setGscReport] = useState<GscAnalyticsReport | null>(null);
   const [isConnectingGsc, setIsConnectingGsc] = useState(false);
@@ -190,9 +189,7 @@ export default function PerformanceAnalytics({
       if (!res.ok) {
         if (res.status === 401 || res.status === 403) {
           setGscAccessToken("");
-          try {
-            sessionStorage.removeItem(GSC_TOKEN_SESSION_KEY);
-          } catch {}
+          clearGscToken();
         }
         throw new Error(data?.error || `Search Console request failed (HTTP ${res.status})`);
       }
@@ -205,22 +202,21 @@ export default function PerformanceAnalytics({
   };
 
   const handleConnectGsc = async () => {
+    if (isConnectingGsc) return;
     setIsConnectingGsc(true);
     setGscError("");
     try {
       const provider = new GoogleAuthProvider();
       provider.addScope("https://www.googleapis.com/auth/webmasters.readonly");
       provider.setCustomParameters({ prompt: "consent" });
-      const result = await signInWithPopup(auth, provider);
+      const result = await signInWithGooglePopupSafe(provider);
       const credential = GoogleAuthProvider.credentialFromResult(result);
       const token = credential?.accessToken;
       if (!token) {
         throw new Error("Google did not return an OAuth access token for Search Console.");
       }
       setGscAccessToken(token);
-      try {
-        sessionStorage.setItem(GSC_TOKEN_SESSION_KEY, token);
-      } catch {}
+      setGscToken(token);
       await fetchGscReport(token, gscDays);
     } catch (err: any) {
       setGscError(err?.message || "Failed to authorize Google Search Console.");
@@ -233,9 +229,7 @@ export default function PerformanceAnalytics({
     setGscAccessToken("");
     setGscReport(null);
     setGscError("");
-    try {
-      sessionStorage.removeItem(GSC_TOKEN_SESSION_KEY);
-    } catch {}
+    clearGscToken();
   };
 
   const handlePingIndex = async () => {

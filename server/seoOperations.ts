@@ -16,6 +16,7 @@ import {
 import { assertSafeWpBaseUrl, normalizeCatalogHost } from "./publishedCatalog";
 import { compactHtmlAttributes } from "../src/lib/aiOptimization";
 import { getQuotaStatus, markServerCreditDepleted, recordServerAiUsage } from "./aiUsageLedger";
+import { generateContentWithWaterfall, resolveGeminiKeyConfig } from "./geminiWaterfall";
 
 function isBlockedHost(hostname: string): boolean {
   const lower = String(hostname || "")
@@ -886,7 +887,9 @@ export async function generateCrossSiteRewrite(params: {
   targetSiteName: string;
   apiKey?: string;
 }) {
-  const genAI = getServerGeminiClient(params.apiKey);
+  if (!resolveGeminiKeyConfig(params.apiKey).hasAnyKey) {
+    throw new Error("Gemini API key is not configured on the server.");
+  }
   const compactContent = compactHtmlAttributes(params.content, 16000);
   const quota = getQuotaStatus();
   const hasCustomKey = Boolean(params.apiKey);
@@ -943,23 +946,30 @@ REQUIREMENTS:
   }
 
   let response;
+  let keyTier: "FREE" | "PAID" = "PAID";
   try {
-    response = await genAI.models.generateContent({
+    const wf = await generateContentWithWaterfall({
       model: modelName,
       contents: prompt,
       config: schemaConfig,
+      customPaidApiKey: params.apiKey,
     });
+    response = wf.response;
+    keyTier = wf.keyTier;
   } catch (err: any) {
     const lower = String(err?.message || "").toLowerCase();
     if ((lower.includes("402") || lower.includes("prepayment credits") || lower.includes("429")) && modelName !== "gemini-3.1-flash-lite") {
       if (lower.includes("402") || lower.includes("prepayment credits")) markServerCreditDepleted();
       modelName = "gemini-3.1-flash-lite";
       const { thinkingConfig: _t, ...fallbackConfig } = schemaConfig;
-      response = await genAI.models.generateContent({
+      const wf = await generateContentWithWaterfall({
         model: modelName,
         contents: prompt,
         config: fallbackConfig,
+        customPaidApiKey: params.apiKey,
       });
+      response = wf.response;
+      keyTier = wf.keyTier;
     } else {
       throw err;
     }
@@ -972,6 +982,7 @@ REQUIREMENTS:
     promptTokens: response.usageMetadata?.promptTokenCount || 1200,
     candidatesTokens: response.usageMetadata?.candidatesTokenCount || 1200,
     hasCustomKey,
+    apiKeyTier: keyTier,
   });
 
   return JSON.parse(response.text || "{}");
@@ -986,7 +997,9 @@ export async function refreshArticleForTargetYear(params: {
   targetYear: string;
   apiKey?: string;
 }) {
-  const genAI = getServerGeminiClient(params.apiKey);
+  if (!resolveGeminiKeyConfig(params.apiKey).hasAnyKey) {
+    throw new Error("Gemini API key is not configured on the server.");
+  }
   const cleanYear = String(params.targetYear || new Date().getFullYear()).trim();
   const compactContent = compactHtmlAttributes(params.content, 16000);
   const quota = getQuotaStatus();
@@ -1030,23 +1043,30 @@ INSTRUCTIONS:
   }
 
   let response;
+  let refreshKeyTier: "FREE" | "PAID" = "PAID";
   try {
-    response = await genAI.models.generateContent({
+    const wf = await generateContentWithWaterfall({
       model: modelName,
       contents: prompt,
       config,
+      customPaidApiKey: params.apiKey,
     });
+    response = wf.response;
+    refreshKeyTier = wf.keyTier;
   } catch (err: any) {
     const lower = String(err?.message || "").toLowerCase();
     if ((lower.includes("402") || lower.includes("prepayment credits") || lower.includes("429")) && (modelName !== "gemini-3.1-flash-lite" || Boolean(config.tools))) {
       if (lower.includes("402") || lower.includes("prepayment credits")) markServerCreditDepleted();
       modelName = "gemini-3.1-flash-lite";
       const { thinkingConfig: _t, tools: _g, ...fallbackConfig } = config;
-      response = await genAI.models.generateContent({
+      const wf = await generateContentWithWaterfall({
         model: modelName,
         contents: prompt,
         config: fallbackConfig,
+        customPaidApiKey: params.apiKey,
       });
+      response = wf.response;
+      refreshKeyTier = wf.keyTier;
     } else {
       throw err;
     }
@@ -1059,6 +1079,7 @@ INSTRUCTIONS:
     promptTokens: response.usageMetadata?.promptTokenCount || 900,
     candidatesTokens: response.usageMetadata?.candidatesTokenCount || 900,
     hasCustomKey,
+    apiKeyTier: refreshKeyTier,
   });
 
   return JSON.parse(response.text || "{}");

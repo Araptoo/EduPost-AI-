@@ -9,14 +9,19 @@ import {
   NotesCurriculumHierarchy,
   NotesExtractionSession,
   NotesFileType,
+  NotesInputMode,
   NotesLessonUnit,
   NotesMediaItem,
   NotesSplitMode,
 } from "../src/types";
 import {
+  buildCleanExportFilename,
   buildCurriculumUnitSlug,
   buildDefaultHierarchy,
   computeSequentialMenuOrder,
+  computeTargetWordCountForUnit,
+  dedupeLeadGradeSubjectTitle,
+  getKicdWeeklyBaseline,
   inferSchoolLevelFromGrade,
   normalizeCanonicalStrand,
   normalizeGradeLabel,
@@ -51,7 +56,7 @@ export function isValidSafeId(id: string): boolean {
 export function isValidMediaFileName(name: string): boolean {
   return (
     typeof name === "string" &&
-    /^[a-zA-Z0-9._-]{3,140}\.(webp|png|jpg|jpeg|gif)$/i.test(name) &&
+    /^[a-zA-Z0-9._-]{3,140}\.(webp|png|jpg|jpeg|gif|svg)$/i.test(name) &&
     !name.includes("..")
   );
 }
@@ -78,16 +83,34 @@ function resolveSessionPath(sessionId: string): string {
 
 export function saveStoredSession(session: StoredNotesSession): void {
   const file = resolveSessionPath(session.id);
-  const tmp = file + ".tmp";
-  fs.writeFileSync(tmp, JSON.stringify(session, null, 2), "utf8");
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  const payload = JSON.stringify(session);
+  fs.writeFileSync(tmp, payload, "utf8");
+  try {
+    if (fs.existsSync(file)) {
+      fs.copyFileSync(file, `${file}.bak`);
+    }
+  } catch {
+    // non-fatal backup copy error
+  }
   fs.renameSync(tmp, file);
 }
 
 export function loadStoredSession(sessionId: string): StoredNotesSession | null {
   try {
     const file = resolveSessionPath(sessionId);
-    if (!fs.existsSync(file)) return null;
-    return JSON.parse(fs.readFileSync(file, "utf8")) as StoredNotesSession;
+    if (fs.existsSync(file)) {
+      try {
+        return JSON.parse(fs.readFileSync(file, "utf8")) as StoredNotesSession;
+      } catch (parseErr) {
+        console.warn(`[NotesExtractor] Session JSON unreadable for ${sessionId}, trying backup:`, (parseErr as any)?.message);
+      }
+    }
+    const bak = `${file}.bak`;
+    if (fs.existsSync(bak)) {
+      return JSON.parse(fs.readFileSync(bak, "utf8")) as StoredNotesSession;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -112,6 +135,23 @@ export function listStoredSessions(userId: string, includeAll = false): NotesExt
   } catch {
     return [];
   }
+}
+
+export function deleteStoredSession(
+  sessionId: string,
+  userId: string,
+  isSuperAdmin = false
+): boolean {
+  const existing = loadStoredSession(sessionId);
+  if (!existing) return false;
+  if (!isSuperAdmin && existing.userId !== userId) {
+    throw new Error("Forbidden");
+  }
+  const file = resolveSessionPath(sessionId);
+  if (fs.existsSync(file)) {
+    fs.unlinkSync(file);
+  }
+  return true;
 }
 
 export function toPublicSession(session: StoredNotesSession): NotesExtractionSession {
@@ -155,7 +195,8 @@ function detectFileType(fileName: string): NotesFileType {
   if (ext === ".pptx") return "pptx";
   if (ext === ".csv") return "csv";
   if (ext === ".xlsx" || ext === ".xls") return "xlsx";
-  throw new Error(`Unsupported file format "${ext || "unknown"}". Supported: PDF, Word (.docx), Excel (.xlsx/.xls/.csv), PowerPoint (.pptx).`);
+  if (ext === ".txt" || ext === ".md") return "txt";
+  throw new Error(`Unsupported file format "${ext || "unknown"}". Supported: PDF, Word (.docx), Excel (.xlsx/.xls/.csv), PowerPoint (.pptx), Text (.txt/.md).`);
 }
 
 function inferLevelAndSubject(fileName: string, openingText: string): { level: string; subject: string } {
@@ -322,6 +363,27 @@ function pdfImageToRawBuffer(obj: any): { buffer: Buffer; channels: 1 | 3 | 4; w
   return null;
 }
 
+function buildCleanContextSnippet(rawText: string, maxLen = 480): string {
+  const cleaned = String(rawText || "")
+    .replace(/Download this and other FREE materials from https?:\/\/\S+/gi, " ")
+    .replace(/^\s*(?:\|\s*)?Page\s+\d+\b(?:\s*\|)?/gim, " ")
+    .replace(/\b\d+\s*\|\s*Page\s+\d+\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  const bounded = cleaned.slice(0, maxLen);
+  const lastSentenceEnd = Math.max(
+    bounded.lastIndexOf(". "),
+    bounded.lastIndexOf("! "),
+    bounded.lastIndexOf("? ")
+  );
+  if (lastSentenceEnd >= Math.floor(maxLen * 0.45)) {
+    return bounded.slice(0, lastSentenceEnd + 1).trim();
+  }
+  const lastSpace = bounded.lastIndexOf(" ");
+  return (lastSpace > 40 ? bounded.slice(0, lastSpace) : bounded).trim();
+}
+
 async function extractPdfDocument(
   fileBuffer: Buffer,
   sessionId: string
@@ -331,155 +393,262 @@ async function extractPdfDocument(
   strippedWatermarksCount: number;
   filteredWatermarkImagesCount: number;
 }> {
-  const data = new Uint8Array(fileBuffer);
-  const pdfDoc = await pdfjsLib.getDocument({ data, verbosity: 0 }).promise;
-  const numPages = pdfDoc.numPages;
+  if (!fileBuffer || fileBuffer.length === 0) {
+    throw new Error("The uploaded PDF file is empty (0 bytes).");
+  }
+  const data = new Uint8Array(fileBuffer.buffer, fileBuffer.byteOffset, fileBuffer.byteLength).slice();
 
-  const rawPageTexts: string[] = [];
-  const candidateImages: {
-    pageNumber: number;
-    sig: string;
-    width: number;
-    height: number;
-    channels: 1 | 3 | 4;
-    rawBuffer: Buffer;
-    contextSnippet: string;
-  }[] = [];
-
-  for (let p = 1; p <= numPages; p++) {
-    const page = await pdfDoc.getPage(p);
-    const tc = await page.getTextContent();
-    const text = tc.items
-      .map((item: any) => ("str" in item ? item.str + (item.hasEOL ? "\n" : " ") : ""))
-      .join("");
-    rawPageTexts.push(text);
-
-    try {
-      const opList = await page.getOperatorList();
-      const seenOnPage = new Set<string>();
-      for (let i = 0; i < opList.fnArray.length; i++) {
-        const fn = opList.fnArray[i];
-        if (fn !== pdfjsLib.OPS.paintImageXObject && fn !== pdfjsLib.OPS.paintInlineImageXObject) continue;
-        let obj: any = null;
-        if (fn === pdfjsLib.OPS.paintInlineImageXObject) {
-          obj = opList.argsArray[i]?.[0];
-        } else {
-          const name = opList.argsArray[i]?.[0];
-          if (!name || seenOnPage.has(name)) continue;
-          seenOnPage.add(name);
-          obj = await new Promise((resolve) => {
-            const timer = setTimeout(() => resolve(null), 1200);
-            const done = (val: any) => {
-              clearTimeout(timer);
-              resolve(val ?? null);
-            };
-            try {
-              if (page.objs.has(name)) {
-                page.objs.get(name, done);
-                return;
-              }
-              if (page.commonObjs.has(name)) {
-                page.commonObjs.get(name, done);
-                return;
-              }
-              page.objs.get(name, done);
-            } catch {
-              done(null);
-            }
-          });
-        }
-        const converted = pdfImageToRawBuffer(obj);
-        if (!converted) continue;
-        if (converted.width < 110 || converted.height < 80) continue;
-
-        const digest = crypto
-          .createHash("sha1")
-          .update(converted.buffer.subarray(0, Math.min(8192, converted.buffer.length)))
-          .digest("hex")
-          .slice(0, 12);
-        const sig = `${converted.width}x${converted.height}:${converted.buffer.length}:${digest}`;
-
-        candidateImages.push({
-          pageNumber: p,
-          sig,
-          width: converted.width,
-          height: converted.height,
-          channels: converted.channels,
-          rawBuffer: converted.buffer,
-          contextSnippet: text
-            .replace(/Download this and other FREE materials from https?:\/\/\S+/gi, "")
-            .replace(/\s+/g, " ")
-            .trim()
-            .slice(0, 260),
-        });
-      }
-    } catch (opErr) {
-      console.warn(`[NotesExtractor] Page ${p} operatorList skipped:`, (opErr as any)?.message || opErr);
+  let pdfDoc: any = null;
+  try {
+    pdfDoc = await pdfjsLib.getDocument({
+      data,
+      verbosity: 0,
+      disableFontFace: true,
+      useSystemFonts: true,
+      isEvalSupported: false,
+      stopAtErrors: false,
+      ignoreErrors: true,
+    } as any).promise;
+  } catch (loadErr: any) {
+    const rawMsg = String(loadErr?.message || loadErr || "");
+    if (/password/i.test(rawMsg) || loadErr?.name === "PasswordException") {
+      throw new Error("This PDF is password-protected or encrypted. Remove the password and upload again.");
     }
+    if (/invalid pdf|format error|corrupt/i.test(rawMsg)) {
+      throw new Error("This PDF appears corrupted or malformed. Re-export or print it to PDF and try again.");
+    }
+    throw new Error(`Could not open PDF: ${rawMsg.slice(0, 180) || "unreadable file structure"}.`);
   }
 
-  const { cleanedPages, strippedCount } = stripPageArtifacts(rawPageTexts);
-
-  // Detect repeating watermark/logo images across pages
-  const sigCounts = new Map<string, number>();
-  for (const img of candidateImages) {
-    sigCounts.set(img.sig, (sigCounts.get(img.sig) || 0) + 1);
-  }
+  const MAX_EXTRACTED_IMAGES = 90;
+  const MAX_IMAGES_PER_PAGE = 24;
+  const numPages = pdfDoc.numPages;
 
   const mediaDir = path.resolve(MEDIA_ROOT, sessionId);
   if (!fs.existsSync(mediaDir)) {
     fs.mkdirSync(mediaDir, { recursive: true });
   }
 
-  const media: NotesMediaItem[] = [];
+  const rawPageTexts: string[] = [];
+  const sigCounts = new Map<string, number>();
+  const sigMeta = new Map<string, { width: number; height: number; pages: number[] }>();
+  const savedBySig = new Map<string, { mediaId: string; fileName: string; destPath: string; item: NotesMediaItem }[]>();
   const pageMediaMap = new Map<number, string[]>();
+  const skippedRepeatSigs = new Set<string>();
   let filteredWatermarkImagesCount = 0;
-
   let imgSeq = 0;
-  for (const cand of candidateImages) {
-    const repeats = sigCounts.get(cand.sig) || 1;
+  let totalSavedImages = 0;
+
+  try {
+    for (let p = 1; p <= numPages; p++) {
+      let page: any = null;
+      let text = "";
+      try {
+        page = await pdfDoc.getPage(p);
+        try {
+          const tc = await page.getTextContent();
+          text = tc.items
+            .map((item: any) => ("str" in item ? item.str + (item.hasEOL ? "\n" : " ") : ""))
+            .join("");
+        } catch (tcErr: any) {
+          console.warn(`[NotesExtractor] Page ${p} text extraction warning:`, tcErr?.message || tcErr);
+          text = "";
+        }
+        rawPageTexts.push(text);
+
+        // Extract images directly to disk per page to avoid pinning hundreds of raw RGBA buffers in RAM
+        if (totalSavedImages < MAX_EXTRACTED_IMAGES) {
+          try {
+            const opList = await page.getOperatorList();
+            const seenOnPage = new Set<string>();
+            let inspectedOnPage = 0;
+            let pageObjErrors = 0;
+
+            for (let i = 0; i < opList.fnArray.length; i++) {
+              if (inspectedOnPage >= MAX_IMAGES_PER_PAGE || pageObjErrors >= 3) break;
+              if (totalSavedImages >= MAX_EXTRACTED_IMAGES) break;
+              const fn = opList.fnArray[i];
+              if (fn !== pdfjsLib.OPS.paintImageXObject && fn !== pdfjsLib.OPS.paintInlineImageXObject) continue;
+              inspectedOnPage++;
+
+              let obj: any = null;
+              if (fn === pdfjsLib.OPS.paintInlineImageXObject) {
+                obj = opList.argsArray[i]?.[0];
+              } else {
+                const name = opList.argsArray[i]?.[0];
+                if (!name || seenOnPage.has(name)) continue;
+                seenOnPage.add(name);
+                obj = await new Promise((resolve) => {
+                  const timer = setTimeout(() => resolve(null), 400);
+                  const done = (val: any) => {
+                    clearTimeout(timer);
+                    resolve(val ?? null);
+                  };
+                  try {
+                    if (page.objs.has(name)) {
+                      page.objs.get(name, done);
+                      return;
+                    }
+                    if (page.commonObjs.has(name)) {
+                      page.commonObjs.get(name, done);
+                      return;
+                    }
+                    page.objs.get(name, done);
+                  } catch {
+                    done(null);
+                  }
+                });
+                if (!obj) pageObjErrors++;
+              }
+
+              const converted = pdfImageToRawBuffer(obj);
+              if (!converted) continue;
+              if (converted.width < 110 || converted.height < 80) continue;
+              if (converted.width > 4200 || converted.height > 4200) continue;
+
+              const digest = crypto
+                .createHash("sha1")
+                .update(converted.buffer.subarray(0, Math.min(8192, converted.buffer.length)))
+                .digest("hex")
+                .slice(0, 12);
+              const sig = `${converted.width}x${converted.height}:${converted.buffer.length}:${digest}`;
+
+              const nextCount = (sigCounts.get(sig) || 0) + 1;
+              sigCounts.set(sig, nextCount);
+              const meta = sigMeta.get(sig) || { width: converted.width, height: converted.height, pages: [] };
+              meta.pages.push(p);
+              sigMeta.set(sig, meta);
+
+              // Skip immediately if already identified as repeating watermark/logo
+              const isKnownLogo =
+                skippedRepeatSigs.has(sig) ||
+                (nextCount >= 2 && converted.width <= 420 && converted.height <= 125) ||
+                (numPages >= 4 && nextCount >= 3 && nextCount >= Math.max(3, Math.ceil(numPages * 0.2)));
+
+              if (isKnownLogo) {
+                if (!skippedRepeatSigs.has(sig)) {
+                  skippedRepeatSigs.add(sig);
+                  // Remove any previously saved duplicates of this repeating logo
+                  const prior = savedBySig.get(sig);
+                  if (prior) {
+                    for (const saved of prior) {
+                      filteredWatermarkImagesCount++;
+                      try {
+                        if (fs.existsSync(saved.destPath)) fs.unlinkSync(saved.destPath);
+                      } catch {
+                        // ignore cleanup error
+                      }
+                    }
+                    savedBySig.delete(sig);
+                    totalSavedImages = Math.max(0, totalSavedImages - prior.length);
+                  }
+                }
+                filteredWatermarkImagesCount++;
+                continue;
+              }
+
+              // Skip duplicate copy of exact same image after first occurrence if already saved twice
+              const existingForSig = savedBySig.get(sig);
+              if (existingForSig && existingForSig.length >= 2) {
+                filteredWatermarkImagesCount++;
+                continue;
+              }
+
+              imgSeq++;
+              const mediaId = `img_p${p}_${imgSeq}`;
+              const originalFileName = `${mediaId}.webp`;
+              const destPath = path.resolve(mediaDir, originalFileName);
+
+              try {
+                await sharp(converted.buffer, {
+                  raw: { width: converted.width, height: converted.height, channels: converted.channels },
+                })
+                  .resize({ width: 1280, withoutEnlargement: true })
+                  .webp({ quality: 86 })
+                  .toFile(destPath);
+
+                const url = `/api/notes-media/${encodeURIComponent(sessionId)}/${encodeURIComponent(originalFileName)}`;
+                const item: NotesMediaItem = {
+                  mediaId,
+                  originalFileName,
+                  seoFileName: originalFileName,
+                  url,
+                  sourceLocation: `Page ${p}`,
+                  sourcePage: p,
+                  width: converted.width,
+                  height: converted.height,
+                  contextSnippet: buildCleanContextSnippet(text, 480),
+                };
+
+                const bucket = savedBySig.get(sig) || [];
+                bucket.push({ mediaId, fileName: originalFileName, destPath, item });
+                savedBySig.set(sig, bucket);
+                totalSavedImages++;
+              } catch (sharpErr) {
+                console.warn(`[NotesExtractor] Sharp save failed for ${mediaId}:`, (sharpErr as any)?.message || sharpErr);
+              }
+            }
+          } catch (opErr) {
+            console.warn(`[NotesExtractor] Page ${p} operatorList skipped:`, (opErr as any)?.message || opErr);
+          }
+        }
+      } catch (pageErr) {
+        console.warn(`[NotesExtractor] Page ${p} skipped due to parse error:`, (pageErr as any)?.message || pageErr);
+        if (rawPageTexts.length < p) rawPageTexts.push("");
+      } finally {
+        try {
+          page?.cleanup?.();
+        } catch {
+          // ignore page cleanup error
+        }
+      }
+    }
+  } finally {
+    try {
+      await pdfDoc?.destroy?.();
+    } catch {
+      // ignore destroy error
+    }
+  }
+
+  const { cleanedPages, strippedCount } = stripPageArtifacts(rawPageTexts);
+
+  // Final pass: filter any signature that crossed the repeating-logo threshold late in the document
+  const media: NotesMediaItem[] = [];
+  for (const [sig, savedList] of savedBySig.entries()) {
+    const count = sigCounts.get(sig) || savedList.length;
+    const meta = sigMeta.get(sig);
     const isRepeatingLogo =
-      (numPages >= 4 && repeats >= 3 && repeats >= numPages * 0.2) ||
-      (repeats >= 2 && cand.width <= 420 && cand.height <= 125);
+      skippedRepeatSigs.has(sig) ||
+      (numPages >= 4 && count >= 3 && count >= numPages * 0.2) ||
+      (meta && count >= 2 && meta.width <= 420 && meta.height <= 125);
 
     if (isRepeatingLogo) {
-      filteredWatermarkImagesCount++;
+      for (const saved of savedList) {
+        filteredWatermarkImagesCount++;
+        try {
+          if (fs.existsSync(saved.destPath)) fs.unlinkSync(saved.destPath);
+        } catch {
+          // ignore
+        }
+      }
       continue;
     }
 
-    imgSeq++;
-    const mediaId = `img_p${cand.pageNumber}_${imgSeq}`;
-    const originalFileName = `${mediaId}.webp`;
-    const destPath = path.resolve(mediaDir, originalFileName);
-
-    try {
-      await sharp(cand.rawBuffer, {
-        raw: { width: cand.width, height: cand.height, channels: cand.channels },
-      })
-        .resize({ width: 1280, withoutEnlargement: true })
-        .webp({ quality: 88 })
-        .toFile(destPath);
-
-      const url = `/api/notes-media/${encodeURIComponent(sessionId)}/${encodeURIComponent(originalFileName)}`;
-      media.push({
-        mediaId,
-        originalFileName,
-        seoFileName: originalFileName,
-        url,
-        sourceLocation: `Page ${cand.pageNumber}`,
-        sourcePage: cand.pageNumber,
-        width: cand.width,
-        height: cand.height,
-        contextSnippet: cand.contextSnippet,
-      });
-
-      const list = pageMediaMap.get(cand.pageNumber) || [];
-      list.push(mediaId);
-      pageMediaMap.set(cand.pageNumber, list);
-    } catch (sharpErr) {
-      console.warn(`[NotesExtractor] Sharp save failed for ${mediaId}:`, (sharpErr as any)?.message || sharpErr);
+    for (const saved of savedList) {
+      const pageIdx = (saved.item.sourcePage || 1) - 1;
+      const cleanPage = cleanedPages[pageIdx];
+      if (cleanPage) {
+        saved.item.contextSnippet = buildCleanContextSnippet(cleanPage, 480);
+      }
+      media.push(saved.item);
+      const list = pageMediaMap.get(saved.item.sourcePage || 1) || [];
+      list.push(saved.item.mediaId);
+      pageMediaMap.set(saved.item.sourcePage || 1, list);
     }
   }
+
+  media.sort((a, b) => (a.sourcePage || 0) - (b.sourcePage || 0));
 
   const pages: RawExtractedPage[] = cleanedPages.map((text, idx) => ({
     locationLabel: `Page ${idx + 1}`,
@@ -764,7 +933,7 @@ async function extractPptxDocument(
           zipPath: normalizedZipPath,
           buf,
           sig,
-          contextSnippet: paragraphs.join(" ").slice(0, 240),
+          contextSnippet: buildCleanContextSnippet(paragraphs.join(" "), 480),
         });
       }
     }
@@ -895,6 +1064,70 @@ interface RawSegment {
   isFrontMatter?: boolean;
 }
 
+export function inferStrandMetadataFromContent(
+  sourceText: string,
+  fallbackSubject: string,
+  hintName = ""
+): {
+  strandNumber: string;
+  strandCode: string;
+  strandTitle: string;
+  canonicalStrandTitle: string;
+} {
+  const sample = String(sourceText || "").slice(0, 24000);
+  const counts = new Map<string, number>();
+
+  for (const m of sample.matchAll(/(?:^|\n)\s*(?:#{1,4}\s*)?(\d+)\.(\d+)(?:\.\d+)?\s+[A-Z]/g)) {
+    const major = m[1];
+    if (major === "0" || Number(major) > 20) continue;
+    counts.set(major, (counts.get(major) || 0) + 1);
+  }
+
+  let dominantMajor = "";
+  let bestCount = 0;
+  for (const [maj, cnt] of counts.entries()) {
+    if (cnt > bestCount) {
+      bestCount = cnt;
+      dominantMajor = maj;
+    }
+  }
+
+  const explicitMatch =
+    sample.match(/\bSTRAND\s+(\d+(?:\.\d+)?)\s*[:.\-–—]?\s*([A-Z][^\n]{2,80})?/i) ||
+    hintName.match(/\bSTRAND[\s_-]+(\d+(?:\.\d+)?)(?:[\s_-]+([A-Za-z][^\n.]{2,60}))?/i);
+
+  let strandNumber = dominantMajor || "1";
+  let strandTitle = fallbackSubject;
+
+  if (explicitMatch) {
+    const rawCode = explicitMatch[1].trim();
+    let majorPart = rawCode.split(".")[0];
+    if (/^[1-9]0$/.test(majorPart)) {
+      const candidate = majorPart[0];
+      if (counts.has(candidate) || !counts.has(majorPart)) {
+        majorPart = candidate;
+      }
+    }
+    strandNumber = dominantMajor && (counts.get(dominantMajor) || 0) >= 3 ? dominantMajor : majorPart;
+    const rawTitle = String(explicitMatch[2] || "")
+      .replace(/\b(?:notes?|guide|cbc|cbe)\b.*$/i, "")
+      .replace(/[:.\-–—\s]+$/, "")
+      .trim();
+    if (rawTitle && rawTitle.length >= 3 && rawTitle.length <= 75 && !/^(notes|study|grade)$/i.test(rawTitle)) {
+      strandTitle = rawTitle;
+    }
+  }
+
+  const strandCode = `${strandNumber}.0`;
+  const canonical = normalizeCanonicalStrand(strandCode, strandTitle);
+  return {
+    strandNumber,
+    strandCode: canonical.strandCode,
+    strandTitle: canonical.strandTitle,
+    canonicalStrandTitle: canonical.canonicalLabel,
+  };
+}
+
 function buildSegmentedUnits(params: {
   pages: RawExtractedPage[];
   level: string;
@@ -976,10 +1209,14 @@ function buildSegmentedUnits(params: {
     return false;
   };
 
+  const inferredOpeningStrand = inferStrandMetadataFromContent(
+    pages.slice(0, 6).map((p) => p.text).join("\n"),
+    subject
+  );
   const segments: RawSegment[] = [];
   const strandTitleByMajor = new Map<string, string>();
-  let currentStrandCode = "1.0";
-  let currentStrandTitle = subject;
+  let currentStrandCode = inferredOpeningStrand.strandCode;
+  let currentStrandTitle = inferredOpeningStrand.strandTitle;
 
   let cur: RawSegment = {
     strandCode: "0.0",
@@ -1308,9 +1545,9 @@ function buildSegmentedUnits(params: {
       ? refinedSegments
       : [
           {
-            strandCode: "1.0",
-            strandTitle: subject,
-            subStrandCode: "1.1",
+            strandCode: inferredOpeningStrand.strandCode,
+            strandTitle: inferredOpeningStrand.strandTitle,
+            subStrandCode: `${inferredOpeningStrand.strandNumber}.1`,
             title: `${level} ${subject} Complete Notes`,
             startPage: pages[0]?.pageNumber || 1,
             endPage: pages[pages.length - 1]?.pageNumber || 1,
@@ -1583,6 +1820,277 @@ export function autoMergeShortUnits(
   };
 }
 
+function inferVisualTierForUnit(
+  title: string,
+  rawText: string
+): "tier1_svg" | "tier2_table" | "tier3_ai" | "none" {
+  const combined = `${title}\n${rawText.slice(0, 2500)}`.toLowerCase();
+  if (
+    /\b(ledger|t-?account|trial\s+balance|cash\s+book|balance\s+sheet|profit\s+and\s+loss|income\s+statement|journal\s+entr|double\s+entry|bank\s+reconciliation|petty\s+cash)\b/.test(
+      combined
+    )
+  ) {
+    return "tier2_table";
+  }
+  if (
+    /\b(demand\s+and\s+supply|supply\s+and\s+demand|equilibrium|circular\s+flow|shift\s+in\s+(?:demand|supply)|titration|burette|pipette|electrolysis|circuit|apparatus|number\s+line|histogram|bar\s+chart|line\s+graph)\b/.test(
+      combined
+    )
+  ) {
+    return "tier1_svg";
+  }
+  if (
+    /\b(lifecycle|life\s+cycle|anatomy|structure|system|diagram|cycle|organs|process|ecosystem|photosynthesis|respiration)\b/.test(
+      combined
+    )
+  ) {
+    return "tier3_ai";
+  }
+  return "none";
+}
+
+/**
+ * Smart Fluff Filter for Curriculum Design & syllabus PDFs:
+ * Extracts actionable Specific Learning Outcomes (SLOs), Suggested Learning Experiences (scope_hints),
+ * and Key Inquiry Questions (KIQs) BEFORE stripping KICD boilerplate blocks (National Goals,
+ * Essence Statements, Core Competencies, Values, PCIs, Assessment Rubrics, Appendix 1 activities, DRAFT watermarks).
+ */
+export function stripCurriculumDesignFluff(
+  text: string,
+  isCurriculumDesignDoc = false
+): {
+  cleanedText: string;
+  slos: string[];
+  scopeHints: string[];
+  kiqs: string[];
+  strippedBlocksCount: number;
+} {
+  const raw = String(text || "");
+  const slos: string[] = [];
+  const scopeHints: string[] = [];
+  const kiqs: string[] = [];
+
+  // Extract SLOs, scope_hints, and KIQs before pruning fluff
+  const sloBlock = raw.match(
+    /Specific\s+Learning\s+Outcomes?\s*[:\-]?\s*([\s\S]{10,1800}?)(?=(?:Suggested\s+Learning|Key\s+Inquiry|Core\s+Competencies|Assessment\s+Rubric|STRAND|SUB-?STRAND|$))/i
+  );
+  if (sloBlock) {
+    for (const line of sloBlock[1].split(/\r?\n/)) {
+      const clean = line.replace(/^[-*•\d.)\s]+/, "").trim();
+      if (clean.length >= 12 && !/by\s+the\s+end\s+of\s+the\s+sub-?strand/i.test(clean)) {
+        slos.push(clean);
+      }
+    }
+  }
+
+  const expBlock = raw.match(
+    /Suggested\s+Learning\s+Experiences?\s*[:\-]?\s*([\s\S]{10,2000}?)(?=(?:Key\s+Inquiry|Core\s+Competencies|Assessment\s+Rubric|STRAND|SUB-?STRAND|$))/i
+  );
+  if (expBlock) {
+    for (const line of expBlock[1].split(/\r?\n/)) {
+      const clean = line.replace(/^[-*•\d.)\s]+/, "").trim();
+      // Keep domain-concrete hints, drop generic pedagogical filler like "role play", "talking walls", "songs"
+      if (
+        clean.length >= 15 &&
+        !/\b(?:talking\s+walls?|learning\s+corners?|drama\s+festivals?|sing\s+songs?|debate\s+in\s+groups)\b/i.test(
+          clean
+        )
+      ) {
+        scopeHints.push(clean);
+      }
+    }
+  }
+
+  const kiqBlock = raw.match(
+    /Key\s+Inquiry\s+Questions?\s*[:\-]?\s*([\s\S]{8,1000}?)(?=(?:Core\s+Competencies|Suggested\s+Learning|Assessment\s+Rubric|Values|STRAND|SUB-?STRAND|$))/i
+  );
+  if (kiqBlock) {
+    for (const line of kiqBlock[1].split(/\r?\n/)) {
+      const clean = line.replace(/^[-*•\d.)\s]+/, "").trim();
+      if (clean.length >= 10 && clean.includes("?")) {
+        kiqs.push(clean);
+      }
+    }
+  }
+
+  const hasFluffMarkers =
+    isCurriculumDesignDoc ||
+    /\b(?:National\s+Goals\s+of\s+Education|Essence\s+Statement|Core\s+Competencies\s+to\s+be\s+Developed|Assessment\s+Rubrics?|Appendix\s+1|Exceeds?\s+Expectations)\b/i.test(
+      raw
+    );
+
+  if (!hasFluffMarkers) {
+    return {
+      cleanedText: raw,
+      slos: Array.from(new Set(slos)).slice(0, 12),
+      scopeHints: Array.from(new Set(scopeHints)).slice(0, 12),
+      kiqs: Array.from(new Set(kiqs)).slice(0, 8),
+      strippedBlocksCount: 0,
+    };
+  }
+
+  let strippedBlocksCount = 0;
+  const stopBoundary =
+    "(?=\\n(?:#{1,3}\\s*|(?:STRAND|SUB-?STRAND|Specific\\s+Learning\\s+Outcomes?|Suggested\\s+Learning\\s+Experiences?|Key\\s+Inquiry\\s+Questions?|Core\\s+Competencies|Pertinent|Values|Essence\\s+Statement|General\\s+Learning|Subject\\s+General|Lesson\\s+Allocation|Assessment\\s+Rubrics?|Appendix)\\b)|$)";
+  const blockDropPatterns: RegExp[] = [
+    new RegExp(`(?:^|\\n)#{0,3}\\s*National\\s+Goals\\s+of\\s+Education[\\s\\S]*?${stopBoundary}`, "gi"),
+    new RegExp(`(?:^|\\n)#{0,3}\\s*Essence\\s+Statement[\\s\\S]*?${stopBoundary}`, "gi"),
+    new RegExp(`(?:^|\\n)#{0,3}\\s*(?:Subject\\s+)?General\\s+Learning\\s+Outcomes[\\s\\S]*?${stopBoundary}`, "gi"),
+    new RegExp(`(?:^|\\n)\\s*Core\\s+Competencies\\s+to\\s+be\\s+Developed\\s*:?[\\s\\S]*?${stopBoundary}`, "gi"),
+    new RegExp(`(?:^|\\n)\\s*Pertinent\\s+and\\s+Contemporary\\s+Issues\\s*(?:\\(PCIs\\))?\\s*:?[\\s\\S]*?${stopBoundary}`, "gi"),
+    new RegExp(`(?:^|\\n)\\s*Assessment\\s+Rubrics?\\b[\\s\\S]*?${stopBoundary}`, "gi"),
+    /(?:^|\n)#{0,3}\s*Appendix\s+\d+[\s\S]*?(?=\n#{1,2}\s*STRAND\b|$)/gi,
+  ];
+
+  let cleanedText = raw;
+  for (const rx of blockDropPatterns) {
+    cleanedText = cleanedText.replace(rx, () => {
+      strippedBlocksCount++;
+      return "\n";
+    });
+  }
+
+  // Strip standalone DRAFT watermark lines or talking wall / learning corner bullet lines
+  cleanedText = cleanedText
+    .replace(/^\s*(?:DRAFT|CURRICULUM\s+DESIGN\s+DRAFT|KICD\s+DRAFT)\s*$/gim, () => {
+      strippedBlocksCount++;
+      return "";
+    })
+    .replace(
+      /^.*?\b(?:talking\s+walls?|learning\s+corners?|drama\s+festivals?|parental\s+empowerment\s+and\s+engagement|Community\s+Service\s+Learning\s+\(CSL\)|Exceeds\s+Expectations|Meets\s+Expectations|Approaches\s+Expectations|Below\s+Expectations)\b.*$/gim,
+      () => {
+        strippedBlocksCount++;
+        return "";
+      }
+    )
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+
+  return {
+    cleanedText: cleanedText || raw,
+    slos: Array.from(new Set(slos)).slice(0, 12),
+    scopeHints: Array.from(new Set(scopeHints)).slice(0, 12),
+    kiqs: Array.from(new Set(kiqs)).slice(0, 8),
+    strippedBlocksCount,
+  };
+}
+
+/**
+ * Validation Gate after unit segmentation: flags truncated strand titles,
+ * duplicate sub-strand IDs, or Curriculum Design units missing Specific Learning Outcomes.
+ */
+export function validateExtractedUnits(
+  units: StoredLessonUnit[],
+  resourceType?: string
+): StoredLessonUnit[] {
+  const seenCodes = new Map<string, number>();
+  for (const u of units) {
+    const key = `${u.strandCode}::${u.subStrandCode}`;
+    seenCodes.set(key, (seenCodes.get(key) || 0) + 1);
+  }
+
+  return units.map((u) => {
+    const warnings: string[] = [...(u.validationWarnings || [])];
+    const isCd = /curriculum\s*design/i.test(String(resourceType || ""));
+
+    if (!u.isFrontMatter) {
+      if (!u.strandTitle || u.strandTitle.trim().length < 3 || /\.\.\.$/.test(u.strandTitle.trim())) {
+        warnings.push("Incomplete or truncated strand title detected.");
+      }
+      if ((seenCodes.get(`${u.strandCode}::${u.subStrandCode}`) || 0) > 1) {
+        warnings.push(`Duplicate sub-strand code (${u.subStrandCode}) detected.`);
+      }
+      if (isCd && (!u.slos || u.slos.length === 0)) {
+        warnings.push("Curriculum Design sub-strand has no extracted Specific Learning Outcomes (SLOs).");
+      }
+    }
+
+    return {
+      ...u,
+      visualTier: u.visualTier || inferVisualTierForUnit(u.title, u.rawText),
+      ...(warnings.length > 0 ? { validationWarnings: Array.from(new Set(warnings)) } : {}),
+    };
+  });
+}
+
+/**
+ * Optional native Multimodal PDF parser using gemini-3.5-flash-lite for scanned or complex tabular
+ * Curriculum Design PDFs where pdf.js yields thin text.
+ */
+export async function extractPdfWithGeminiMultimodal(params: {
+  pdfBuffer: Buffer;
+  level: string;
+  subject: string;
+  apiKey?: string;
+}): Promise<{
+  queueItems: {
+    level: string;
+    pathway?: string;
+    learning_area: string;
+    strand_id: string;
+    strand_title: string;
+    sub_strand_id: string;
+    sub_strand_title: string;
+    slos: string[];
+    scope_hints: string[];
+    kiqs: string[];
+    visual_tier: "tier1_svg" | "tier2_table" | "tier3_ai" | "none";
+  }[];
+}> {
+  const apiKey = (params.apiKey || process.env.GEMINI_API_KEY || process.env.API_KEY || "").trim();
+  if (!apiKey || params.pdfBuffer.length > 18 * 1024 * 1024) {
+    return { queueItems: [] };
+  }
+
+  try {
+    const { GoogleGenAI, Type } = await import("@google/genai");
+    const ai = new GoogleGenAI({ apiKey });
+    const response = await ai.models.generateContent({
+      model: "gemini-3.5-flash-lite",
+      contents: [
+        {
+          inlineData: {
+            mimeType: "application/pdf",
+            data: params.pdfBuffer.toString("base64"),
+          },
+        },
+        {
+          text: `Extract ONLY substantive curriculum Strands and Sub-Strands for ${params.level} ${params.subject} as a JSON array. Ignore National Goals, Essence Statement, Core Competencies, Assessment Rubrics, and Appendix 1 classroom filler. Include Specific Learning Outcomes (slos), concrete content hints from Suggested Learning Experiences (scope_hints), Key Inquiry Questions (kiqs), and visual_tier ("tier1_svg" | "tier2_table" | "tier3_ai" | "none").`,
+        },
+      ],
+      config: {
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              level: { type: Type.STRING },
+              pathway: { type: Type.STRING },
+              learning_area: { type: Type.STRING },
+              strand_id: { type: Type.STRING },
+              strand_title: { type: Type.STRING },
+              sub_strand_id: { type: Type.STRING },
+              sub_strand_title: { type: Type.STRING },
+              slos: { type: Type.ARRAY, items: { type: Type.STRING } },
+              scope_hints: { type: Type.ARRAY, items: { type: Type.STRING } },
+              kiqs: { type: Type.ARRAY, items: { type: Type.STRING } },
+              visual_tier: { type: Type.STRING },
+            },
+            required: ["strand_id", "strand_title", "sub_strand_id", "sub_strand_title"],
+          },
+        },
+        maxOutputTokens: 8192,
+      },
+    });
+    const parsed = JSON.parse(response.text || "[]");
+    return { queueItems: Array.isArray(parsed) ? parsed : [] };
+  } catch (err: any) {
+    console.warn("[NotesExtractor] Multimodal PDF extraction fallback skipped:", err?.message || err);
+    return { queueItems: [] };
+  }
+}
+
 export async function extractDocumentSession(params: {
   userId: string;
   fileName: string;
@@ -1624,6 +2132,21 @@ export async function extractDocumentSession(params: {
     extracted = await extractDocxDocument(fileBuffer, sessionId);
   } else if (fileType === "pptx") {
     extracted = await extractPptxDocument(fileBuffer, sessionId);
+  } else if (fileType === "txt") {
+    const rawText = fileBuffer.toString("utf8").replace(/\r\n/g, "\n").trim();
+    extracted = {
+      pages: [
+        {
+          locationLabel: "Page 1",
+          pageNumber: 1,
+          text: rawText,
+          mediaIds: [],
+        },
+      ],
+      media: [],
+      strippedWatermarksCount: 0,
+      filteredWatermarkImagesCount: 0,
+    };
   } else {
     extracted = await extractSpreadsheetDocument(fileBuffer, sessionId, fileType);
   }
@@ -1641,22 +2164,129 @@ export async function extractDocumentSession(params: {
     schoolLevel: schoolLevelOverride,
   });
 
-  let units = buildSegmentedUnits({
-    pages: extracted.pages,
-    level,
-    subject,
-    splitMode,
-  });
+  const isCdMode = hierarchy.resourceType === "Curriculum Design";
+  let extraFluffStripped = 0;
+
+  // Optional native multimodal fallback for scanned Curriculum Design PDFs yielding < 90 chars/page
+  const avgCharsPerPage =
+    extracted.pages.length > 0
+      ? extracted.pages.reduce((sum, p) => sum + p.text.trim().length, 0) / extracted.pages.length
+      : 0;
+  let multimodalUnits: StoredLessonUnit[] = [];
+  if (fileType === "pdf" && avgCharsPerPage < 90 && (process.env.GEMINI_API_KEY || process.env.API_KEY)) {
+    const mm = await extractPdfWithGeminiMultimodal({
+      pdfBuffer: fileBuffer,
+      level,
+      subject,
+    });
+    if (mm.queueItems.length > 0) {
+      multimodalUnits = mm.queueItems.map((q, idx) => {
+        const canonical = normalizeCanonicalStrand(q.strand_id || "1.0", q.strand_title);
+        const subCode = String(q.sub_strand_id || `${idx + 1}.1`).trim();
+        const subTitle = normalizeSubStrandTitle(subCode, q.sub_strand_title);
+        const bodyLines = [
+          `STRAND ${canonical.strandCode}: ${canonical.strandTitle}`,
+          `SUB-STRAND ${subCode}: ${subTitle}`,
+          q.slos?.length ? `Specific Learning Outcomes:\n${q.slos.map((s) => `- ${s}`).join("\n")}` : "",
+          q.scope_hints?.length ? `Core Scope & Experiences:\n${q.scope_hints.map((s) => `- ${s}`).join("\n")}` : "",
+          q.kiqs?.length ? `Key Inquiry Questions:\n${q.kiqs.map((s) => `- ${s}`).join("\n")}` : "",
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+        return {
+          id: `unit_${idx + 1}_${crypto.randomBytes(3).toString("hex")}`,
+          index: idx,
+          strandCode: canonical.strandCode,
+          strandTitle: canonical.strandTitle,
+          canonicalStrandTitle: canonical.canonicalLabel,
+          subStrandCode: subCode,
+          title: subTitle,
+          slug: buildCurriculumUnitSlug({
+            grade: level,
+            subject,
+            subStrandCode: subCode,
+            title: subTitle,
+          }),
+          menuOrder: computeSequentialMenuOrder(subCode, idx, false),
+          sourceRange: "Pages 1–" + Math.max(1, extracted.pages.length),
+          sourceCharCount: bodyLines.length,
+          sourceWordCount: countWords(bodyLines),
+          estimatedInputTokens: estimateTokens(bodyLines),
+          rawText: bodyLines,
+          mediaIds: [],
+          selected: true,
+          isFrontMatter: false,
+          slos: q.slos || [],
+          scopeHints: q.scope_hints || [],
+          kiqs: q.kiqs || [],
+          pathway: q.pathway,
+          learningArea: q.learning_area || subject,
+          visualTier:
+            q.visual_tier === "tier1_svg" || q.visual_tier === "tier2_table" || q.visual_tier === "tier3_ai"
+              ? q.visual_tier
+              : inferVisualTierForUnit(subTitle, bodyLines),
+        };
+      });
+    }
+  }
+
+  let units =
+    multimodalUnits.length > 0
+      ? recomputeUnitChain(multimodalUnits)
+      : buildSegmentedUnits({
+          pages: extracted.pages,
+          level,
+          subject,
+          splitMode,
+        }).map((u) => {
+          const filtered = stripCurriculumDesignFluff(u.rawText, isCdMode);
+          extraFluffStripped += filtered.strippedBlocksCount;
+          const cleanBody = filtered.cleanedText || u.rawText;
+          return {
+            ...u,
+            rawText: cleanBody,
+            sourceCharCount: cleanBody.length,
+            sourceWordCount: countWords(cleanBody),
+            estimatedInputTokens: estimateTokens(cleanBody),
+            ...(filtered.slos.length ? { slos: filtered.slos } : {}),
+            ...(filtered.scopeHints.length ? { scopeHints: filtered.scopeHints } : {}),
+            ...(filtered.kiqs.length ? { kiqs: filtered.kiqs } : {}),
+            learningArea: subject,
+          };
+        });
 
   if (shouldAutoMerge) {
     units = autoMergeShortUnits(units, autoMergeMinWords).units;
   }
+  units = validateExtractedUnits(units, hierarchy.resourceType);
+
+  const baseline = getKicdWeeklyBaseline(hierarchy.schoolLevel || level, subject);
+  const substantiveCount = Math.max(1, units.filter((u) => !u.isFrontMatter).length);
+  units = units.map((u) => {
+    const lessonMatch = u.rawText.match(/\b(?:lessons?\s*allocation|number\s*of\s*lessons|lessons?)\s*[:\-]?\s*(\d{1,2})\b/i);
+    const allocatedLessons = lessonMatch ? Math.min(40, Math.max(1, Number(lessonMatch[1]))) : u.allocatedLessons;
+    return {
+      ...u,
+      allocatedLessons,
+      targetWordCount: computeTargetWordCountForUnit({
+        grade: level,
+        schoolLevel: hierarchy.schoolLevel,
+        subject,
+        allocatedLessons,
+        totalUnitsInBook: substantiveCount,
+        sourceWordCount: u.sourceWordCount,
+        isFrontMatter: u.isFrontMatter,
+      }),
+    };
+  });
+  const bookTargetWordCount = units.reduce((sum, u) => sum + (u.targetWordCount || 0), 0);
 
   const now = Date.now();
   const session: StoredNotesSession = {
     id: sessionId,
     userId,
     fileName,
+    sourceFileNames: [fileName],
     fileType,
     fileSizeBytes: fileBuffer.length,
     pageOrSlideCount: extracted.pages.length,
@@ -1664,7 +2294,11 @@ export async function extractDocumentSession(params: {
     subject,
     hierarchy,
     splitMode,
-    strippedWatermarksCount: extracted.strippedWatermarksCount,
+    outputPackaging: "single",
+    inputMode: isCdMode ? "KICD_CURRICULUM_DESIGN" : "SAMPLE_EXISTING_NOTES",
+    kicdWeeklyLessons: baseline.weeklyLessons,
+    bookTargetWordCount,
+    strippedWatermarksCount: extracted.strippedWatermarksCount + extraFluffStripped,
     filteredWatermarkImagesCount: extracted.filteredWatermarkImagesCount,
     units,
     media: extracted.media,
@@ -1674,6 +2308,537 @@ export async function extractDocumentSession(params: {
 
   saveStoredSession(session);
   return toPublicSession(session);
+}
+
+function extractMatchingReferenceExcerpts(
+  unit: StoredLessonUnit,
+  referenceChunks: { heading: string; text: string }[]
+): string {
+  if (!referenceChunks || referenceChunks.length === 0) return "";
+  const stop = new Set(["the", "and", "for", "with", "from", "this", "that", "into", "notes", "lesson", "strand"]);
+  const tokenize = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]+/g, " ")
+      .split(/\s+/)
+      .filter((w) => w.length >= 4 && !stop.has(w));
+  const unitTokens = new Set([
+    ...tokenize(unit.title),
+    ...tokenize(unit.strandTitle),
+    ...tokenize((unit.scopeHints || []).join(" ")),
+  ]);
+  const scored = referenceChunks
+    .map((chunk) => {
+      let score = 0;
+      if (unit.subStrandCode && chunk.text.includes(unit.subStrandCode)) score += 20;
+      if (chunk.heading.toLowerCase().includes(unit.title.toLowerCase().slice(0, 14))) score += 12;
+      const chunkTokens = tokenize(`${chunk.heading} ${chunk.text.slice(0, 1500)}`);
+      for (const ct of chunkTokens) {
+        if (unitTokens.has(ct)) score += 2;
+      }
+      return { chunk, score };
+    })
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 3);
+
+  return scored
+    .map((x) => `[${x.chunk.heading}]\n${x.chunk.text.slice(0, 4500)}`)
+    .join("\n\n---\n\n")
+    .slice(0, 12000);
+}
+
+/**
+ * Extracts one or more uploaded documents in exact user order, supporting Tri-Mode Ingestion Gate:
+ * - KICD_CURRICULUM_DESIGN: KICD Curriculum Design PDF as Master Blueprint
+ * - SAMPLE_EXISTING_NOTES: Sample existing notes/slides/word doc
+ * - HYBRID_DUAL_INPUT: KICD Curriculum Design as Master Blueprint + Sample Existing Notes as Reference Fact & Depth Bank
+ */
+export async function extractMultiDocumentSession(params: {
+  userId: string;
+  files: { fileName: string; fileBuffer: Buffer }[];
+  blueprintFiles?: { fileName: string; fileBuffer: Buffer }[];
+  referenceFiles?: { fileName: string; fileBuffer: Buffer }[];
+  inputMode?: NotesInputMode;
+  levelOverride?: string;
+  subjectOverride?: string;
+  resourceTypeOverride?: string;
+  schoolLevelOverride?: string;
+  splitMode?: NotesSplitMode;
+  outputPackaging?: "single" | "merge" | "split";
+  autoMergeShortUnits?: boolean;
+  autoMergeMinWords?: number;
+  kicdReference?: NotesExtractionSession["kicdReference"];
+}): Promise<NotesExtractionSession> {
+  ensureDirs();
+  const {
+    userId,
+    files,
+    blueprintFiles = [],
+    referenceFiles = [],
+    inputMode: requestedInputMode,
+    levelOverride,
+    subjectOverride,
+    resourceTypeOverride,
+    schoolLevelOverride,
+    splitMode = "sub_strands",
+    outputPackaging = files.length > 1 ? "merge" : "single",
+    autoMergeShortUnits: shouldAutoMerge = false,
+    autoMergeMinWords = 280,
+    kicdReference,
+  } = params;
+
+  const allIncomingFiles =
+    files && files.length > 0 ? files : [...blueprintFiles, ...referenceFiles];
+  if (!allIncomingFiles || allIncomingFiles.length === 0) {
+    throw new Error("No files provided for extraction.");
+  }
+
+  // Handle explicit single-file non-hybrid case fast
+  if (
+    allIncomingFiles.length === 1 &&
+    outputPackaging !== "merge" &&
+    requestedInputMode !== "HYBRID_DUAL_INPUT"
+  ) {
+    const single = await extractDocumentSession({
+      userId,
+      fileName: allIncomingFiles[0].fileName,
+      fileBuffer: allIncomingFiles[0].fileBuffer,
+      levelOverride,
+      subjectOverride,
+      resourceTypeOverride:
+        requestedInputMode === "KICD_CURRICULUM_DESIGN"
+          ? resourceTypeOverride || "Curriculum Design"
+          : resourceTypeOverride,
+      schoolLevelOverride,
+      splitMode,
+      autoMergeShortUnits: shouldAutoMerge,
+      autoMergeMinWords,
+    });
+    const stored = loadStoredSession(single.id);
+    if (stored) {
+      stored.outputPackaging = outputPackaging;
+      if (requestedInputMode) stored.inputMode = requestedInputMode;
+      if (kicdReference) stored.kicdReference = kicdReference;
+      saveStoredSession(stored);
+      return toPublicSession(stored);
+    }
+    return single;
+  }
+
+  const sessionId = `ns_${Date.now()}_${crypto.randomBytes(4).toString("hex")}`;
+
+  const extractSingleBuffer = async (item: { fileName: string; fileBuffer: Buffer }) => {
+    const fileType = detectFileType(item.fileName);
+    if (fileType === "pdf") return await extractPdfDocument(item.fileBuffer, sessionId);
+    if (fileType === "docx") return await extractDocxDocument(item.fileBuffer, sessionId);
+    if (fileType === "pptx") return await extractPptxDocument(item.fileBuffer, sessionId);
+    if (fileType === "txt") {
+      return {
+        pages: [
+          {
+            locationLabel: item.fileName,
+            pageNumber: 1,
+            text: item.fileBuffer.toString("utf8").replace(/\r\n/g, "\n").trim(),
+            mediaIds: [] as string[],
+          },
+        ],
+        media: [] as NotesMediaItem[],
+        strippedWatermarksCount: 0,
+        filteredWatermarkImagesCount: 0,
+      };
+    }
+    return await extractSpreadsheetDocument(item.fileBuffer, sessionId, fileType);
+  };
+
+  // Determine effective Tri-Mode blueprint vs reference split
+  let effectiveBlueprintFiles = blueprintFiles;
+  let effectiveReferenceFiles = referenceFiles;
+  if (
+    requestedInputMode === "HYBRID_DUAL_INPUT" &&
+    effectiveBlueprintFiles.length === 0 &&
+    allIncomingFiles.length >= 2
+  ) {
+    // Auto-partition uploaded files when user dropped multiple files into generic dropzone under Hybrid Mode
+    const cdIdx = allIncomingFiles.findIndex((f) => /curriculum|design|kicd|syllabus/i.test(f.fileName));
+    const bpIdx = cdIdx >= 0 ? cdIdx : 0;
+    effectiveBlueprintFiles = [allIncomingFiles[bpIdx]];
+    effectiveReferenceFiles = allIncomingFiles.filter((_, idx) => idx !== bpIdx);
+  }
+
+  const resolvedInputMode: NotesInputMode =
+    requestedInputMode ||
+    (effectiveBlueprintFiles.length > 0 && effectiveReferenceFiles.length > 0
+      ? "HYBRID_DUAL_INPUT"
+      : resourceTypeOverride === "Curriculum Design"
+      ? "KICD_CURRICULUM_DESIGN"
+      : "SAMPLE_EXISTING_NOTES");
+
+  // HYBRID_DUAL_INPUT: Blueprint files supply structure/SLOs; Reference files supply Kenyan examples, statutory citations & calculations
+  if (resolvedInputMode === "HYBRID_DUAL_INPUT" && effectiveBlueprintFiles.length > 0) {
+    const bpPages: RawExtractedPage[] = [];
+    const combinedMedia: NotesMediaItem[] = [];
+    let totalSizeBytes = 0;
+    let totalStripped = 0;
+    let totalFilteredImgs = 0;
+    let nextPageNum = 1;
+    const sourceFileNames: string[] = [];
+
+    for (const bp of effectiveBlueprintFiles) {
+      totalSizeBytes += bp.fileBuffer.length;
+      sourceFileNames.push(bp.fileName);
+      const ex = await extractSingleBuffer(bp);
+      totalStripped += ex.strippedWatermarksCount;
+      totalFilteredImgs += ex.filteredWatermarkImagesCount;
+      for (const p of ex.pages) {
+        bpPages.push({
+          locationLabel: `${bp.fileName} (${p.locationLabel})`,
+          pageNumber: nextPageNum++,
+          text: p.text,
+          mediaIds: p.mediaIds,
+        });
+      }
+      combinedMedia.push(...ex.media);
+    }
+
+    const referenceChunks: { heading: string; text: string }[] = [];
+    const referenceNames: string[] = [];
+    for (const rf of effectiveReferenceFiles) {
+      totalSizeBytes += rf.fileBuffer.length;
+      sourceFileNames.push(rf.fileName);
+      referenceNames.push(rf.fileName);
+      const ex = await extractSingleBuffer(rf);
+      totalStripped += ex.strippedWatermarksCount;
+      totalFilteredImgs += ex.filteredWatermarkImagesCount;
+      combinedMedia.push(...ex.media);
+      const refText = ex.pages.map((p) => p.text).join("\n\n");
+      const refSections = refText.split(/\n(?=(?:#{1,3}\s+|\d+\.\d+(?:\.\d+)?\s+[A-Z]))/);
+      for (const sec of refSections) {
+        const cleanSec = sec.trim();
+        if (cleanSec.length < 40) continue;
+        const firstLine = cleanSec.split(/\r?\n/)[0].replace(/^#+\s*/, "").trim().slice(0, 120);
+        referenceChunks.push({ heading: firstLine || rf.fileName, text: cleanSec });
+      }
+    }
+
+    const primaryFileName = effectiveBlueprintFiles[0].fileName;
+    const primaryType = detectFileType(primaryFileName);
+    const openingText = bpPages.slice(0, 3).map((p) => p.text).join("\n");
+    const inferred = inferLevelAndSubject(primaryFileName, openingText);
+    const level = normalizeGradeLabel((levelOverride || "").trim() || inferred.level);
+    const subject = (subjectOverride || "").trim() || inferred.subject;
+    const hierarchy = buildDefaultHierarchy({
+      level,
+      subject,
+      fileName: primaryFileName,
+      fileType: primaryType,
+      resourceType: resourceTypeOverride || "Study Notes",
+      schoolLevel: schoolLevelOverride,
+    });
+    const baseline = getKicdWeeklyBaseline(hierarchy.schoolLevel || level, subject);
+
+    let units: StoredLessonUnit[] = buildSegmentedUnits({
+      pages: bpPages,
+      level,
+      subject,
+      splitMode: outputPackaging === "merge" ? "strands" : splitMode,
+    }).map((u) => {
+      const filtered = stripCurriculumDesignFluff(u.rawText, true);
+      totalStripped += filtered.strippedBlocksCount;
+      const cleanBody = filtered.cleanedText || u.rawText;
+      const refContext = extractMatchingReferenceExcerpts(
+        { ...u, scopeHints: filtered.scopeHints },
+        referenceChunks
+      );
+      const lessonMatch = cleanBody.match(/\b(?:lessons?\s*allocation|number\s*of\s*lessons|lessons?)\s*[:\-]?\s*(\d{1,2})\b/i);
+      const allocatedLessons = lessonMatch ? Math.min(40, Math.max(1, Number(lessonMatch[1]))) : undefined;
+      return {
+        ...u,
+        rawText: cleanBody,
+        sourceCharCount: cleanBody.length,
+        sourceWordCount: countWords(cleanBody),
+        estimatedInputTokens: estimateTokens(cleanBody),
+        ...(filtered.slos.length ? { slos: filtered.slos } : {}),
+        ...(filtered.scopeHints.length ? { scopeHints: filtered.scopeHints } : {}),
+        ...(filtered.kiqs.length ? { kiqs: filtered.kiqs } : {}),
+        ...(allocatedLessons ? { allocatedLessons } : {}),
+        ...(refContext ? { referenceContext: refContext } : {}),
+        learningArea: subject,
+      };
+    });
+
+    if (shouldAutoMerge) {
+      units = autoMergeShortUnits(units, autoMergeMinWords).units;
+    }
+    const substantiveCount = Math.max(1, units.filter((u) => !u.isFrontMatter).length);
+    units = validateExtractedUnits(units, "Curriculum Design").map((u) => ({
+      ...u,
+      targetWordCount: computeTargetWordCountForUnit({
+        grade: level,
+        schoolLevel: hierarchy.schoolLevel,
+        subject,
+        allocatedLessons: u.allocatedLessons,
+        totalUnitsInBook: substantiveCount,
+        sourceWordCount: u.sourceWordCount,
+        isFrontMatter: u.isFrontMatter,
+      }),
+    }));
+
+    const now = Date.now();
+    const session: StoredNotesSession = {
+      id: sessionId,
+      userId,
+      fileName: primaryFileName,
+      sourceFileNames,
+      fileType: primaryType,
+      fileSizeBytes: totalSizeBytes,
+      pageOrSlideCount: bpPages.length,
+      level,
+      subject,
+      hierarchy,
+      splitMode,
+      outputPackaging,
+      inputMode: "HYBRID_DUAL_INPUT",
+      blueprintFileNames: effectiveBlueprintFiles.map((b) => b.fileName),
+      referenceFileNames: referenceNames,
+      kicdWeeklyLessons: baseline.weeklyLessons,
+      bookTargetWordCount: units.reduce((sum, u) => sum + (u.targetWordCount || 0), 0),
+      kicdReference,
+      strippedWatermarksCount: totalStripped,
+      filteredWatermarkImagesCount: totalFilteredImgs,
+      units,
+      media: combinedMedia,
+      createdAt: now,
+      updatedAt: now,
+    };
+    saveStoredSession(session);
+    return toPublicSession(session);
+  }
+
+  const combinedPages: RawExtractedPage[] = [];
+  const combinedMedia: NotesMediaItem[] = [];
+  let totalSizeBytes = 0;
+  let totalStripped = 0;
+  let totalFilteredImgs = 0;
+  let nextPageNum = 1;
+  const sourceFileNames: string[] = [];
+
+  for (let fIdx = 0; fIdx < allIncomingFiles.length; fIdx++) {
+    const item = allIncomingFiles[fIdx];
+    totalSizeBytes += item.fileBuffer.length;
+    sourceFileNames.push(item.fileName);
+
+    const extracted = await extractSingleBuffer(item);
+
+    totalStripped += extracted.strippedWatermarksCount;
+    totalFilteredImgs += extracted.filteredWatermarkImagesCount;
+
+    // Prefix section header when merging multiple files so document order is clear
+    const docTitle = path.basename(item.fileName, path.extname(item.fileName)).replace(/[_-]+/g, " ").trim();
+    for (let pIdx = 0; pIdx < extracted.pages.length; pIdx++) {
+      const p = extracted.pages[pIdx];
+      const textWithMarker =
+        outputPackaging === "merge" && allIncomingFiles.length > 1 && pIdx === 0
+          ? `## ${fIdx + 1}. ${docTitle}\n${p.text}`
+          : p.text;
+      combinedPages.push({
+        locationLabel: `${item.fileName} (${p.locationLabel})`,
+        pageNumber: nextPageNum++,
+        text: textWithMarker,
+        mediaIds: p.mediaIds,
+      });
+    }
+    combinedMedia.push(...extracted.media);
+  }
+
+  const primaryFileName =
+    allIncomingFiles.length === 1
+      ? allIncomingFiles[0].fileName
+      : `${path.basename(allIncomingFiles[0].fileName, path.extname(allIncomingFiles[0].fileName))}-merged-${allIncomingFiles.length}-files`;
+  const primaryType = detectFileType(allIncomingFiles[0].fileName);
+  const openingText = combinedPages.slice(0, 3).map((p) => p.text).join("\n");
+  const inferred = inferLevelAndSubject(primaryFileName, openingText);
+  const level = normalizeGradeLabel((levelOverride || "").trim() || inferred.level);
+  const subject = (subjectOverride || "").trim() || inferred.subject;
+  const hierarchy = buildDefaultHierarchy({
+    level,
+    subject,
+    fileName: primaryFileName,
+    fileType: primaryType,
+    resourceType:
+      resolvedInputMode === "KICD_CURRICULUM_DESIGN"
+        ? resourceTypeOverride || "Curriculum Design"
+        : resourceTypeOverride,
+    schoolLevel: schoolLevelOverride,
+  });
+
+  let units: StoredLessonUnit[];
+  const isCdMode =
+    hierarchy.resourceType === "Curriculum Design" ||
+    resolvedInputMode === "KICD_CURRICULUM_DESIGN";
+  if (outputPackaging === "merge") {
+    const rawMergedText = combinedPages.map((p) => p.text).join("\n\n").trim();
+    const filteredMerged = stripCurriculumDesignFluff(rawMergedText, isCdMode);
+    totalStripped += filteredMerged.strippedBlocksCount;
+    const mergedText = filteredMerged.cleanedText || rawMergedText;
+    const allMediaIds = Array.from(new Set(combinedPages.flatMap((p) => p.mediaIds)));
+    const inferredMergedStrand = inferStrandMetadataFromContent(mergedText, subject, primaryFileName);
+    const rawTailTitle =
+      allIncomingFiles.length > 1
+        ? "Combined Study Guide"
+        : path.basename(allIncomingFiles[0].fileName, path.extname(allIncomingFiles[0].fileName)).replace(/[_-]+/g, " ");
+    const mergedTitle = dedupeLeadGradeSubjectTitle(level, subject, rawTailTitle);
+    const mergedSlug = buildCleanExportFilename({
+      grade: level,
+      subject,
+      title: mergedTitle,
+      maxLen: 80,
+    });
+    units = validateExtractedUnits(
+      [
+        {
+          id: `unit_merged_${crypto.randomBytes(3).toString("hex")}`,
+          index: 0,
+          strandCode: inferredMergedStrand.strandCode,
+          strandTitle: inferredMergedStrand.strandTitle,
+          canonicalStrandTitle: inferredMergedStrand.canonicalStrandTitle,
+          subStrandCode: inferredMergedStrand.strandCode,
+          title: mergedTitle,
+          slug: mergedSlug,
+          menuOrder: 10000,
+          sourceRange:
+            combinedPages.length <= 1
+              ? "Page 1"
+              : `Pages 1–${combinedPages.length} (${allIncomingFiles.length} files)`,
+          sourceCharCount: mergedText.length,
+          sourceWordCount: countWords(mergedText),
+          estimatedInputTokens: estimateTokens(mergedText),
+          rawText: mergedText,
+          mediaIds: allMediaIds,
+          selected: true,
+          isFrontMatter: false,
+          ...(filteredMerged.slos.length ? { slos: filteredMerged.slos } : {}),
+          ...(filteredMerged.scopeHints.length ? { scopeHints: filteredMerged.scopeHints } : {}),
+          ...(filteredMerged.kiqs.length ? { kiqs: filteredMerged.kiqs } : {}),
+          learningArea: subject,
+        },
+      ],
+      hierarchy.resourceType
+    );
+  } else {
+    units = buildSegmentedUnits({
+      pages: combinedPages,
+      level,
+      subject,
+      splitMode,
+    }).map((u) => {
+      const filtered = stripCurriculumDesignFluff(u.rawText, isCdMode);
+      totalStripped += filtered.strippedBlocksCount;
+      const cleanBody = filtered.cleanedText || u.rawText;
+      return {
+        ...u,
+        rawText: cleanBody,
+        sourceCharCount: cleanBody.length,
+        sourceWordCount: countWords(cleanBody),
+        estimatedInputTokens: estimateTokens(cleanBody),
+        ...(filtered.slos.length ? { slos: filtered.slos } : {}),
+        ...(filtered.scopeHints.length ? { scopeHints: filtered.scopeHints } : {}),
+        ...(filtered.kiqs.length ? { kiqs: filtered.kiqs } : {}),
+        learningArea: subject,
+      };
+    });
+    if (shouldAutoMerge) {
+      units = autoMergeShortUnits(units, autoMergeMinWords).units;
+    }
+    units = validateExtractedUnits(units, hierarchy.resourceType);
+  }
+
+  const baseline = getKicdWeeklyBaseline(hierarchy.schoolLevel || level, subject);
+  const substantiveCount = Math.max(1, units.filter((u) => !u.isFrontMatter).length);
+  units = units.map((u) => {
+    const lessonMatch = u.rawText.match(/\b(?:lessons?\s*allocation|number\s*of\s*lessons|lessons?)\s*[:\-]?\s*(\d{1,2})\b/i);
+    const allocatedLessons = lessonMatch ? Math.min(40, Math.max(1, Number(lessonMatch[1]))) : u.allocatedLessons;
+    return {
+      ...u,
+      allocatedLessons,
+      targetWordCount: computeTargetWordCountForUnit({
+        grade: level,
+        schoolLevel: hierarchy.schoolLevel,
+        subject,
+        allocatedLessons,
+        totalUnitsInBook: substantiveCount,
+        sourceWordCount: u.sourceWordCount,
+        isFrontMatter: u.isFrontMatter,
+      }),
+    };
+  });
+
+  const now = Date.now();
+  const session: StoredNotesSession = {
+    id: sessionId,
+    userId,
+    fileName: primaryFileName,
+    sourceFileNames,
+    fileType: primaryType,
+    fileSizeBytes: totalSizeBytes,
+    pageOrSlideCount: combinedPages.length,
+    level,
+    subject,
+    hierarchy,
+    splitMode,
+    outputPackaging,
+    inputMode: resolvedInputMode,
+    kicdWeeklyLessons: baseline.weeklyLessons,
+    bookTargetWordCount: units.reduce((sum, u) => sum + (u.targetWordCount || 0), 0),
+    kicdReference,
+    strippedWatermarksCount: totalStripped,
+    filteredWatermarkImagesCount: totalFilteredImgs,
+    units,
+    media: combinedMedia,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  saveStoredSession(session);
+  return toPublicSession(session);
+}
+
+/**
+ * Creates a curriculum extraction session from raw pasted text (e.g. Google Drive view-only fallback).
+ */
+export async function extractTextSession(params: {
+  userId: string;
+  title?: string;
+  rawText: string;
+  levelOverride?: string;
+  subjectOverride?: string;
+  resourceTypeOverride?: string;
+  schoolLevelOverride?: string;
+  splitMode?: NotesSplitMode;
+  outputPackaging?: "single" | "merge" | "split";
+  kicdReference?: NotesExtractionSession["kicdReference"];
+}): Promise<NotesExtractionSession> {
+  const cleaned = String(params.rawText || "").trim();
+  if (cleaned.length < 40) {
+    throw new Error("Please paste at least 40 characters of curriculum text.");
+  }
+  const safeBase = (params.title || "pasted-curriculum-notes")
+    .trim()
+    .replace(/[^a-zA-Z0-9._\-\s]/g, "")
+    .slice(0, 60) || "pasted-curriculum-notes";
+  const fileName = safeBase.endsWith(".txt") ? safeBase : `${safeBase}.txt`;
+
+  return await extractMultiDocumentSession({
+    userId: params.userId,
+    files: [{ fileName, fileBuffer: Buffer.from(cleaned, "utf8") }],
+    levelOverride: params.levelOverride,
+    subjectOverride: params.subjectOverride,
+    resourceTypeOverride: params.resourceTypeOverride,
+    schoolLevelOverride: params.schoolLevelOverride,
+    splitMode: params.splitMode || "sub_strands",
+    outputPackaging: params.outputPackaging || "single",
+    kicdReference: params.kicdReference,
+  });
 }
 
 export function updateSessionUnitsConfig(

@@ -28,7 +28,6 @@ import {
 } from "lucide-react";
 import { 
   onAuthStateChanged, 
-  signInWithPopup, 
   signOut, 
   User as FirebaseUser 
 } from "firebase/auth";
@@ -47,7 +46,16 @@ import {
   limit,
   documentId
 } from "firebase/firestore";
-import { auth, db, googleProvider, handleFirestoreError, OperationType, storage } from "./lib/firebase";
+import {
+  auth,
+  clearAllGoogleOAuthTokens,
+  db,
+  googleProvider,
+  handleFirestoreError,
+  OperationType,
+  signInWithGooglePopupSafe,
+  storage,
+} from "./lib/firebase";
 import { ref, uploadString, getDownloadURL } from "firebase/storage";
 import ErrorBoundary from "./components/CrashGuard";
 import Dashboard from "./components/Dashboard";
@@ -161,7 +169,9 @@ export default function App() {
   const [teamMembers, setTeamMembers] = useState<AppUser[]>([]);
   const [superAdminSettings, setSuperAdminSettings] = useState<WPSettings | null>(null);
   const [editingDraft, setEditingDraft] = useState<ArticleDraft | null>(null);
-  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(false);
+  const [isSidebarCollapsed, setIsSidebarCollapsed] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.innerWidth < 1100 : false
+  );
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => loadThemeMode());
   const [pendingBulkPrefill, setPendingBulkPrefill] = useState<BulkPrefillPayload | null>(null);
   const [quotaWarning, setQuotaWarning] = useState<string | null>(null);
@@ -873,7 +883,7 @@ export default function App() {
     setIsLoggingIn(true);
     setLoginError("");
     try {
-      await signInWithPopup(auth, googleProvider);
+      await signInWithGooglePopupSafe(googleProvider);
       logActivity("login", "User logged in via Google").catch(() => {});
     } catch (error: any) {
       const code = error?.code || "";
@@ -886,6 +896,14 @@ export default function App() {
       } else if (code === "auth/popup-blocked") {
         setLoginError(
           "Sign-in popup was blocked by your browser. Please allow popups for this site and try again."
+        );
+      } else if (code === "auth/popup-in-progress") {
+        setLoginError(
+          "A Google sign-in window is already open. Please finish or close it first."
+        );
+      } else if (code === "auth/popup-timeout-race") {
+        setLoginError(
+          "Sign-in took too long to finish after the popup closed. Please check your connection and try again."
         );
       } else if (code === "auth/popup-closed-by-user" || code === "auth/cancelled-popup-request") {
         setLoginError("Sign-in popup was closed before finishing. Click below to try again.");
@@ -904,6 +922,7 @@ export default function App() {
   const handleLogout = async () => {
     try {
       await logActivity("logout", "User logged out");
+      clearAllGoogleOAuthTokens();
       await signOut(auth);
       setActiveTab("dashboard");
       setEditingDraft(null);
@@ -1087,16 +1106,17 @@ export default function App() {
 
       {/* Sidebar */}
       <aside 
-        className={`fixed inset-y-0 left-0 transform ${isMobileMenuOpen ? "translate-x-0" : "-translate-x-full"} md:relative md:translate-x-0 ${isSidebarCollapsed ? "md:w-20" : "md:w-72"} w-72 bg-primary text-primary-foreground flex flex-col transition-all duration-500 ease-[cubic-bezier(0.4,0,0.2,1)] z-50 shadow-2xl border-r border-white/5`}
+        className={`fixed inset-y-0 left-0 transform ${isMobileMenuOpen ? "translate-x-0" : "-translate-x-full"} md:relative md:translate-x-0 md:shrink-0 ${isSidebarCollapsed ? "md:w-[72px]" : "md:w-60 xl:w-64"} w-64 bg-primary text-primary-foreground flex flex-col transition-all duration-300 ease-[cubic-bezier(0.4,0,0.2,1)] z-50 shadow-2xl border-r border-white/5`}
       >
         <button
           onClick={() => setIsSidebarCollapsed(!isSidebarCollapsed)}
-          className="hidden md:flex absolute -right-3 top-12 w-6 h-6 bg-white rounded-full items-center justify-center text-primary shadow-[0_4px_10px_rgba(0,0,0,0.2)] hover:scale-110 transition-transform z-30 border border-border"
+          aria-label={isSidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+          className="hidden md:flex absolute -right-3 top-10 w-6 h-6 bg-white rounded-full items-center justify-center text-primary shadow-[0_4px_10px_rgba(0,0,0,0.2)] hover:scale-110 transition-transform z-30 border border-border"
         >
           {isSidebarCollapsed ? <ChevronRight className="w-3.5 h-3.5" /> : <ChevronLeft className="w-3.5 h-3.5" />}
         </button>
 
-        <div className={`p-8 ${isSidebarCollapsed ? "md:items-center" : ""} flex justify-between items-center border-b border-white/5`}>
+        <div className={`px-5 py-5 ${isSidebarCollapsed ? "md:px-3 md:items-center" : ""} flex justify-between items-center border-b border-white/5`}>
           {!isSidebarCollapsed && (
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 bg-white/10 rounded-xl flex items-center justify-center backdrop-blur-sm border border-white/10 shadow-inner">
@@ -1118,7 +1138,7 @@ export default function App() {
           </button>
         </div>
 
-        <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto scrollbar-hide">
+        <nav className="flex-1 px-2.5 py-3 space-y-1 overflow-y-auto scrollbar-hide">
           {[
             { id: "dashboard", icon: LayoutDashboard, label: "Dashboard" },
             { id: "editor", icon: PenTool, label: "Article Editor" },
@@ -1142,14 +1162,14 @@ export default function App() {
               key={item.id}
               onClick={() => { navigateToTab(item.id as AppTab); setIsMobileMenuOpen(false); }}
               title={item.label}
-              className={`w-full flex items-center gap-3 px-4 py-2.5 rounded-xl transition-all group relative ${
+              className={`w-full flex items-center gap-3 px-3 py-2 rounded-xl transition-all group relative ${
                 activeTab === item.id 
-                  ? "bg-white/10 text-white shadow-lg border border-white/10" 
-                  : "hover:bg-white/5 text-white/50 hover:text-white"
+                  ? "bg-white/10 text-white shadow-md border border-white/10 font-semibold" 
+                  : "hover:bg-white/5 text-white/70 hover:text-white"
               } ${isSidebarCollapsed ? "md:justify-center" : ""}`}
             >
-              <item.icon className={`w-5 h-5 shrink-0 transition-transform group-hover:scale-110 ${activeTab === item.id ? "text-white" : "text-white/30"}`} />
-              {!isSidebarCollapsed && <span className="text-sm font-semibold tracking-wide flex-1 text-left">{item.label}</span>}
+              <item.icon className={`w-4 h-4 shrink-0 transition-transform group-hover:scale-110 ${activeTab === item.id ? "text-white" : "text-white/60"}`} />
+              {!isSidebarCollapsed && <span className="text-xs tracking-normal truncate flex-1 text-left">{item.label}</span>}
               {item.id === "bulk" && activeBgJobsCount > 0 && (
                 <span className="px-1.5 py-0.5 rounded-full bg-emerald-400 text-slate-950 text-[10px] font-black tabular-nums">
                   {activeBgJobsCount}
@@ -1166,7 +1186,7 @@ export default function App() {
                 </span>
               )}
               {activeTab === item.id && (
-                <div className="absolute left-0 w-1 h-6 bg-white rounded-r-full shadow-[0_0_10px_rgba(255,255,255,0.5)]" />
+                <div className="absolute left-0 w-1 h-5 bg-white rounded-r-full shadow-[0_0_8px_rgba(255,255,255,0.6)]" />
               )}
             </button>
           ))}
@@ -1204,7 +1224,7 @@ export default function App() {
       </aside>
 
       {/* Main Content */}
-      <div ref={mainScrollRef} className="flex-1 overflow-auto relative bg-background">
+      <div ref={mainScrollRef} className="flex-1 min-w-0 overflow-y-auto overflow-x-hidden relative bg-background">
         {uploadBatch.activeCount > 0 && activeTab !== "resources" && (
           <div className="sticky top-0 z-20 bg-card/95 backdrop-blur border-b border-info/25 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-2 min-w-0">

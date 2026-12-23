@@ -26,6 +26,7 @@ export interface LedgerUsageEntry {
   estimatedCost: number;
   listCost: number;
   billableTier: BillableTier;
+  apiKeyTier?: "FREE" | "PAID";
   timestamp: number;
 }
 
@@ -185,6 +186,7 @@ export function recordServerAiUsage(params: {
   totalTokens?: number;
   hasCustomKey?: boolean;
   forcedTier?: BillableTier;
+  apiKeyTier?: "FREE" | "PAID";
 }): LedgerUsageEntry {
   const store = readLedger();
   const cs = store.creditState;
@@ -211,19 +213,24 @@ export function recordServerAiUsage(params: {
     freeReqToday + 1 <= cs.freeDailyRequestLimit;
 
   const billableTier: BillableTier =
-    params.forcedTier ||
-    (rates.inputPerMillion === 0 && rates.outputPerMillion === 0
+    params.apiKeyTier === "FREE"
       ? "free_daily"
-      : withinFreeDaily
-        ? "free_daily"
-        : "paid_credit");
+      : params.apiKeyTier === "PAID"
+        ? "paid_credit"
+        : params.forcedTier ||
+          (rates.inputPerMillion === 0 && rates.outputPerMillion === 0
+            ? "free_daily"
+            : withinFreeDaily
+              ? "free_daily"
+              : "paid_credit");
 
-  const { actualCost, listCost } = calculateTokenCost({
+  const { actualCost: computedCost, listCost } = calculateTokenCost({
     model: params.model,
     promptTokens,
     candidatesTokens,
     billableTier,
   });
+  const actualCost = params.apiKeyTier === "FREE" ? 0 : computedCost;
 
   if (billableTier === "paid_credit" && actualCost > 0) {
     cs.spentFromCreditUsd = Number(((cs.spentFromCreditUsd || 0) + actualCost).toFixed(6));
@@ -247,6 +254,7 @@ export function recordServerAiUsage(params: {
     estimatedCost: actualCost,
     listCost,
     billableTier,
+    ...(params.apiKeyTier ? { apiKeyTier: params.apiKeyTier } : {}),
     timestamp: Date.now(),
   };
 

@@ -65,8 +65,18 @@
           var target = event && event.target;
           if (target && (target.tagName === 'SCRIPT' || target.tagName === 'LINK')) {
             var src = target.src || target.href || '';
-            if (src.indexOf('/assets/') !== -1) {
+            if (src.indexOf('/assets/') !== -1 || src.indexOf('/src/') !== -1 || src.indexOf('/@vite/') !== -1) {
               recoverFromStaleBundle();
+            }
+          } else if (event && event.message) {
+            var rootEl = document.getElementById('root');
+            if (rootEl && !rootEl.firstChild) {
+              rootEl.innerHTML =
+                '<div style="font-family:system-ui,sans-serif;padding:2rem;max-width:480px;margin:4rem auto;text-align:center;color:#0f172a">' +
+                '<h2 style="font-size:1.25rem;font-weight:700;margin-bottom:0.5rem">Preview failed to start</h2>' +
+                '<p style="font-size:0.875rem;color:#475569;margin-bottom:1rem">' + String(event.message).replace(/[<>&"]/g, '') + '</p>' +
+                '<button onclick="location.reload()" style="background:#4f46e5;color:#fff;border:0;border-radius:0.5rem;padding:0.625rem 1.25rem;font-weight:600;cursor:pointer">Reload Preview</button>' +
+                '</div>';
             }
           }
         }, true);

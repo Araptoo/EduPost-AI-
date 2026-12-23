@@ -26,6 +26,7 @@ import { assertSafeWpBaseUrl } from "./publishedCatalog";
 import { assertSafeExternalUrl, buildWpAuthHeaders } from "./seoOperations";
 import { decodeWpEntities } from "./wpPublishHelper";
 import { getQuotaStatus, markServerCreditDepleted, recordServerAiUsage } from "./aiUsageLedger";
+import { generateContentWithWaterfall, resolveGeminiKeyConfig } from "./geminiWaterfall";
 
 // =========================================================================
 // Static System Instructions (zero dynamic vars for Gemini implicit caching)
@@ -67,23 +68,14 @@ RULES:
 // Gemini Server Client & Model Routing
 // =========================================================================
 
-function getServerGeminiClient(customApiKey?: string): GoogleGenAI {
-  const apiKey = customApiKey || process.env.GEMINI_API_KEY || process.env.API_KEY;
-  if (!apiKey) {
+function assertGeminiKeyConfigured(customApiKey?: string): void {
+  if (!resolveGeminiKeyConfig(customApiKey).hasAnyKey) {
     throw new Error("Gemini API key is not configured on the server.");
   }
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        "User-Agent": "aistudio-build",
-      },
-    },
-  });
 }
 
 async function generateJsonWithModelChain(params: {
-  genAI: GoogleGenAI;
+  customPaidApiKey?: string;
   modelChain: string[];
   systemInstruction: string;
   userPrompt: string;
@@ -99,7 +91,7 @@ async function generateJsonWithModelChain(params: {
   estimatedCostUsd: number;
 }> {
   const {
-    genAI,
+    customPaidApiKey,
     modelChain,
     systemInstruction,
     userPrompt,
@@ -132,10 +124,11 @@ async function generateJsonWithModelChain(params: {
     }
 
     try {
-      const response = await genAI.models.generateContent({
+      const { response, keyTier } = await generateContentWithWaterfall({
         model: candidateModel,
         contents: userPrompt,
         config,
+        customPaidApiKey,
       });
 
       const rawText = (response.text || "").trim();
@@ -151,6 +144,7 @@ async function generateJsonWithModelChain(params: {
         promptTokens,
         candidatesTokens,
         hasCustomKey,
+        apiKeyTier: keyTier,
       });
 
       const costCalc = calculateTokenCost({
@@ -551,7 +545,7 @@ export async function runRankRefreshStageAAudit(params: {
   userId?: string;
 }): Promise<RankRefreshStageAAudit> {
   const { opportunity, factSheet, siteInternalCandidates = [], customGeminiApiKey, userId } = params;
-  const genAI = getServerGeminiClient(customGeminiApiKey);
+  assertGeminiKeyConfigured(customGeminiApiKey);
 
   // Send compact metadata only — NO raw HTML!
   const compactPayload = {
@@ -619,7 +613,7 @@ export async function runRankRefreshStageAAudit(params: {
   };
 
   const result = await generateJsonWithModelChain({
-    genAI,
+    customPaidApiKey: customGeminiApiKey,
     modelChain: ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-hydrogen"],
     systemInstruction: EDITORIAL_REFRESH_AUDIT_SYSTEM_INSTRUCTION,
     userPrompt,
@@ -760,7 +754,7 @@ export async function runRankRefreshStageBGenerate(params: {
   const effectiveEditMode: RefreshEditMode =
     editModeOverride || audit?.editMode || opportunity.editMode;
 
-  const genAI = getServerGeminiClient(customGeminiApiKey);
+  assertGeminiKeyConfigured(customGeminiApiKey);
 
   if (effectiveEditMode === "SECTION_PATCH") {
     const patchPrompt = `Generate surgical SECTION_PATCH HTML blocks for this ranking WordPress ${opportunity.postType}.
@@ -814,7 +808,7 @@ ${JSON.stringify(
     };
 
     const res = await generateJsonWithModelChain({
-      genAI,
+      customPaidApiKey: customGeminiApiKey,
       modelChain: ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-4-hydrogen"],
       systemInstruction: EDITORIAL_SECTION_PATCH_SYSTEM_INSTRUCTION,
       userPrompt: patchPrompt,
@@ -905,7 +899,7 @@ ${compactExistingHtml}`;
   };
 
   const res = await generateJsonWithModelChain({
-    genAI,
+    customPaidApiKey: customGeminiApiKey,
     modelChain: ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-hydrogen"],
     systemInstruction: EDITORIAL_FULL_REWRITE_SYSTEM_INSTRUCTION,
     userPrompt: rewritePrompt,

@@ -1,0 +1,112 @@
+{
+  "early_playful": {
+    "label": "Early Primary (PP1\u2013Grade 3)",
+    "layout": "activity_first",
+    "page_size": "A4",
+    "margins_mm": {
+      "top": 18,
+      "bottom": 18,
+      "left": 18,
+      "right": 18
+    },
+    "fonts": {
+      "body": "Andika",
+      "fallback": "Calibri",
+      "size_pt": 14,
+      "line_spacing": 1.5
+    },
+    "colors": {
+      "primary": "#1F7A8C",
+      "accent": "#F4A261",
+      "tint": "#F4F9FA"
+    }
+  },
+  "upper_primary": {
+    "label": "Upper Primary (Grades 4\u20136)",
+    "layout": "activity_first",
+    "page_size": "A4",
+    "margins_mm": {
+      "top": 18,
+      "bottom": 18,
+      "left": 18,
+      "right": 18
+    },
+    "fonts": {
+      "body": "Calibri",
+      "fallback": "Carlito",
+      "size_pt": 12,
+      "line_spacing": 1.35
+    },
+    "colors": {
+      "primary": "#2A6F4E",
+      "accent": "#E9C46A",
+      "tint": "#F3F8F5"
+    }
+  },
+  "stem_modern": {
+    "label": "STEM Modern (Grades 7\u201312 & College)",
+    "layout": "concept_example",
+    "page_size": "A4",
+    "margins_mm": {
+      "top": 18,
+      "bottom": 18,
+      "left": 18,
+      "right": 18
+    },
+    "fonts": {
+      "body": "Calibri",
+      "fallback": "Carlito",
+      "size_pt": 11,
+      "line_spacing": 1.25
+    },
+    "colors": {
+      "primary": "#1B4965",
+      "accent": "#00A8E8",
+      "tint": "#F0F5F9"
+    }
+  },
+  "humanities_classic": {
+    "label": "Humanities Classic (Grades 7\u201312 & College)",
+    "layout": "reading_analysis",
+    "page_size": "A4",
+    "margins_mm": {
+      "top": 18,
+      "bottom": 18,
+      "left": 18,
+      "right": 18
+    },
+    "fonts": {
+      "body": "Cambria",
+      "fallback": "Caladea",
+      "size_pt": 11,
+      "line_spacing": 1.25
+    },
+    "colors": {
+      "primary": "#5C2A2E",
+      "accent": "#C59B27",
+      "tint": "#FAF5F5"
+    }
+  },
+  "academic_college": {
+    "label": "Academic College / University",
+    "layout": "reading_analysis",
+    "page_size": "A4",
+    "margins_mm": {
+      "top": 18,
+      "bottom": 18,
+      "left": 18,
+      "right": 18
+    },
+    "fonts": {
+      "body": "Times New Roman",
+      "fallback": "Liberation Serif",
+      "size_pt": 10.5,
+      "line_spacing": 1.2
+    },
+    "colors": {
+      "primary": "#222831",
+      "accent": "#3F72AF",
+      "tint": "#F5F6F8"
+    }
+  }
+}
