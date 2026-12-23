@@ -1563,6 +1563,11 @@ function sanitizeGeneratedHtml(rawHtml: string): string {
       ""
     )
     .replace(/<p\b[^>]*>[^<]*replace\s+this\s+yellow\s+prompt[^<]*<\/p>/gi, "")
+    .replace(
+      /<(aside|div|p|blockquote)\b[^>]*>(?:(?!<\/\1>)[\s\S])*?(?:Ensure\s+arrow\s+directions\s+match\s+real\s+process\/science\s+logic|DIAGRAM_SPEC:|REQUIRED_FIXES:)(?:(?!<\/\1>)[\s\S])*?<\/\1>/gi,
+      ""
+    )
+    .replace(/[^\n<]*(?:Ensure\s+arrow\s+directions\s+match\s+real\s+process\/science\s+logic|DIAGRAM_SPEC:|REQUIRED_FIXES:)[^\n<]*/gi, "")
     .trim();
   return normalizeKenyanBritishSpellingInHtml(cleaned).html;
 }
@@ -3171,8 +3176,8 @@ async function generateSingleNotesUnit(params: {
                   title: spec.title,
                   diagramType: spec.type,
                   imagePrompt: retryPrompt,
-                  steps: spec.panels,
-                  keyPoint: spec.exactLabels.join("; "),
+                  steps: [],
+                  keyPoint: "",
                   designTheme: resolvedTheme,
                   siteName: job.siteName,
                   siteLogoUrl: job.siteLogoUrl,

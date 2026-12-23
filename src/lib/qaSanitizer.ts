@@ -163,13 +163,16 @@ export function normalizeKenyanBritishSpelling(input: string): { text: string; f
     return replacement;
   };
 
-  // Skip URL-like tokens by protecting them temporarily
-  const urlTokens: string[] = [];
-  out = out.replace(/https?:\/\/[^\s"'<>]+|www\.[^\s"'<>]+|\b[\w.+-]+@[\w-]+\.[\w.-]+\b/gi, (m) => {
-    const idx = urlTokens.length;
-    urlTokens.push(m);
-    return `__URL_TOK_${idx}__`;
-  });
+  // Skip URL-like tokens and software/computer program terminology by protecting them temporarily
+  const protectedTokens: string[] = [];
+  out = out.replace(
+    /https?:\/\/[^\s"'<>]+|www\.[^\s"'<>]+|\b[\w.+-]+@[\w-]+\.[\w.-]+\b|\b(?:computer|software|coding|python)\s+programs?\b/gi,
+    (m) => {
+      const idx = protectedTokens.length;
+      protectedTokens.push(m);
+      return `__PROT_TOK_${idx}__`;
+    }
+  );
 
   const pairs: Array<[RegExp, string]> = [
     // Lengths / SI unit spellings (word-boundary ensures thermometer, ammeter, diameter, parameter stay intact)
@@ -193,6 +196,27 @@ export function normalizeKenyanBritishSpelling(input: string): { text: string; f
     [/\banalyzes\b/gi, "analyses"],
     [/\banalyze\b/gi, "analyse"],
     [/\bionizing\b/gi, "ionising"],
+    [/\bionized\b/gi, "ionised"],
+    [/\bionize\b/gi, "ionise"],
+    [/\bminimizing\b/gi, "minimising"],
+    [/\bminimized\b/gi, "minimised"],
+    [/\bminimize\b/gi, "minimise"],
+    [/\bcharacterizes\b/gi, "characterises"],
+    [/\bcharacterized\b/gi, "characterised"],
+    [/\bcharacterize\b/gi, "characterise"],
+    [/\batomizers\b/gi, "atomisers"],
+    [/\batomizer\b/gi, "atomiser"],
+    [/\butilized\b/gi, "utilised"],
+    [/\butilize\b/gi, "utilise"],
+    [/\brealized\b/gi, "realised"],
+    [/\brealize\b/gi, "realise"],
+    [/\bvisualize\b/gi, "visualise"],
+    [/\bstabilize\b/gi, "stabilise"],
+    [/\brecognized\b/gi, "recognised"],
+    [/\brecognize\b/gi, "recognise"],
+    [/\bstandardize\b/gi, "standardise"],
+    [/\bsummarize\b/gi, "summarise"],
+    [/\bcategorize\b/gi, "categorise"],
     [/\borganizing\b/gi, "organising"],
     [/\borganized\b/gi, "organised"],
     [/\borganizes\b/gi, "organises"],
@@ -215,7 +239,7 @@ export function normalizeKenyanBritishSpelling(input: string): { text: string; f
     });
   }
 
-  out = out.replace(/__URL_TOK_(\d+)__/g, (_m, i) => urlTokens[Number(i)] || _m);
+  out = out.replace(/__PROT_TOK_(\d+)__/g, (_m, i) => protectedTokens[Number(i)] || _m);
   return { text: out, fixes };
 }
 

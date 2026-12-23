@@ -1426,6 +1426,7 @@ export async function generateNotesDocxBuffer(params: DocxArchiverParams): Promi
   let strandFigureCounter = 0;
   let strandTableCounter = 0;
   let lastSubStrandContext = "";
+  let lastRenderedParagraphPlain = "";
   let inRevisionQuestionsBlock = false;
   let insertedAnswerBreakForCurrentRevision = false;
 
@@ -1483,10 +1484,10 @@ export async function generateNotesDocxBuffer(params: DocxArchiverParams): Promi
           activeStrandNum = headingMajor;
           strandFigureCounter = 0;
           strandTableCounter = 0;
-          if (seenFirstStrandHeading) {
+          if (seenFirstStrandHeading && bodyChildren.length > 0) {
             shouldPageBreakBefore = true;
           }
-        } else if (isExplicitStrandStart && seenFirstStrandHeading) {
+        } else if (isExplicitStrandStart && seenFirstStrandHeading && bodyChildren.length > 0) {
           shouldPageBreakBefore = true;
         }
         if (isExplicitStrandStart || headingMajor) {
@@ -1512,7 +1513,7 @@ export async function generateNotesDocxBuffer(params: DocxArchiverParams): Promi
         insertedAnswerBreakForCurrentRevision = false;
       }
 
-      if (isMarkingHeading && !insertedAnswerBreakForCurrentRevision) {
+      if (isMarkingHeading && !insertedAnswerBreakForCurrentRevision && bodyChildren.length > 0) {
         bodyChildren.push(new Paragraph({ children: [new PageBreak()] }));
         insertedAnswerBreakForCurrentRevision = true;
         inRevisionQuestionsBlock = false;
@@ -1529,8 +1530,8 @@ export async function generateNotesDocxBuffer(params: DocxArchiverParams): Promi
           new Paragraph({
             heading: HeadingLevel.HEADING_1,
             keepNext: true,
-            pageBreakBefore: shouldPageBreakBefore,
-            spacing: { before: 320, after: 140 },
+            pageBreakBefore: bodyChildren.length === 0 ? false : shouldPageBreakBefore,
+            spacing: { before: bodyChildren.length === 0 ? 120 : 320, after: 140 },
             border: {
               bottom: { style: BorderStyle.SINGLE, size: 18, color: accentHex, space: 6 },
             },
@@ -1698,6 +1699,7 @@ export async function generateNotesDocxBuffer(params: DocxArchiverParams): Promi
           new Paragraph({ spacing: { after: 120 } })
         );
       } else {
+        lastRenderedParagraphPlain = stripTagsToPlain(block.innerHtml);
         bodyChildren.push(
           new Paragraph({
             keepNext: inRevisionQuestionsBlock && !insertedAnswerBreakForCurrentRevision,
@@ -1867,7 +1869,12 @@ export async function generateNotesDocxBuffer(params: DocxArchiverParams): Promi
           : matchedPlacement?.steps && matchedPlacement.steps.length > 0
           ? matchedPlacement.steps
           : [];
-      const resolvedKeyPoint = (block.keyPoint || matchedPlacement?.keyPoint || "").trim();
+      const rawResolvedKeyPoint = (block.keyPoint || matchedPlacement?.keyPoint || "").trim();
+      const resolvedKeyPoint = /(?:Ensure\s+arrow\s+directions\s+match|DIAGRAM_SPEC:|REQUIRED_FIXES:|replace\s+this\s+yellow\s+prompt)/i.test(
+        rawResolvedKeyPoint
+      )
+        ? ""
+        : rawResolvedKeyPoint;
 
       if (prepared) {
         strandFigureCounter++;
@@ -1875,12 +1882,17 @@ export async function generateNotesDocxBuffer(params: DocxArchiverParams): Promi
         const rawCaption = normalizeScientificText(
           decodeHtmlEntities(block.caption || matchedPlacement?.caption || block.alt || "Curriculum Diagram")
         )
-          .replace(/^Figure\s+\d+(?:\.\d+)*\s*[:\-–—.]?\s*/i, "")
+          .replace(/^(?:Figure|Fig\.?)\s+\d+(?:\.\d+)*\s*[:\-–—.]?\s*/i, "")
           .trim();
+
+        const listCaptionTitle =
+          rawCaption.length > 140
+            ? `${rawCaption.slice(0, 140).replace(/\s+\S*$/, "").trim()}…`
+            : rawCaption || "Curriculum Visual";
 
         recordedFigures.push({
           label: figLabel,
-          title: rawCaption.slice(0, 100),
+          title: listCaptionTitle,
         });
 
         const captionRuns: TextRun[] = [
@@ -1900,6 +1912,38 @@ export async function generateNotesDocxBuffer(params: DocxArchiverParams): Promi
           }),
         ];
 
+        // Never render scraped <ol> surrounding body sentences below embedded figure captions
+        // (prevents Worked Examples / Teacher Lesson Notes from being pulled out of body order).
+        const normPrevP = lastRenderedParagraphPlain
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+        const normKp = resolvedKeyPoint
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, " ")
+          .replace(/\s+/g, " ")
+          .trim();
+        let isDuplicateOfPrevParagraph = false;
+        if (normPrevP && normKp) {
+          if (normPrevP.includes(normKp) || normKp.includes(normPrevP)) {
+            isDuplicateOfPrevParagraph = true;
+          } else {
+            const kpTokens = new Set(normKp.split(" ").filter((w) => w.length >= 4));
+            const prevTokens = new Set(normPrevP.split(" ").filter((w) => w.length >= 4));
+            if (kpTokens.size >= 3) {
+              let overlap = 0;
+              for (const t of kpTokens) {
+                if (prevTokens.has(t)) overlap++;
+              }
+              if (overlap / kpTokens.size >= 0.65) {
+                isDuplicateOfPrevParagraph = true;
+              }
+            }
+          }
+        }
+        const shouldRenderKeyPoint = Boolean(resolvedKeyPoint) && !isDuplicateOfPrevParagraph;
+
         bodyChildren.push(
           new Paragraph({
             alignment: AlignmentType.CENTER,
@@ -1918,44 +1962,14 @@ export async function generateNotesDocxBuffer(params: DocxArchiverParams): Promi
           }),
           new Paragraph({
             alignment: AlignmentType.CENTER,
-            keepNext: resolvedSteps.length > 0 || Boolean(resolvedKeyPoint),
-            spacing: { after: resolvedSteps.length > 0 || resolvedKeyPoint ? 80 : 180 },
+            keepNext: shouldRenderKeyPoint,
+            spacing: { after: shouldRenderKeyPoint ? 80 : 180 },
             children: captionRuns,
           })
         );
 
-        // Editable numbered steps right below figure caption
-        if (resolvedSteps.length > 0) {
-          resolvedSteps.forEach((stepTxt, sIdx) => {
-            const cleanStep = normalizeScientificText(decodeHtmlEntities(stepTxt));
-            bodyChildren.push(
-              new Paragraph({
-                indent: { left: 420, hanging: 220 },
-                spacing: {
-                  after: sIdx === resolvedSteps.length - 1 && !resolvedKeyPoint ? 140 : 50,
-                  line: lineTwips,
-                },
-                children: [
-                  new TextRun({
-                    text: `${sIdx + 1}. `,
-                    font,
-                    bold: true,
-                    size: Math.max(18, bodyHalfPt - 2),
-                    color: primaryHex,
-                  }),
-                  ...buildStyledRunsFromText(cleanStep, {
-                    font,
-                    size: Math.max(18, bodyHalfPt - 2),
-                    color: "1E293B",
-                  }),
-                ],
-              })
-            );
-          });
-        }
-
-        // Editable light-yellow "Key point:" box right below the steps/image
-        if (resolvedKeyPoint) {
+        // Editable light-yellow "Key point:" box ONLY for distinct, genuine student-facing takeaways
+        if (shouldRenderKeyPoint) {
           const cleanKp = normalizeScientificText(decodeHtmlEntities(resolvedKeyPoint));
           bodyChildren.push(
             buildCalloutBox({
@@ -2288,7 +2302,9 @@ export async function generateNotesDocxBuffer(params: DocxArchiverParams): Promi
   });
 
   const rawBuffer = await Packer.toBuffer(doc);
-  return await markTocFieldDirtyInDocx(rawBuffer);
+  const tocBuffer = await markTocFieldDirtyInDocx(rawBuffer);
+  const audited = await verifyAndRepairFinalDocx(tocBuffer);
+  return audited.buffer;
 }
 
 /**
@@ -2336,6 +2352,203 @@ async function markTocFieldDirtyInDocx(buffer: Buffer): Promise<Buffer> {
     return await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
   } catch {
     return buffer;
+  }
+}
+
+export interface DocxSelfAuditReport {
+  passed: boolean;
+  autoFixesApplied: string[];
+  warnings: string[];
+}
+
+/**
+ * Deterministic post-DOCX self-verify & auto-correct gate (Layer 1 — zero AI tokens).
+ * Inspects word/document.xml inside the packaged .docx buffer, safely removes leaked QA
+ * prompts, stray blank-page breaks before section breaks, and duplicate author bios,
+ * then records non-fatal audit warnings for any remaining quality anomalies.
+ */
+export async function verifyAndRepairFinalDocx(buffer: Buffer): Promise<{
+  buffer: Buffer;
+  report: DocxSelfAuditReport;
+}> {
+  const autoFixesApplied: string[] = [];
+  const warnings: string[] = [];
+
+  try {
+    const zip = await JSZip.loadAsync(buffer);
+    const docXmlFile = zip.file("word/document.xml");
+    if (!docXmlFile) {
+      return {
+        buffer,
+        report: { passed: true, autoFixesApplied, warnings: ["word/document.xml not found in archive."] },
+      };
+    }
+
+    let xml = await docXmlFile.async("string");
+    let modified = false;
+
+    const stripXmlTags = (s: string) =>
+      s
+        .replace(/<[^>]+>/g, "")
+        .replace(/&amp;/g, "&")
+        .replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">")
+        .replace(/&quot;/g, '"')
+        .replace(/&apos;/g, "'")
+        .replace(/\s+/g, " ")
+        .trim();
+
+    // 1. Auto-repair: Strip leaked internal prompt / QA paragraphs
+    const leakedPatterns: Array<{ label: string; rx: RegExp }> = [
+      { label: "Vision QA arrow instruction", rx: /Ensure\s+arrow\s+directions\s+match\s+real\s+process\/science\s+logic/i },
+      { label: "DIAGRAM_SPEC leak", rx: /DIAGRAM_SPEC:/i },
+      { label: "REQUIRED_FIXES leak", rx: /REQUIRED_FIXES:/i },
+      { label: "Template prompt leak", rx: /replace\s+this\s+yellow\s+prompt/i },
+      { label: "Unresolved [TODO] marker", rx: /\[TODO\]/i },
+    ];
+    xml = xml.replace(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/gi, (pXml) => {
+      const plain = stripXmlTags(pXml);
+      if (!plain) return pXml;
+      for (const lp of leakedPatterns) {
+        if (lp.rx.test(plain)) {
+          autoFixesApplied.push(`Stripped leaked paragraph (${lp.label}): "${plain.slice(0, 70)}"`);
+          modified = true;
+          return "";
+        }
+      }
+      return pXml;
+    });
+
+    // 2. Auto-repair: Collapse consecutive or trailing page-break-only paragraphs immediately before <w:sectPr>
+    //    and strip redundant <w:pageBreakBefore/> on the very first paragraph right after <w:sectPr>.
+    const beforeBreakFix = xml;
+    xml = xml.replace(
+      /(?:<w:p\b[^>]*>(?:\s*<w:pPr>[\s\S]*?<\/w:pPr>)?\s*<w:r\b[^>]*>\s*<w:br\b[^>]*w:type="page"[^>]*\/>\s*<\/w:r>\s*<\/w:p>\s*)+(?=<w:p\b[^>]*>\s*<w:pPr>\s*<w:sectPr\b)/gi,
+      () => {
+        autoFixesApplied.push("Removed stray trailing page break immediately before section break.");
+        modified = true;
+        return "";
+      }
+    );
+    xml = xml.replace(
+      /(<\/w:sectPr>\s*<\/w:pPr>\s*<\/w:p>\s*<w:p\b[^>]*>\s*<w:pPr>[\s\S]*?)<w:pageBreakBefore(?:\s+w:val="true")?\s*\/>/gi,
+      (_m, prefix: string) => {
+        autoFixesApplied.push("Removed redundant pageBreakBefore immediately after section break.");
+        modified = true;
+        return prefix;
+      }
+    );
+    xml = xml.replace(
+      /(?:<w:p\b[^>]*>(?:\s*<w:pPr>[\s\S]*?<\/w:pPr>)?\s*<w:r\b[^>]*>\s*<w:br\b[^>]*w:type="page"[^>]*\/>\s*<\/w:r>\s*<\/w:p>\s*){2,}/gi,
+      (match) => {
+        const firstP = match.match(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/i)?.[0] || "";
+        autoFixesApplied.push("Collapsed consecutive blank page-break paragraphs.");
+        modified = true;
+        return firstP;
+      }
+    );
+    if (xml !== beforeBreakFix) modified = true;
+
+    // 3. Auto-repair: Ensure author bio appears at most once (keep final occurrence)
+    const bioMatches = Array.from(xml.matchAll(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/gi)).filter((m) =>
+      /Compiled and reviewed for\s+Teacher\.co\.ke\s+by\s+Fred\s+ArapToo/i.test(stripXmlTags(m[0]))
+    );
+    if (bioMatches.length > 1) {
+      let removedCount = 0;
+      for (let i = 0; i < bioMatches.length - 1; i++) {
+        xml = xml.replace(bioMatches[i][0], "");
+        removedCount++;
+      }
+      if (removedCount > 0) {
+        autoFixesApplied.push(`Removed ${removedCount} duplicate author bio paragraph(s); kept final occurrence.`);
+        modified = true;
+      }
+    }
+
+    // ---- Verification warnings (non-fatal) ----
+    const allParasPlain = Array.from(xml.matchAll(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/gi)).map((m) => ({
+      xml: m[0],
+      plain: stripXmlTags(m[0]),
+    }));
+
+    // Warning 1a: Duplicate non-generic Heading2 / Heading3 titles
+    const seenH = new Set<string>();
+    const dupHeadings: string[] = [];
+    for (const p of allParasPlain) {
+      const hStyle = p.xml.match(/<w:pStyle\b[^>]*w:val="Heading([23])"/i);
+      if (!hStyle || !p.plain) continue;
+      const norm = p.plain.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+      const isGeneric = GENERIC_HEADING_RX.test(p.plain.replace(/^\d+(?:\.\d+)*\s*/, "").trim());
+      if (!isGeneric && norm.length >= 6) {
+        if (seenH.has(norm)) dupHeadings.push(p.plain.slice(0, 60));
+        seenH.add(norm);
+      }
+    }
+    if (dupHeadings.length > 0) {
+      warnings.push(`Duplicate Heading2/Heading3 detected (${dupHeadings.length}): ${dupHeadings.slice(0, 3).join("; ")}`);
+    }
+
+    // Warning 1b: Embedded Figure X.Y double-prefix mismatch
+    const figMismatch = allParasPlain.filter((p) => /Figure\s+\d+\.\d+\s*[:\-–—]?\s*Figure\s+\d+\.\d+/i.test(p.plain));
+    if (figMismatch.length > 0) {
+      warnings.push(`Detected ${figMismatch.length} double-numbered Figure caption(s).`);
+    }
+
+    // Warning 2: End-of-Book Exam question missing (N marks) or containing "Answer:" in stem
+    let inExamQuestions = false;
+    for (const p of allParasPlain) {
+      if (/End-of-Book Complete Revision Examination/i.test(p.plain)) {
+        inExamQuestions = true;
+        continue;
+      }
+      if (inExamQuestions && /Complete Marking Scheme/i.test(p.plain)) {
+        inExamQuestions = false;
+        continue;
+      }
+      if (inExamQuestions && /^\d+\.\s+Q\d+\s*\[/i.test(p.plain)) {
+        if (!/\(\s*\d+\s*marks?\s*\)/i.test(p.plain)) {
+          warnings.push(`Exam question missing marks tag: "${p.plain.slice(0, 65)}"`);
+        }
+        if (/\bAnswer\s*:/i.test(p.plain)) {
+          warnings.push(`Exam question stem contains "Answer:": "${p.plain.slice(0, 65)}"`);
+        }
+      }
+    }
+
+    // Warning 3: Raw placeholders or raw underscore formula tokens
+    const rawPlaceholders = allParasPlain.filter((p) => /\[Insert\b|\bTODO\b|\bTBD\b/i.test(p.plain));
+    if (rawPlaceholders.length > 0) {
+      warnings.push(`Detected ${rawPlaceholders.length} raw placeholder marker(s) ([Insert/TODO/TBD).`);
+    }
+    const underscoreTokens = allParasPlain
+      .map((p) => p.plain.match(/\b(?:P_available|F_net|V_max|V_min|E_k|E_p|I_rms|V_rms)\b/g) || [])
+      .flat();
+    if (underscoreTokens.length > 0) {
+      warnings.push(`Detected ${underscoreTokens.length} raw underscore formula token(s): ${Array.from(new Set(underscoreTokens)).slice(0, 5).join(", ")}`);
+    }
+
+    let outBuffer = buffer;
+    if (modified) {
+      zip.file("word/document.xml", xml);
+      outBuffer = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+    }
+
+    const passed = warnings.length === 0;
+    console.log(`[DocxSelfAudit] passed=${passed} fixes=${autoFixesApplied.length} warnings=${warnings.length}`);
+    if (warnings.length > 0) {
+      console.warn(`[DocxSelfAudit] Warnings:`, warnings);
+    }
+
+    return {
+      buffer: outBuffer,
+      report: { passed, autoFixesApplied, warnings },
+    };
+  } catch (err: any) {
+    console.warn("[DocxSelfAudit] Audit skipped:", err?.message || err);
+    return {
+      buffer,
+      report: { passed: true, autoFixesApplied, warnings: ["Self-audit encountered a non-fatal error."] },
+    };
   }
 }
 
@@ -2801,13 +3014,20 @@ function buildEndOfBookExamHtml(params: {
       }
     }
     const qMatches = Array.from(
-      plain.matchAll(/(?:^|\s)(?:\d+\.|Q\d+[:.])\s*([^?\n]{18,220}\?)\s*(?:Answer\s*[:.]\s*([^\n]{8,240}))?/gi)
+      plain.matchAll(
+        /(?:^|[\n\r]|(?<=\s))(?<![\dA-Za-z])(?:\d+\.|Q\d+[:.])\s+([^?\n]{18,220}\?)\s*(?:Answer\s*[:.]\s*([\s\S]{4,360}?)(?=(?:[\n\r]+|\s+)(?<![\dA-Za-z])(?:\d+\.|Q\d+[:.])\s|$))?/gi
+      )
     );
     for (const qm of qMatches.slice(0, 2)) {
+      const rawPrompt = qm[1].trim();
+      const promptWithMarks = /\(\s*\d+\s*marks?\s*\)/i.test(rawPrompt)
+        ? rawPrompt
+        : `${rawPrompt} (4 marks)`;
+      const capturedAnswer = (qm[2] || "").replace(/\s+/g, " ").trim();
       sectionQuestions.push({
         strand: strandName,
-        prompt: qm[1].trim(),
-        answer: (qm[2] || `Refer to ${u.subStrandCode} ${u.title} key principles, formulas, and worked steps.`).trim(),
+        prompt: promptWithMarks,
+        answer: capturedAnswer || `Refer to ${u.subStrandCode} ${u.title} key principles, formulas, and worked steps.`,
       });
     }
   }
@@ -2881,16 +3101,19 @@ function deduplicateBookHtml(rawHtml: string): string {
   const html = String(rawHtml || "");
   if (!html.trim()) return html;
 
-  const headingSplit = html.split(/(?=<h[234]\b[^>]*>)/i);
+  const headingSplit = html.split(/(?=<h[1234]\b[^>]*>)/i);
   const seenHeadings = new Set<string>();
   const seenLongParagraphs = new Set<string>();
   let skipUntilLevel: number | null = null;
   const keptChunks: string[] = [];
 
   for (const chunk of headingSplit) {
-    const hMatch = chunk.match(/^<h([234])\b[^>]*>([\s\S]*?)<\/h\1>/i);
+    const hMatch = chunk.match(/^<h([1234])\b[^>]*>([\s\S]*?)<\/h\1>/i);
     if (hMatch) {
       const level = Number(hMatch[1]);
+      if (level === 1) {
+        skipUntilLevel = null;
+      }
       const plainHeading = stripTagsToPlain(hMatch[2]);
       const strippedCodePrefix = plainHeading.replace(/^\d+(?:\.\d+)*\s*/, "").trim();
       const hasNumberedCode = /^\d+\.\d+(?:\.\d+)*\b/.test(plainHeading) || /^strand\s+\d+/i.test(plainHeading);
