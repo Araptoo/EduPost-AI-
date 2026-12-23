@@ -16,6 +16,9 @@ export interface KicdSubStrandBlueprint {
   coreCompetencies: string[];
   values: string[];
   pcis: string[];
+  lessonTopics?: string[];
+  recommendedVisuals?: string[];
+  keyTerms?: string[];
 }
 
 export interface KicdStrandBlueprint {
@@ -23,6 +26,8 @@ export interface KicdStrandBlueprint {
   strandTitle: string;
   totalLessons?: number;
   subStrands: KicdSubStrandBlueprint[];
+  recommendedVisuals?: string[];
+  keyTerms?: string[];
 }
 
 export interface KicdCurriculumBlueprint {
@@ -135,6 +140,9 @@ export async function fetchVerifiedKicdOnlineBlueprint(params: {
                         coreCompetencies: { type: Type.ARRAY, items: { type: Type.STRING } },
                         values: { type: Type.ARRAY, items: { type: Type.STRING } },
                         pcis: { type: Type.ARRAY, items: { type: Type.STRING } },
+                        lessonTopics: { type: Type.ARRAY, items: { type: Type.STRING } },
+                        recommendedVisuals: { type: Type.ARRAY, items: { type: Type.STRING } },
+                        keyTerms: { type: Type.ARRAY, items: { type: Type.STRING } },
                       },
                       required: ["code", "title", "specificLearningOutcomes"],
                     },
@@ -341,6 +349,9 @@ export async function extractBlueprintFromScannedPdfVision(params: {
                         coreCompetencies: { type: Type.ARRAY, items: { type: Type.STRING } },
                         values: { type: Type.ARRAY, items: { type: Type.STRING } },
                         pcis: { type: Type.ARRAY, items: { type: Type.STRING } },
+                        lessonTopics: { type: Type.ARRAY, items: { type: Type.STRING } },
+                        recommendedVisuals: { type: Type.ARRAY, items: { type: Type.STRING } },
+                        keyTerms: { type: Type.ARRAY, items: { type: Type.STRING } },
                       },
                       required: ["code", "title", "specificLearningOutcomes"],
                     },

@@ -43,9 +43,11 @@ import {
   slugifyCurriculumText,
 } from "../src/lib/curriculumHierarchy";
 import {
+  normalizeKenyanBritishSpellingInHtml,
   renumberWorkedExamplesBySubStrand,
   runAutomatedQaGate,
 } from "../src/lib/qaSanitizer";
+import { getPathwayProfile, type TextbookPathway } from "./docxArchiver";
 import { isValidUserId } from "./securityPin";
 import {
   DEFAULT_GEMINI_PROVIDER,
@@ -87,9 +89,11 @@ import {
   submitIndexNowAndPingSitemap,
 } from "./seoOperations";
 import {
+  classifyHybridDiagramType,
   computeVisualBudgetPlan,
   generateDiagramForInlineAnchor,
   generateOriginalSvgDiagrams,
+  generateSingleCustomDiagram,
   injectOriginalDiagramsIntoHtml,
   proposeDryRunDiagrams,
   verifyAndRepairFigurePlacement,
@@ -998,28 +1002,230 @@ function stripUnreplacedFigureAnchors(html: string): string {
   return verifyAndRepairFigurePlacement(fallbackConverted).html;
 }
 
+export interface LevelBandProfile {
+  band: "pre_primary" | "lower_primary" | "upper_primary" | "junior_school" | "senior_school";
+  label: string;
+  leafMaxOutputTokens: number;
+  styleDirective: string;
+  visualDirective: string;
+  practiceDirective: string;
+}
+
+export function getLevelBandProfile(grade: string): LevelBandProfile {
+  const g = String(grade || "").toLowerCase();
+  if (/pp\s*[0-2]|pre-?primary/.test(g)) {
+    return {
+      band: "pre_primary",
+      label: "Pre-Primary (PP1–PP2)",
+      leafMaxOutputTokens: 4096,
+      styleDirective: "Very short 3–5 word sentences, warm teacher-guided prompts, concrete everyday Kenyan objects, zero abstract definitions.",
+      visualDirective: "1 simple picture/icon anchor per idea.",
+      practiceDirective: "2–3 guided oral/pointing checks with simple answers.",
+    };
+  }
+  if (/grade\s*[1-3]\b|lower\s*primary/.test(g)) {
+    return {
+      band: "lower_primary",
+      label: "Lower Primary (Grades 1–3)",
+      leafMaxOutputTokens: 6144,
+      styleDirective: "Short sentences, story-like Kenyan home/school examples, friendly vocabulary, guided oral/matching activities.",
+      visualDirective: "1–2 simple labeled visuals with short captions.",
+      practiceDirective: "3–4 guided oral/matching Quick Self-Check items followed immediately by a separated Self-Check Answer Key.",
+    };
+  }
+  if (/grade\s*[4-6]\b|upper\s*primary/.test(g)) {
+    return {
+      band: "upper_primary",
+      label: "Upper Primary (Grades 4–6)",
+      leafMaxOutputTokens: 8192,
+      styleDirective: "Clear short paragraphs, concrete Kenyan scenarios, structured comparison tables, 1–2 step worked examples where quantitative.",
+      visualDirective: "2-panel visuals with concise labels.",
+      practiceDirective: "4–6 Quick Self-Check questions followed immediately by a separated Self-Check Answer Key.",
+    };
+  }
+  if (/grade\s*[7-9]\b|junior/.test(g)) {
+    return {
+      band: "junior_school",
+      label: "Junior School (Grades 7–9)",
+      leafMaxOutputTokens: 10240,
+      styleDirective: "Numbered X.Y.Z notes, Key Inquiry Questions, worked examples, structured inquiry activities, and authentic Kenyan contexts.",
+      visualDirective: "2–3 panel labeled diagrams where spatial understanding helps.",
+      practiceDirective: "KPSEA-style Quick Self-Check practice followed immediately by a separated Self-Check Answer Key with step-by-step working for calculations.",
+    };
+  }
+  return {
+    band: "senior_school",
+    label: "Senior School (Grades 10–12)",
+    leafMaxOutputTokens: 12288,
+    styleDirective: "Full textbook depth, rigorous derivations/analyses, structured comparison tables, and natural Kenyan/regional context examples.",
+    visualDirective: "Multi-panel labeled diagrams (max 4 panels) with exact arrow directions and unique legend entries.",
+    practiceDirective: "KNEC-style Quick Self-Check practice followed immediately by a separated Self-Check Answer Key / Marking Scheme with step-by-step working for calculations.",
+  };
+}
+
+function getPathwayCalloutGuidance(pathway: TextbookPathway): string {
+  switch (pathway) {
+    case "STEM":
+      return "Use pathway callouts such as <strong>Lab Safety</strong>, <strong>Common Misconception</strong>, and <strong>Units Check</strong>.";
+    case "BUSINESS":
+      return "Use pathway callouts such as <strong>Accounting Rule</strong>, <strong>Kenyan Tax/Regulatory Context</strong>, and <strong>Common Error</strong>.";
+    case "LANGUAGES":
+      return "Use pathway callouts such as <strong>Usage Pitfall</strong> and <strong>Register/Tone Tip</strong>.";
+    case "SOCIAL_SCIENCES":
+      return "Use pathway callouts such as <strong>Primary Source Focus</strong> and <strong>Chronology Check</strong>.";
+    case "ARTS_SPORTS":
+      return "Use pathway callouts such as <strong>Warm-Up / Safety</strong> and <strong>Form Correction</strong>.";
+  }
+}
+
+function getPathwayConsolidationBankLabel(pathway: TextbookPathway): string {
+  switch (pathway) {
+    case "STEM":
+      return "Formula & Equation Bank (SI units, definitions, conditions of validity)";
+    case "BUSINESS":
+      return "Ratios, Formats & Accounting Schedules Reference (Dr/Cr rules, Cash Book/Trial Balance formats, key ratios)";
+    case "LANGUAGES":
+      return "Grammar & Composition Quick-Reference (structures, tenses, cohesive devices, register tips)";
+    case "SOCIAL_SCIENCES":
+      return "Timeline & Map / Source Summary (chronological milestones, spatial features, key stakeholders)";
+    case "ARTS_SPORTS":
+      return "Technique, Rules & Safety Checklist (form cues, court/stage layouts, warm-up/cool-down standards)";
+  }
+}
+
+interface DiagramSpec {
+  title: string;
+  type: HybridDiagramType;
+  panels: string[];
+  exactLabels: string[];
+  legend: string[];
+  aspectRatio: "16:9" | "4:3" | "3:2";
+}
+
+function buildDiagramSpecForAnchor(params: {
+  anchorId: string;
+  title: string;
+  heading: string;
+  sectionHtml: string;
+  subject: string;
+}): DiagramSpec {
+  const plain = `${params.title} ${params.heading} ${params.sectionHtml.replace(/<[^>]+>/g, " ").slice(0, 900)}`;
+  const type = classifyHybridDiagramType(plain);
+  const parts = String(params.title || params.heading || "Concept Diagram")
+    .split(/[;:•|/]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 3);
+  const panels = (parts.length > 0 ? parts : [params.title || params.heading]).slice(0, 4);
+  const exactLabels = Array.from(
+    new Set(
+      [
+        params.title.trim(),
+        ...panels,
+        ...(plain.match(/\b(?:upward|downward|left|right|clockwise|anticlockwise)\s+(?:arrow|force|motion|flow|air resistance|weight|gravity|friction|current|field)\b/gi) || []).slice(0, 4),
+      ].filter(Boolean)
+    )
+  ).slice(0, 8);
+  const legend = Array.from(
+    new Set(
+      panels.map((p) => p.slice(0, 48).trim()).filter(Boolean)
+    )
+  ).slice(0, 4);
+  return {
+    title: params.title.slice(0, 120),
+    type,
+    panels,
+    exactLabels,
+    legend,
+    aspectRatio: panels.length >= 3 ? "16:9" : "4:3",
+  };
+}
+
+/**
+ * Lightweight Gemini Flash Vision QA gate for generated diagrams:
+ * checks arrow direction logic, label legibility/spelling, and duplicate legend entries.
+ * Returns pass/fail plus actionable fixes[] for at most 1 retry.
+ */
+async function validateGeneratedDiagramWithVision(params: {
+  diagram: GeneratedOriginalDiagram;
+  spec: DiagramSpec;
+  subject: string;
+  sessionId: string;
+  apiKey?: string;
+}): Promise<{ passed: boolean; fixes: string[] }> {
+  const effectiveKey = (params.apiKey || process.env.GEMINI_API_KEY || process.env.API_KEY || "").trim();
+  if (!effectiveKey) return { passed: true, fixes: [] };
+
+  try {
+    const mediaUrl = params.diagram.placement.pngUrl || params.diagram.placement.url || "";
+    const fileMatch = mediaUrl.match(/\/api\/notes-media\/[^/]+\/([^/?#]+)/);
+    const fileName = fileMatch ? decodeURIComponent(fileMatch[1]) : "";
+    if (!fileName || /\.svg$/i.test(fileName)) return { passed: true, fixes: [] };
+    const diskPath = resolveSafeMediaPath(params.sessionId, fileName);
+    if (!diskPath || !fs.existsSync(diskPath)) return { passed: true, fixes: [] };
+
+    const imgBytes = fs.readFileSync(diskPath);
+    if (imgBytes.length === 0 || imgBytes.length > 6 * 1024 * 1024) return { passed: true, fixes: [] };
+
+    const ai = new GoogleGenAI({ apiKey: effectiveKey });
+    const prompt = [
+      `Inspect this educational ${params.subject} diagram against its DIAGRAM_SPEC JSON:`,
+      JSON.stringify(params.spec),
+      `Check strictly:`,
+      `1. Arrow directions match real science/process logic (for example, air resistance during upward ascent points DOWNWARD, never upward).`,
+      `2. All text labels are legible, unclipped, and spelled accurately.`,
+      `3. Legend entries are unique (no duplicated entries).`,
+      `Return strictly valid JSON: {"passed": boolean, "fixes": string[]}. If passed is true, fixes must be [].`,
+    ].join("\n");
+
+    const res = await ai.models.generateContent({
+      model: "gemini-3.5-flash-lite",
+      contents: [
+        {
+          inlineData: {
+            mimeType: /\.png$/i.test(fileName) ? "image/png" : "image/jpeg",
+            data: imgBytes.toString("base64"),
+          },
+        },
+        { text: prompt },
+      ],
+      config: {
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            passed: { type: Type.BOOLEAN },
+            fixes: { type: Type.ARRAY, items: { type: Type.STRING } },
+          },
+          required: ["passed", "fixes"],
+        },
+        maxOutputTokens: 512,
+      },
+    });
+    const parsed = JSON.parse(res.text || "{}");
+    const passed = Boolean(parsed?.passed);
+    const fixes = Array.isArray(parsed?.fixes) ? parsed.fixes.map((f: any) => String(f).trim()).filter(Boolean).slice(0, 5) : [];
+    return { passed, fixes };
+  } catch (qaErr: any) {
+    console.warn("[notesJobWorker] Diagram Vision QA skipped:", qaErr?.message || qaErr);
+    return { passed: true, fixes: [] };
+  }
+}
+
 function getLevelRoutingGuidance(level: string, subject: string): string {
-  const lowLevel = String(level || "").toLowerCase();
-  const lowSubject = String(subject || "").toLowerCase();
-  if (/pp\s*[0-2]|pre-?primary/.test(lowLevel)) {
-    return `LEVEL ROUTING (Pre-Primary ${level}): Use very short 3–5 word sentences, warm teacher-guided prompts ("Let us count...", "Look at the picture..."), concrete everyday Kenyan objects, and zero abstract definitions or long tables.`;
-  }
-  if (/grade\s*[1-3]\b|lower\s*primary/.test(lowLevel)) {
-    return `LEVEL ROUTING (Lower Primary ${level}): Use short active sentences, simple 1–2 step activities, relatable Kenyan home/school examples, and clear friendly vocabulary.`;
-  }
-  if (/grade\s*[4-6]\b|upper\s*primary/.test(lowLevel)) {
-    return `LEVEL ROUTING (Upper Primary ${level}): Balance clear definitions, short real-life scenarios, 1–2 step worked examples where quantitative, and quick "Let us Try" self-checks.`;
-  }
-  if (/grade\s*[7-9]\b|junior/.test(lowLevel)) {
-    return `LEVEL ROUTING (Junior School ${level}): Use structured academic sub-sections, Key Inquiry Questions, guided hands-on investigations or step-by-step calculations, and balanced concept tables.`;
-  }
-  if (/business|account|econom|commerce|entrepreneur/.test(lowSubject)) {
-    return `LEVEL ROUTING (Senior School ${level} — ${subject}): Deliver exam-ready KICD/KNEC Business & Accounting precision. Always format ledgers (Dr/Cr T-accounts), 3-Column Cash Books, Trial Balances, and Balance Sheets as clean semantic HTML <table> elements (NEVER raster images). Use KSh consistently. Include Worked Examples ONLY for financial calculations, posting ledgers, balancing accounts, or price/equilibrium math—never force descriptive topics into Given/Known templates.`;
-  }
-  if (/chem|phys|bio|math|agri|comp|integrated\s*science/.test(lowSubject)) {
-    return `LEVEL ROUTING (Senior School ${level} — ${subject} STEM): Deliver rigorous KICD/KNEC depth with exact SI units (cm³, mol dm⁻³, kg), balanced formulas/equations, progressively scaffolded quantitative derivations, and labeled apparatus/process diagram anchors where spatial understanding matters.`;
-  }
-  return `LEVEL ROUTING (Senior School ${level} — ${subject}): Deliver exam-ready KICD/KNEC depth with clear conceptual synthesis, structured comparison tables, authentic Kenyan case studies, and targeted revision questions.`;
+  const band = getLevelBandProfile(level);
+  const pathwayProfile = getPathwayProfile(subject);
+  const callouts = getPathwayCalloutGuidance(pathwayProfile.pathway);
+  const pathwayNote =
+    pathwayProfile.pathway === "BUSINESS"
+      ? `Always format ledgers (Dr/Cr T-accounts), 3-Column Cash Books, Trial Balances, and Balance Sheets as clean semantic HTML <table> elements (NEVER raster images). Use "KSh " uniformly.`
+      : pathwayProfile.pathway === "STEM"
+      ? `Use exact consistent SI units (e.g., m s⁻¹, m s⁻², cm³, mol dm⁻³, kg), semantic <sub>/<sup> or Unicode subscripts/superscripts (e.g., F<sub>net</sub>, P<sub>available</sub> — never raw underscores), balanced formulas/equations, and labeled apparatus/process diagram anchors where spatial understanding matters.`
+      : pathwayProfile.pathway === "LANGUAGES"
+      ? `Include authentic literary/text excerpts, grammar exemplars, register/tone distinctions, and model communicative responses.`
+      : pathwayProfile.pathway === "SOCIAL_SCIENCES"
+      ? `Include structured chronological timelines, source evaluation prompts, geographical/civic evidence, and balanced analytical evaluation.`
+      : `Include step-by-step technique cues, court/stage/composition layout guidance, warm-up/safety reminders, and practical evaluation rubrics.`;
+  return `LEVEL & PATHWAY ROUTING (${band.label} — ${subject} [${pathwayProfile.pathway}]): ${band.styleDirective} Visuals: ${band.visualDirective} Practice: ${band.practiceDirective} ${pathwayNote} ${callouts}`;
 }
 
 function keepParentOverviewIntroOnly(html: string, headingCode: string, headingTitle: string): string {
@@ -1105,10 +1311,12 @@ Your task is to convert curriculum notes into complete, full-depth, SEO-optimize
 4. Nuance & Balance Preservation: Retain qualifications, limitations, multiple perspectives, safety warnings, and revision notes accurately as written in the source.
 5. No Duplicate Numbering Prefixes & No Internal Labels: Never emit doubled prefixes like "1. 1.1 THE MOLE", never emit "Rev " prefixes on revision titles, never emit standalone "Next: Sub-strand ..." transition banners, and NEVER output chain-of-thought self-talk ("Wait—", "Let's double check").
 
-### ANTI-FILLER, CURRENCY & PUNCTUATION HYGIENE (CRITICAL)
+### ANTI-FILLER, SPELLING, CURRENCY & PUNCTUATION HYGIENE (CRITICAL)
 1. BANNED ROBOTIC OPENERS: NEVER begin sections with repetitive formulas like "In our daily lives, we encounter...", "In everyday life...", or "Welcome students". Vary openings naturally (direct conceptual context, real Kenyan business/lab/field scenario, key contrast, or analytical question).
-2. CONSISTENT CURRENCY: Always write Kenyan Shillings uniformly as "KSh " (e.g., "KSh 12,500") across prose, examples, and tables—never mix "KES", "Ksh.", "Kshs", or "Sh".
-3. CLEAN PUNCTUATION & SPACING: Always ensure a space after closing bold/italic tags (e.g., <strong>Answer:</strong> The profit...) and after sentence periods before the next word.
+2. KENYAN/BRITISH SPELLING: Always use Kenyan/British textbook spellings (e.g., metre, centre, colour, vapour, behaviour, analyse, ionising, organise, programme, favour) rather than American variants.
+3. CONSISTENT CURRENCY: Always write Kenyan Shillings uniformly as "KSh " (e.g., "KSh 12,500") across prose, examples, and tables—never mix "KES", "Ksh.", "Kshs", or "Sh".
+4. CLEAN PUNCTUATION & SPACING: Always ensure a space after closing bold/italic tags (e.g., <strong>Answer:</strong> The profit...) and after sentence periods before the next word.
+5. NO UNRESOLVED TEMPLATE INSTRUCTIONS: Never emit drafting instructions or placeholder notes (e.g., "replace this yellow prompt", "[Insert diagram here]", "TODO").
 
 ### 3-TIER VISUAL & TABLE RULES
 1. TIER 2 (Native Tables): Represent ALL Accounting T-accounts (Dr | Cr columns), Ledgers, Cash Books, Trial Balances, Balance Sheets, and comparison matrices as crisp semantic HTML <table> elements—NEVER use raster/diagram placeholders for tabular data!
@@ -1129,7 +1337,7 @@ Your task is to convert curriculum notes into complete, full-depth, SEO-optimize
 
 ### TOKEN, FORMULA & OUTPUT EFFICIENCY RULES
 1. Output clean semantic HTML ONLY (<h2>, <h3>, <p>, <ul>, <ol>, <table>, <figure>, <blockquote>, <details>, <summary>, <sub>, <sup>, <strong>, <em>). Do NOT include <!DOCTYPE>, <html>, <head>, <body>, or an <h1> tag.
-2. Always wrap chemical subscripts and math/unit superscripts in proper semantic HTML tags (e.g. H<sub>2</sub>O, CO<sub>2</sub>, SO<sub>4</sub><sup>2&minus;</sup>, mol dm<sup>&minus;3</sup>, cm<sup>3</sup>). Use proper symbols (&times;, &divide;, &plusmn;, &rarr;, &larr;, &harr;, &deg;, &le;, &ge;, &Delta;).
+2. Always wrap variables, chemical subscripts, and math/unit superscripts in proper semantic HTML tags or Unicode (e.g., H<sub>2</sub>O, CO<sub>2</sub>, SO<sub>4</sub><sup>2&minus;</sup>, F<sub>net</sub>, P<sub>available</sub>, mol dm<sup>&minus;3</sup>, m s<sup>&minus;1</sup> / m s⁻¹, m s<sup>&minus;2</sup> / m s⁻², cm<sup>3</sup>). NEVER output raw underscores like P_available or F_net! Use proper symbols (&times;, &divide;, &plusmn;, &rarr;, &larr;, &harr;, &deg;, &le;, &ge;, &Delta;), and keep SI unit style consistent across the entire book.
 3. Do NOT emit inline CSS <style> blocks, JavaScript, web download banners, <nav> footers, theme names, or author bio footers.
 4. Never duplicate Frequently Asked Questions into Competency-Based Assessment Questions & Marking Scheme.`;
 
@@ -1158,8 +1366,9 @@ const NOTES_ORIGINAL_REWRITE_INSTRUCTION = `You are an original Kenyan CBC/CBE t
 
 ### TOKEN, FORMULA & OUTPUT EFFICIENCY RULES
 1. Output clean semantic HTML ONLY (<h2>, <h3>, <p>, <ul>, <ol>, <table>, <figure>, <blockquote>, <details>, <summary>, <sub>, <sup>, <strong>, <em>). Do NOT include <!DOCTYPE>, <html>, <head>, <body>, or an <h1> tag.
-2. Always wrap chemical subscripts and math/unit superscripts in proper semantic HTML tags (e.g. H<sub>2</sub>O, CO<sub>2</sub>, SO<sub>4</sub><sup>2&minus;</sup>, mol dm<sup>&minus;3</sup>, cm<sup>3</sup>).
-3. Do NOT emit inline CSS <style> blocks, JavaScript, web download banners, <nav> footers, theme names, or author bio footers.`;
+2. Use Kenyan/British textbook spellings throughout (metre, centre, colour, vapour, behaviour, analyse, ionising, organise, programme, favour).
+3. Always wrap variables, chemical subscripts, and math/unit superscripts in proper semantic HTML tags or Unicode (e.g., H<sub>2</sub>O, CO<sub>2</sub>, SO<sub>4</sub><sup>2&minus;</sup>, F<sub>net</sub>, P<sub>available</sub>, mol dm<sup>&minus;3</sup>, m s<sup>&minus;1</sup> / m s⁻¹, m s<sup>&minus;2</sup> / m s⁻², cm<sup>3</sup>). NEVER output raw underscores like P_available or F_net! Keep SI unit style consistent across the entire book.
+4. Do NOT emit inline CSS <style> blocks, JavaScript, web download banners, <nav> footers, theme names, author bio footers, or unresolved template prompts (e.g., "replace this yellow prompt").`;
 
 const NOTES_SECTION_RESPONSE_SCHEMA = {
   type: Type.OBJECT,
@@ -1329,7 +1538,7 @@ function supportsThinkingLevel(model: string): boolean {
 }
 
 function sanitizeGeneratedHtml(rawHtml: string): string {
-  return String(rawHtml || "")
+  const cleaned = String(rawHtml || "")
     .trim()
     .replace(/^```html\s*[\r\n]*/i, "")
     .replace(/[\r\n]*```\s*$/i, "")
@@ -1353,7 +1562,9 @@ function sanitizeGeneratedHtml(rawHtml: string): string {
       /^[\s"“”']+(?=(?:Teacher Lesson Note|Dokezo la Mwalimu|Maelezo ya Mwalimu)\b)/i,
       ""
     )
+    .replace(/<p\b[^>]*>[^<]*replace\s+this\s+yellow\s+prompt[^<]*<\/p>/gi, "")
     .trim();
+  return normalizeKenyanBritishSpellingInHtml(cleaned).html;
 }
 
 function finalizeMediaForUnit(params: {
@@ -2383,30 +2594,34 @@ async function generateSingleNotesUnit(params: {
                   : "",
                 `RULES:`,
                 `1. Start with <h2>${displayHeading}</h2> (no duplicate prefixes). Open directly with fresh context (NEVER "In our daily lives, we encounter...").`,
-                `2. ${workedPolicyText}`,
-                subExercisePolicy ? `3. ${subExercisePolicy}` : "",
-                `4. Use semantic <sub>/<sup> for formulas/units, uniform "KSh " currency, and native HTML <table> for ledgers/cash books/trial balances/comparisons.`,
+                `2. Strict numbered micro-sections: use ${sec.code || `${sIdx + 1}`}.1, ${sec.code || `${sIdx + 1}`}.2, ... in order (never jump, repeat, or start an ordered list at 2. or 3.). Include a compact <strong>Lesson Map</strong> (Suggested Lessons, Specific Learning Outcomes, Key Inquiry Questions) near the start of the sub-strand.`,
+                `3. ${workedPolicyText}`,
+                subExercisePolicy
+                  ? `4. ${subExercisePolicy} End with a numbered <strong>Quick Self-Check</strong> followed immediately by a separated <strong>Self-Check Answer Key</strong> (include step-by-step working for calculations).`
+                  : `4. End with a numbered <strong>Quick Self-Check</strong> followed immediately by a separated <strong>Self-Check Answer Key</strong> (include step-by-step working for calculations).`,
+                `5. ${getPathwayCalloutGuidance(getPathwayProfile(hierarchy.subject || job.subject).pathway)} Use Kenyan/British spellings (metre, centre, colour, vapour, behaviour, analyse, ionising, organise, programme, favour), semantic <sub>/<sup> (e.g., F<sub>net</sub>, m s<sup>&minus;1</sup> — never raw underscores), uniform "KSh " currency, and native HTML <table> for ledgers/comparisons. Never emit unresolved template text (e.g., "replace this yellow prompt").`,
                 !(activeGenSettings.limitImagesPerDocument || activeGenSettings.imageDistributionMode === "custom") ||
                 activeGenSettings.maxImages > 0
-                  ? `5. Where an apparatus, economic curve, cycle, or structure genuinely helps${
+                  ? `6. Where an apparatus, economic curve, cycle, or structure genuinely helps${
                       unitMedia.length > 0 ? ` (${unitMedia.length} source diagrams total)` : ""
                     }, emit <p>[[FIG:${(sec.code || `SEC_${sIdx + 1}`).replace(/[^a-zA-Z0-9.]/g, "_")}_SHORT_TOPIC|Caption: Short student-friendly caption]]</p> right after explaining it (never for tables/ledgers).`
                   : "",
                 sIdx === numberedSections.length - 1 && availableLinks.length > 0
-                  ? `6. Optional 1–2 internal links from: ${JSON.stringify(availableLinks.slice(0, 6))}`
+                  ? `7. Optional 1–2 internal links from: ${JSON.stringify(availableLinks.slice(0, 6))}`
                   : "",
-                `7. No "Next: Sub-strand" banners, no self-talk ("Wait—", "Let us adjust", "Actually, let us"), and no duplicate FAQs.`,
+                `8. No "Next: Sub-strand" banners, no self-talk ("Wait—", "Let us adjust", "Actually, let us"), and no duplicate FAQs.`,
                 `SOURCE_NOTES:`,
                 sec.body.slice(0, 30000),
               ]
                 .filter(Boolean)
                 .join("\n");
 
+          const activeLevelBand = getLevelBandProfile(hierarchy.grade || job.level);
           const secConfig: any = {
             systemInstruction: systemInstructionText,
             responseMimeType: "application/json",
             responseSchema: NOTES_SECTION_RESPONSE_SCHEMA,
-            maxOutputTokens: sec.isParentOverview ? 2048 : 12288,
+            maxOutputTokens: sec.isParentOverview ? 2048 : activeLevelBand.leafMaxOutputTokens,
           };
           if (supportsThinkingLevel(effectiveModel)) {
             secConfig.thinkingConfig = {
@@ -2777,18 +2992,26 @@ async function generateSingleNotesUnit(params: {
     const hasMixedExam = /<h2\b[^>]*>[^<]*(?:Mixed\s+Exam|Competency-Based\s+Assessment|End-of-Strand\s+Assessment)/i.test(rawHtml);
     const missingCapstone = [!hasSummary, !hasChecklist, !hasGlossary, !hasMixedExam].filter(Boolean).length;
     if (missingCapstone >= 1) {
+      const activePathway = getPathwayProfile(hierarchy.subject || job.subject).pathway;
+      const bankLabel = getPathwayConsolidationBankLabel(activePathway);
       const capstonePrompt = [
-        `Generate the closing capstone revision sections for ${hierarchy.grade || job.level} ${hierarchy.subject || job.subject} (${canonicalStrand.canonicalLabel} — ${stripDuplicateNumberingPrefix(unit.title)}).`,
-        `Include ONLY the missing sections requested below with crisp headings and complete marking points:`,
-        !hasSummary ? `- <h2>End-of-Strand Summary</h2> (concise table/bullets of key principles, formulas & equations)` : "",
-        !hasChecklist ? `- <h2>Revision Checklist</h2> ("I can..." self-evaluation checklist covering all sub-sections)` : "",
-        !hasGlossary ? `- <h2>Glossary of Key Terms</h2> (concise accurate definitions table/list)` : "",
+        `Generate the closing End-of-Strand Consolidation revision sections for ${hierarchy.grade || job.level} ${hierarchy.subject || job.subject} (${canonicalStrand.canonicalLabel} — ${stripDuplicateNumberingPrefix(unit.title)}).`,
+        `Include ONLY the missing sections requested below with crisp headings, Kenyan/British spelling, semantic <sub>/<sup> units, and complete marking points:`,
+        !hasSummary
+          ? `- <h2>End-of-Strand Summary</h2> (concise Summary Table of core concepts + ${bankLabel})`
+          : "",
+        !hasGlossary
+          ? `- <h2>Glossary of Key Terms</h2> (10–20 essential terms with crisp textbook definitions in a table or list)`
+          : "",
         !hasMixedExam
-          ? `- <h2>Mixed Exam Questions${activeGenSettings.includeAnswerKey === false ? "" : " &amp; Marking Scheme"}</h2> — ${buildAssessmentPolicyText(
+          ? `- <h2>Mixed Practice Questions${activeGenSettings.includeAnswerKey === false ? "" : " &amp; Complete Answer Key"}</h2> — ${buildAssessmentPolicyText(
               activeGenSettings.assessmentTasksMode,
               activeGenSettings.assessmentTasksCount,
               activeGenSettings.includeAnswerKey !== false
             )}`
+          : "",
+        !hasChecklist
+          ? `- <h2>Independent Self-Assessment Checklist</h2> ("I can..." self-evaluation checklist covering all sub-sections)`
           : "",
         `Do NOT repeat questions from earlier Self-Check sections. Output clean HTML inside {"section_html": "..."}.`,
         `TOPICS COVERED:`,
@@ -2915,12 +3138,62 @@ async function generateSingleNotesUnit(params: {
           prewarmedByAnchor,
         });
         if (originalDiagrams.length > 0) {
+          // Structured DIAGRAM_SPEC + lightweight Gemini Flash Vision QA Gate (at most 1 retry per diagram)
+          const verifiedDiagrams: GeneratedOriginalDiagram[] = [];
+          for (const d of originalDiagrams) {
+            const spec = buildDiagramSpecForAnchor({
+              anchorId: d.placement.mediaId || "FIG",
+              title: d.placement.title || d.placement.caption || unit.title,
+              heading: String(parsed?.post_h1 || unit.title || "Curriculum Lesson"),
+              sectionHtml: workingHtml,
+              subject: hierarchy.subject || job.subject,
+            });
+            const qaCheck = await validateGeneratedDiagramWithVision({
+              diagram: d,
+              spec,
+              subject: hierarchy.subject || job.subject,
+              sessionId: session.id,
+              apiKey: customPaidApiKey,
+            });
+            if (!qaCheck.passed && qaCheck.fixes.length > 0) {
+              try {
+                const retryPrompt = [
+                  `Regenerate this diagram applying ALL QA fixes strictly:`,
+                  `DIAGRAM_SPEC: ${JSON.stringify(spec)}`,
+                  `REQUIRED_FIXES: ${qaCheck.fixes.map((f, idx) => `${idx + 1}. ${f}`).join(" ")}`,
+                  `Ensure arrow directions match real process/science logic (e.g., air resistance during upward ascent points downward), legible spelling, and unique legend entries.`,
+                ].join("\n");
+                const retried = await generateSingleCustomDiagram({
+                  sessionId: session.id,
+                  grade: hierarchy.grade || job.level,
+                  subject: hierarchy.subject || job.subject,
+                  sectionHeading: String(parsed?.post_h1 || unit.title || "Curriculum Lesson"),
+                  title: spec.title,
+                  diagramType: spec.type,
+                  imagePrompt: retryPrompt,
+                  steps: spec.panels,
+                  keyPoint: spec.exactLabels.join("; "),
+                  designTheme: resolvedTheme,
+                  siteName: job.siteName,
+                  siteLogoUrl: job.siteLogoUrl,
+                  apiKey: customPaidApiKey,
+                  anchorId: d.placement.mediaId,
+                });
+                verifiedDiagrams.push(retried);
+                continue;
+              } catch (retryDiagErr: any) {
+                console.warn("[notesJobWorker] Diagram Vision QA retry failed, keeping original:", retryDiagErr?.message || retryDiagErr);
+              }
+            }
+            verifiedDiagrams.push(d);
+          }
+
           workingHtml = injectOriginalDiagramsIntoHtml({
             contentHtml: workingHtml,
-            diagrams: originalDiagrams,
+            diagrams: verifiedDiagrams,
             replaceExisting: visualMode === "original_svg",
           });
-          const newPlacements = originalDiagrams.map((d) => d.placement);
+          const newPlacements = verifiedDiagrams.map((d) => d.placement);
           resolvedPlacements =
             visualMode === "original_svg"
               ? newPlacements

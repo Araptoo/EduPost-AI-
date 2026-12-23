@@ -25,6 +25,7 @@ import {
 } from "docx";
 import fs from "fs";
 import * as he from "he";
+import JSZip from "jszip";
 import fetch from "node-fetch";
 import sharp from "sharp";
 import {
@@ -51,6 +52,7 @@ export function getPathwayProfile(subject: string): {
   pathway: TextbookPathway;
   keyFeatureLabel: string;
   evidenceLabel: string;
+  copyrightItemsLabel: string;
 } {
   const sub = String(subject || "").toLowerCase();
   if (/math|chem|phys|bio|science|computer|pre-tech|agriculture|home science|aviation|power|building|drawing/i.test(sub)) {
@@ -58,6 +60,7 @@ export function getPathwayProfile(subject: string): {
       pathway: "STEM",
       keyFeatureLabel: "apparatus",
       evidenceLabel: "experimental readings, calculated derivations, and laboratory procedures",
+      copyrightItemsLabel: "custom diagrams, data tables, revision questions, or marking schemes",
     };
   }
   if (/business|accounting|economics|entrepreneurship|financial/i.test(sub)) {
@@ -65,6 +68,7 @@ export function getPathwayProfile(subject: string): {
       pathway: "BUSINESS",
       keyFeatureLabel: "ledger tables",
       evidenceLabel: "financial schedules, ledger entries, balance sheet calculations, and market analyses",
+      copyrightItemsLabel: "custom diagrams, ledger tables, financial schedules, revision questions, or marking schemes",
     };
   }
   if (/english|kiswahili|french|german|arabic|chinese|sign language|literature|languages/i.test(sub)) {
@@ -72,6 +76,7 @@ export function getPathwayProfile(subject: string): {
       pathway: "LANGUAGES",
       keyFeatureLabel: "linguistic structures",
       evidenceLabel: "literary text analyses, grammatical exemplars, discourse structures, and communicative tasks",
+      copyrightItemsLabel: "annotated texts, grammar charts, model compositions, revision questions, or marking schemes",
     };
   }
   if (/history|geography|cre|ire|hre|social|csl|citizenship/i.test(sub)) {
@@ -79,12 +84,14 @@ export function getPathwayProfile(subject: string): {
       pathway: "SOCIAL_SCIENCES",
       keyFeatureLabel: "case studies",
       evidenceLabel: "historical timelines, geographical mapping data, civic case studies, and ethical dilemmas",
+      copyrightItemsLabel: "maps, timelines, data tables, source extracts, revision questions, or marking schemes",
     };
   }
   return {
     pathway: "ARTS_SPORTS",
     keyFeatureLabel: "performance drills",
     evidenceLabel: "artistic compositions, tactical choreography plans, physical drills, and portfolio records",
+    copyrightItemsLabel: "technique diagrams, score/layout guides, practical rubrics, revision questions, or marking schemes",
   };
 }
 
@@ -2280,7 +2287,56 @@ export async function generateNotesDocxBuffer(params: DocxArchiverParams): Promi
     ],
   });
 
-  return await Packer.toBuffer(doc);
+  const rawBuffer = await Packer.toBuffer(doc);
+  return await markTocFieldDirtyInDocx(rawBuffer);
+}
+
+/**
+ * Ensures the generated Word document explicitly sets w:dirty="true" on TOC begin fields
+ * and <w:updateFields w:val="true"/> in word/settings.xml so Microsoft Word / LibreOffice
+ * refresh the Table of Contents and page numbers automatically on open.
+ */
+async function markTocFieldDirtyInDocx(buffer: Buffer): Promise<Buffer> {
+  try {
+    const zip = await JSZip.loadAsync(buffer);
+    let modified = false;
+
+    const docXmlFile = zip.file("word/document.xml");
+    if (docXmlFile) {
+      const xml = await docXmlFile.async("string");
+      // Mark begin fldChar immediately preceding a TOC instrText as w:dirty="true"
+      const updatedXml = xml.replace(
+        /<w:fldChar\b([^>]*\bw:fldCharType="begin"[^>]*?)\s*\/>(\s*<\/w:r>\s*<w:r\b[^>]*>[\s\S]{0,200}?<w:instrText\b[^>]*>[^<]*\bTOC\b)/gi,
+        (_full, attrs: string, tail: string) => {
+          modified = true;
+          if (/w:dirty="/i.test(attrs)) {
+            return `<w:fldChar${attrs.replace(/w:dirty="[^"]*"/i, 'w:dirty="true"')}/>${tail}`;
+          }
+          return `<w:fldChar${attrs} w:dirty="true"/>${tail}`;
+        }
+      );
+      if (updatedXml !== xml) {
+        zip.file("word/document.xml", updatedXml);
+      }
+    }
+
+    const settingsFile = zip.file("word/settings.xml");
+    if (settingsFile) {
+      const sXml = await settingsFile.async("string");
+      if (!/<w:updateFields\b/i.test(sXml)) {
+        const updatedSettings = sXml.replace(/<\/w:settings>/i, '<w:updateFields w:val="true"/></w:settings>');
+        if (updatedSettings !== sXml) {
+          zip.file("word/settings.xml", updatedSettings);
+          modified = true;
+        }
+      }
+    }
+
+    if (!modified) return buffer;
+    return await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
+  } catch {
+    return buffer;
+  }
 }
 
 const ABBREVIATION_DICTIONARY: Record<string, string> = {
@@ -2516,6 +2572,7 @@ function buildPreliminaryFrontMatter(params: {
   );
 
   // ---- Page 2: Copyright & Ownership Imprint Notice (Rule 5) ----
+  const profile = getPathwayProfile(subject);
   front.push(
     new Paragraph({
       spacing: { before: 160, after: 120 },
@@ -2532,7 +2589,7 @@ function buildPreliminaryFrontMatter(params: {
     }),
     buildCalloutBox({
       label: "Publication Imprint & Intellectual Property Protection",
-      innerHtml: `<p><strong>Title:</strong> ${title}<br/><strong>Curriculum Alignment:</strong> Republic of Kenya KICD Competency-Based Curriculum (${grade} ${subject})<br/><strong>Author / Lead Curriculum Editor:</strong> Fred ArapToo<br/><strong>Publishing Platform &amp; Imprint:</strong> Teacher.co.ke &amp; Teacher E-Solutions</p><p><strong>Copyright © ${currentYear} Fred ArapToo, Teacher.co.ke, and Teacher E-Solutions. All rights reserved.</strong></p><p>No part of this publication—including text explanations, worked examples, custom diagrams, ledger tables, revision questions, or marking schemes—may be reproduced, resold, republished commercially, or redistributed in any digital or printed form without prior written permission from the copyright holders. Licensed for bona fide classroom teaching, personal learner revision, and institutional academic use through Teacher.co.ke.</p><p>Official Portal: <a href="https://teacher.co.ke/">https://teacher.co.ke/</a></p>`,
+      innerHtml: `<p><strong>Title:</strong> ${title}<br/><strong>Curriculum Alignment:</strong> Republic of Kenya KICD Competency-Based Curriculum (${grade} ${subject})<br/><strong>Author / Lead Curriculum Editor:</strong> Fred ArapToo<br/><strong>Publishing Platform &amp; Imprint:</strong> Teacher.co.ke &amp; Teacher E-Solutions</p><p><strong>Copyright © ${currentYear} Fred ArapToo, Teacher.co.ke, and Teacher E-Solutions. All rights reserved.</strong></p><p>No part of this publication—including text explanations, worked examples, ${profile.copyrightItemsLabel}—may be reproduced, resold, republished commercially, or redistributed in any digital or printed form without prior written permission from the copyright holders. Licensed for bona fide classroom teaching, personal learner revision, and institutional academic use through Teacher.co.ke.</p><p>Official Portal: <a href="https://teacher.co.ke/">https://teacher.co.ke/</a></p>`,
       fillHex: tintHex,
       borderLeftHex: primaryHex,
       borderOuterHex: "CBD5E1",
@@ -2546,7 +2603,6 @@ function buildPreliminaryFrontMatter(params: {
     new Paragraph({ children: [new PageBreak()] })
   );
 
-  const profile = getPathwayProfile(subject);
   const step2Text =
     profile.pathway === "STEM"
       ? "2. Progressive Worked Examples ([Easy] → [Moderate] → [Challenging]): Study each step-by-step calculation and laboratory procedure along with 'Key Points / Common Pitfalls' warnings."
@@ -2807,6 +2863,79 @@ function buildEndOfBookExamHtml(params: {
   ].join("\n\n");
 }
 
+const GENERIC_HEADING_RX = /^(?:worked example|quick self-check|self-check|self-check answer key|answer key|marking scheme|key points?|common pitfalls?|common errors?|common misconceptions?|summary|end-of-strand summary|revision checklist|glossary|glossary of key terms|teacher lesson note|introduction|lesson map|safety|lab safety|units check|mixed practice questions|mixed exam questions|independent self-assessment checklist|practice questions?)\b/i;
+
+function normalizeHeadingDedupeKey(plain: string): string {
+  return String(plain || "")
+    .toLowerCase()
+    .replace(/[\u2013\u2014\-:.,;!?'"()[\]{}/\\]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Deduplicates repeated non-generic sub-strand/lesson headings (and their duplicate section body)
+ * as well as identical long paragraphs (> 80 normalized chars) before building the full book DOCX.
+ */
+function deduplicateBookHtml(rawHtml: string): string {
+  const html = String(rawHtml || "");
+  if (!html.trim()) return html;
+
+  const headingSplit = html.split(/(?=<h[234]\b[^>]*>)/i);
+  const seenHeadings = new Set<string>();
+  const seenLongParagraphs = new Set<string>();
+  let skipUntilLevel: number | null = null;
+  const keptChunks: string[] = [];
+
+  for (const chunk of headingSplit) {
+    const hMatch = chunk.match(/^<h([234])\b[^>]*>([\s\S]*?)<\/h\1>/i);
+    if (hMatch) {
+      const level = Number(hMatch[1]);
+      const plainHeading = stripTagsToPlain(hMatch[2]);
+      const strippedCodePrefix = plainHeading.replace(/^\d+(?:\.\d+)*\s*/, "").trim();
+      const hasNumberedCode = /^\d+\.\d+(?:\.\d+)*\b/.test(plainHeading) || /^strand\s+\d+/i.test(plainHeading);
+      const isGeneric = !hasNumberedCode && GENERIC_HEADING_RX.test(strippedCodePrefix || plainHeading);
+      const normKey = normalizeHeadingDedupeKey(plainHeading);
+
+      if (skipUntilLevel !== null && level > skipUntilLevel) {
+        // Still inside duplicate skipped parent section
+        continue;
+      }
+      skipUntilLevel = null;
+
+      if (!isGeneric && normKey.length >= 4 && seenHeadings.has(normKey)) {
+        skipUntilLevel = level;
+        continue;
+      }
+      if (!isGeneric && normKey.length >= 4) {
+        seenHeadings.add(normKey);
+      }
+    } else if (skipUntilLevel !== null) {
+      continue;
+    }
+
+    // Deduplicate identical long paragraphs (> 80 normalized chars) & strip stray inline author bio lines
+    const cleanedChunk = chunk.replace(/<p\b[^>]*>[\s\S]*?<\/p>/gi, (pHtml) => {
+      const plainP = stripTagsToPlain(pHtml);
+      if (/compiled and reviewed for\s+teacher\.co\.ke\s+by\s+fred\s+araptoo/i.test(plainP)) {
+        return "";
+      }
+      const normP = plainP.toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/\s+/g, " ").trim();
+      if (normP.length > 80) {
+        if (seenLongParagraphs.has(normP)) {
+          return "";
+        }
+        seenLongParagraphs.add(normP);
+      }
+      return pHtml;
+    });
+
+    keptChunks.push(cleanedChunk);
+  }
+
+  return keptChunks.join("").replace(/\n{3,}/g, "\n\n").trim();
+}
+
 /**
  * Stitches all completed lessons/strands from a NotesGenerationJob into a SINGLE comprehensive
  * A4 Book .DOCX (100+ page book ready) with Preliminary Pages, Strand Page Breaks,
@@ -2850,8 +2979,10 @@ export async function generateFullBookDocxBuffer(params: {
     const u = bodyUnits[i];
     const cleanStrand = u.canonicalStrandTitle || `${u.strandCode} ${u.strandTitle}`;
     let unitHtml = String(u.contentHtml || "").trim();
-    // Strip trailing nav footers or duplicate editorial boxes between units (we keep one clean final book bio)
-    unitHtml = unitHtml.replace(/<aside\b[^>]*class=["'][^"']*eduauto-author-box[^"']*["'][^>]*>[\s\S]*?<\/aside>/gi, "");
+    // Strip trailing nav footers or duplicate editorial boxes/bio lines between units (we keep one clean final book bio)
+    unitHtml = unitHtml
+      .replace(/<aside\b[^>]*class=["'][^"']*eduauto-author-box[^"']*["'][^>]*>[\s\S]*?<\/aside>/gi, "")
+      .replace(/<p\b[^>]*>[^<]*Compiled and reviewed for\s+Teacher\.co\.ke\s+by\s+Fred\s+ArapToo[\s\S]*?<\/p>/gi, "");
 
     if (u.strandCode && u.strandCode !== lastStrandCode) {
       const firstH2 = unitHtml.match(/<h2\b[^>]*>([\s\S]*?)<\/h2>/i)?.[1] || "";
@@ -2867,14 +2998,19 @@ export async function generateFullBookDocxBuffer(params: {
     if (Array.isArray(u.faqs)) allFaqs.push(...u.faqs);
   }
 
-  // Append End-of-Book Complete Revision Examination + Complete Marking Scheme
-  stitchedSections.push(
+  // Deduplicate repeated non-generic sub-strand headings & long identical paragraphs across stitched units
+  const deduplicatedBodyHtml = deduplicateBookHtml(stitchedSections.join("\n\n"));
+
+  // Append End-of-Book Complete Revision Examination + Complete Marking Scheme + single canonical author bio
+  const finalBookHtml = [
+    deduplicatedBodyHtml,
     buildEndOfBookExamHtml({
       grade: hierarchy.grade,
       subject: hierarchy.subject,
       units: bodyUnits,
-    })
-  );
+    }),
+    `<p><em>Compiled and reviewed for Teacher.co.ke by Fred ArapToo, Lead Curriculum Editor, Teacher E-Solutions.</em></p>`,
+  ].join("\n\n");
 
   const syntheticBookUnit: NotesGenerationUnitResult = {
     unitId: `book_${job.id}`,
@@ -2886,7 +3022,7 @@ export async function generateFullBookDocxBuffer(params: {
     title: `${hierarchy.grade} ${hierarchy.subject}: Complete Study Book (All Strands)`,
     slug: `${hierarchy.grade}-${hierarchy.subject}-complete-book`.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
     status: "done",
-    contentHtml: stitchedSections.join("\n\n"),
+    contentHtml: finalBookHtml,
     metaDescription: `Comprehensive KICD Competency-Based Curriculum textbook covering all strands in ${hierarchy.grade} ${hierarchy.subject}, complete with worked examples, visual diagrams, strand revision questions, and an end-of-book examination.`,
     mediaPlacements: allPlacements,
     faqs: allFaqs.slice(0, 8),

@@ -11,6 +11,7 @@ export interface QaGateResult {
   spacingFixesCount: number;
   currencyFixesCount: number;
   openerFixesCount: number;
+  spellingFixesCount?: number;
 }
 
 export interface FluffRatioReport {
@@ -142,6 +143,109 @@ export function normalizeKenyanCurrency(input: string): { text: string; fixes: n
   out = out.replace(/\bKSh\s+KSh\b/gi, "KSh");
 
   return { text: out, fixes };
+}
+
+/**
+ * Normalizes common US spellings to Kenyan/British textbook spellings safely on plain text.
+ * Preserves technical instrument suffixes (e.g., thermometer, ammeter, voltmeter, diameter, perimeter, parameter)
+ * and URLs/emails.
+ */
+export function normalizeKenyanBritishSpelling(input: string): { text: string; fixes: number } {
+  let out = String(input || "");
+  let fixes = 0;
+
+  // Match case preservation helper
+  const matchCase = (source: string, replacement: string): string => {
+    if (source === source.toUpperCase()) return replacement.toUpperCase();
+    if (source[0] === source[0].toUpperCase()) {
+      return replacement[0].toUpperCase() + replacement.slice(1);
+    }
+    return replacement;
+  };
+
+  // Skip URL-like tokens by protecting them temporarily
+  const urlTokens: string[] = [];
+  out = out.replace(/https?:\/\/[^\s"'<>]+|www\.[^\s"'<>]+|\b[\w.+-]+@[\w-]+\.[\w.-]+\b/gi, (m) => {
+    const idx = urlTokens.length;
+    urlTokens.push(m);
+    return `__URL_TOK_${idx}__`;
+  });
+
+  const pairs: Array<[RegExp, string]> = [
+    // Lengths / SI unit spellings (word-boundary ensures thermometer, ammeter, diameter, parameter stay intact)
+    [/\b(kilo|centi|milli|micro|nano)?meters\b/gi, "$1metres"],
+    [/\b(kilo|centi|milli|micro|nano)?meter\b/gi, "$1metre"],
+    [/\bcentered\b/gi, "centred"],
+    [/\bcenters\b/gi, "centres"],
+    [/\bcenter\b/gi, "centre"],
+    [/\bcolored\b/gi, "coloured"],
+    [/\bcolorful\b/gi, "colourful"],
+    [/\bcoloring\b/gi, "colouring"],
+    [/\bcolors\b/gi, "colours"],
+    [/\bcolor\b/gi, "colour"],
+    [/\bvapors\b/gi, "vapours"],
+    [/\bvapor\b/gi, "vapour"],
+    [/\bbehavioral\b/gi, "behavioural"],
+    [/\bbehaviors\b/gi, "behaviours"],
+    [/\bbehavior\b/gi, "behaviour"],
+    [/\banalyzing\b/gi, "analysing"],
+    [/\banalyzed\b/gi, "analysed"],
+    [/\banalyzes\b/gi, "analyses"],
+    [/\banalyze\b/gi, "analyse"],
+    [/\bionizing\b/gi, "ionising"],
+    [/\borganizing\b/gi, "organising"],
+    [/\borganized\b/gi, "organised"],
+    [/\borganizes\b/gi, "organises"],
+    [/\borganize\b/gi, "organise"],
+    [/\bfavorable\b/gi, "favourable"],
+    [/\bfavors\b/gi, "favours"],
+    [/\bfavor\b/gi, "favour"],
+    [/\bprograms\b/gi, "programmes"],
+    [/\bprogram\b/gi, "programme"],
+    [/\blabeling\b/gi, "labelling"],
+    [/\blabeled\b/gi, "labelled"],
+  ];
+
+  for (const [rx, template] of pairs) {
+    out = out.replace(rx, (full, p1) => {
+      const target = template.includes("$1") ? `${p1 || ""}${template.slice(2)}` : template;
+      const rep = matchCase(full, target);
+      if (rep !== full) fixes++;
+      return rep;
+    });
+  }
+
+  out = out.replace(/__URL_TOK_(\d+)__/g, (_m, i) => urlTokens[Number(i)] || _m);
+  return { text: out, fixes };
+}
+
+/**
+ * Applies Kenyan/British spelling normalization across HTML text nodes only,
+ * skipping HTML tags, attributes, URLs, <code>, <pre>, <script>, and <style> blocks.
+ */
+export function normalizeKenyanBritishSpellingInHtml(html: string): {
+  html: string;
+  fixes: number;
+} {
+  let fixes = 0;
+  let inCodeDepth = 0;
+  const parts = String(html || "").split(/(<[^>]+>)/g);
+  const transformed = parts.map((part) => {
+    if (!part) return part;
+    if (part.startsWith("<")) {
+      if (/^<(?:code|pre|script|style)\b/i.test(part) && !part.endsWith("/>")) {
+        inCodeDepth++;
+      } else if (/^<\/(?:code|pre|script|style)\s*>/i.test(part)) {
+        inCodeDepth = Math.max(0, inCodeDepth - 1);
+      }
+      return part;
+    }
+    if (inCodeDepth > 0 || !part.trim()) return part;
+    const res = normalizeKenyanBritishSpelling(part);
+    fixes += res.fixes;
+    return res.text;
+  });
+  return { html: transformed.join(""), fixes };
 }
 
 /**
@@ -579,7 +683,7 @@ export function runAutomatedQaGate(html: string): QaGateResult {
     }
   );
 
-  // 2. Fix text boundary spacing inside HTML text nodes only (never corrupt tag attributes/URLs!)
+  // 2. Fix text boundary spacing & currency inside HTML text nodes only (never corrupt tag attributes/URLs!)
   out = out.replace(/>([^<]+)</g, (full, textNode: string) => {
     if (!textNode || !textNode.trim()) return full;
     const spaced = fixTextBoundarySpacing(textNode);
@@ -588,6 +692,11 @@ export function runAutomatedQaGate(html: string): QaGateResult {
     currencyFixesCount += curr.fixes;
     return `>${curr.text}<`;
   });
+
+  // 2b. Normalize common US spellings to Kenyan/British textbook spellings (skipping tags, attrs, URLs, code/pre)
+  const spellClean = normalizeKenyanBritishSpellingInHtml(out);
+  out = spellClean.html;
+  const spellingFixesCount = spellClean.fixes;
 
   // 3. Strip leaked LLM self-talk and overused robotic openers
   const openerClean = stripRoboticOpenersAndSelfTalk(out);
@@ -630,5 +739,6 @@ export function runAutomatedQaGate(html: string): QaGateResult {
     spacingFixesCount,
     currencyFixesCount,
     openerFixesCount: openerClean.openerFixes,
+    spellingFixesCount,
   };
 }

@@ -2303,8 +2303,22 @@ export async function extractDocumentSession(params: {
   const bookTargetWordCount = units.reduce((sum, u) => sum + (u.targetWordCount || 0), 0);
 
   const strandWarnings = validateStrandSequence(units);
-  if (strandWarnings.length > 0) {
-    console.warn(`[NotesExtractor] Strand sequence warnings for ${level} ${subject}:`, strandWarnings);
+  let parityWarnings: StrandSequenceWarning[] = [];
+  if (resolvedBp && Array.isArray(resolvedBp.strands) && resolvedBp.strands.length > 0) {
+    const parityResult = applyBlueprintSubStrandParity({
+      units,
+      blueprint: resolvedBp,
+      level,
+      subject,
+      sourcePageCount: extracted.pages.length,
+    });
+    units = parityResult.units;
+    parityWarnings = parityResult.warnings;
+  }
+
+  const allWarnings = [...strandWarnings, ...parityWarnings];
+  if (allWarnings.length > 0) {
+    console.warn(`[NotesExtractor] Strand/Blueprint warnings for ${level} ${subject}:`, allWarnings);
   }
 
   const now = Date.now();
@@ -2332,7 +2346,7 @@ export async function extractDocumentSession(params: {
     createdAt: now,
     updatedAt: now,
     alignmentSource,
-    strandSequenceWarnings: strandWarnings,
+    strandSequenceWarnings: allWarnings,
     resolvedBlueprint: resolvedBp,
   };
 
@@ -3052,4 +3066,170 @@ export function validateStrandSequence(
   }
 
   return warnings;
+}
+
+/**
+ * Checks extracted units against a KICD blueprint to enforce strict sub-strand parity:
+ * 1. Replaces vague generic titles (e.g. "Overview of Capacitors") with exact blueprint titles when codes match.
+ * 2. Auto-inserts missing blueprint sub-strand X.Y entries into the unit list in canonical order.
+ * 3. Returns structured parity warnings alongside the updated units array.
+ */
+export function applyBlueprintSubStrandParity(params: {
+  units: StoredLessonUnit[];
+  blueprint: {
+    strands: Array<{
+      strandNumber: number;
+      strandTitle: string;
+      subStrands: Array<{
+        code: string;
+        title: string;
+        suggestedLessons?: number;
+        specificLearningOutcomes?: string[];
+        learningExperiences?: string[];
+        keyInquiryQuestions?: string[];
+        lessonTopics?: string[];
+        keyTerms?: string[];
+      }>;
+    }>;
+  };
+  level: string;
+  subject: string;
+  sourcePageCount?: number;
+}): { units: StoredLessonUnit[]; warnings: StrandSequenceWarning[]; insertedCount: number } {
+  const warnings: StrandSequenceWarning[] = [];
+  const nextUnits = [...params.units];
+  const existingCodes = new Set<string>();
+  const existingTitleNorms = new Set<string>();
+
+  const normTitle = (t: string) =>
+    String(t || "")
+      .toLowerCase()
+      .replace(/^\d+(?:\.\d+)*\s*/, "")
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
+
+  // First pass: repair vague generic titles (e.g. "Overview of Capacitors") using blueprint exact code & title
+  const bpByCode = new Map<string, { strandNumber: number; strandTitle: string; sub: any }>();
+  for (const strand of params.blueprint.strands) {
+    for (const sub of strand.subStrands || []) {
+      const code = String(sub.code || "").trim();
+      if (code) {
+        bpByCode.set(code, { strandNumber: strand.strandNumber, strandTitle: strand.strandTitle, sub });
+      }
+    }
+  }
+
+  for (let i = 0; i < nextUnits.length; i++) {
+    const u = nextUnits[i];
+    if (u.isFrontMatter) continue;
+    const code = String(u.subStrandCode || "").trim();
+    if (code) {
+      existingCodes.add(code);
+      // Also record parent X.Y when child X.Y.Z is present
+      const parentMatch = code.match(/^(\d+\.\d+)\.\d+/);
+      if (parentMatch) existingCodes.add(parentMatch[1]);
+    }
+    existingTitleNorms.add(normTitle(u.title));
+
+    const matchBp = bpByCode.get(code);
+    if (matchBp && /^overview\s+of\b/i.test(String(u.title || "").trim()) && matchBp.sub?.title) {
+      const exactTitle = normalizeSubStrandTitle(code, String(matchBp.sub.title).trim());
+      nextUnits[i] = {
+        ...u,
+        title: exactTitle,
+        slug: buildCurriculumUnitSlug({
+          grade: params.level,
+          subject: params.subject,
+          subStrandCode: code,
+          title: exactTitle,
+        }),
+      };
+      warnings.push({
+        unitId: u.id,
+        strandCode: u.strandCode,
+        subStrandCode: code,
+        title: exactTitle,
+        message: `Replaced generic title "${u.title}" with official KICD blueprint title "${code} ${exactTitle}".`,
+      });
+    }
+  }
+
+  // Second pass: detect and auto-insert missing blueprint sub-strands
+  let insertedCount = 0;
+  for (const strand of params.blueprint.strands) {
+    const canonical = normalizeCanonicalStrand(`${strand.strandNumber}.0`, strand.strandTitle);
+    for (const sub of strand.subStrands || []) {
+      const code = String(sub.code || "").trim();
+      const rawBpTitle = String(sub.title || "").trim();
+      if (!code || !rawBpTitle) continue;
+      if (existingCodes.has(code) || existingTitleNorms.has(normTitle(rawBpTitle))) continue;
+
+      const cleanTitle = normalizeSubStrandTitle(code, rawBpTitle);
+      const slos = Array.isArray(sub.specificLearningOutcomes) ? sub.specificLearningOutcomes : [];
+      const scopeHints = [
+        ...(Array.isArray(sub.learningExperiences) ? sub.learningExperiences : []),
+        ...(Array.isArray(sub.lessonTopics) ? sub.lessonTopics : []),
+      ];
+      const kiqs = Array.isArray(sub.keyInquiryQuestions) ? sub.keyInquiryQuestions : [];
+      const bodyLines = [
+        `STRAND ${canonical.strandCode}: ${canonical.strandTitle}`,
+        `SUB-STRAND ${code}: ${cleanTitle}`,
+        slos.length ? `Specific Learning Outcomes:\n${slos.map((s) => `- ${s}`).join("\n")}` : "",
+        scopeHints.length ? `Core Scope & Experiences:\n${scopeHints.map((s) => `- ${s}`).join("\n")}` : "",
+        kiqs.length ? `Key Inquiry Questions:\n${kiqs.map((s) => `- ${s}`).join("\n")}` : "",
+        Array.isArray(sub.keyTerms) && sub.keyTerms.length ? `Key Terms: ${sub.keyTerms.join(", ")}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+
+      const newUnitId = `unit_bp_${code.replace(/[^a-zA-Z0-9]/g, "_")}_${crypto.randomBytes(3).toString("hex")}`;
+      nextUnits.push({
+        id: newUnitId,
+        index: nextUnits.length,
+        strandCode: canonical.strandCode,
+        strandTitle: canonical.strandTitle,
+        canonicalStrandTitle: canonical.canonicalLabel,
+        subStrandCode: code,
+        title: cleanTitle,
+        slug: buildCurriculumUnitSlug({
+          grade: params.level,
+          subject: params.subject,
+          subStrandCode: code,
+          title: cleanTitle,
+        }),
+        menuOrder: computeSequentialMenuOrder(code, nextUnits.length, false),
+        sourceRange: `Blueprint ${code}` + (params.sourcePageCount ? ` (Pages 1–${params.sourcePageCount})` : ""),
+        sourceCharCount: bodyLines.length,
+        sourceWordCount: countWords(bodyLines),
+        estimatedInputTokens: estimateTokens(bodyLines),
+        rawText: bodyLines,
+        mediaIds: [],
+        selected: true,
+        isFrontMatter: false,
+        allocatedLessons: sub.suggestedLessons || 3,
+        slos,
+        scopeHints,
+        kiqs,
+        learningArea: params.subject,
+        visualTier: inferVisualTierForUnit(cleanTitle, bodyLines),
+      });
+      insertedCount++;
+      existingCodes.add(code);
+      existingTitleNorms.add(normTitle(rawBpTitle));
+
+      warnings.push({
+        unitId: newUnitId,
+        strandCode: canonical.strandCode,
+        subStrandCode: code,
+        title: cleanTitle,
+        message: `Blueprint parity gap auto-inserted: missing sub-strand "${code} ${cleanTitle}" added to queue.`,
+      });
+    }
+  }
+
+  return {
+    units: insertedCount > 0 ? recomputeUnitChain(nextUnits) : nextUnits,
+    warnings,
+    insertedCount,
+  };
 }
