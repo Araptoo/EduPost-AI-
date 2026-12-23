@@ -2998,9 +2998,19 @@ Return ONLY valid JSON (no markdown fences) with these exact fields:
     }
   });
 
-  const kicdUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 30 * 1024 * 1024 } });
+  const kicdUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 40 * 1024 * 1024 } });
 
-  app.post("/api/kicd-blueprints/upload", kicdUpload.single("curriculumPdf"), async (req, res) => {
+  app.post("/api/kicd-blueprints/upload", (req, res, next) => {
+    kicdUpload.single("curriculumPdf")(req, res, (err: any) => {
+      if (err) {
+        if (err.code === "LIMIT_FILE_SIZE") {
+          return res.status(413).json({ ok: false, error: "Curriculum PDF file exceeds the 40 MB size limit." });
+        }
+        return res.status(400).json({ ok: false, error: err.message || "Failed to upload curriculum PDF." });
+      }
+      next();
+    });
+  }, async (req, res) => {
     try {
       const grade = String(req.body?.grade || "Grade 11").trim();
       const subject = String(req.body?.subject || "Chemistry").trim();

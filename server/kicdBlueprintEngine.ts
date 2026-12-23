@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
+import os from "os";
 import { Type } from "@google/genai";
 import { generateContentWithWaterfall } from "./geminiWaterfall";
 import { StoredNotesSession } from "./notesExtractor";
@@ -257,9 +258,12 @@ export async function extractBlueprintFromScannedPdfVision(params: {
 }): Promise<KicdCurriculumBlueprint | null> {
   const apiKey = (params.apiKey || process.env.GEMINI_API_KEY || process.env.API_KEY || "").trim();
   if (!apiKey) return null;
-  if (params.pdfBuffer.length > 20 * 1024 * 1024) {
-    throw new Error("PDF file size exceeds 20 MB limit.");
+  if (params.pdfBuffer.length > 40 * 1024 * 1024) {
+    throw new Error("PDF file size exceeds 40 MB limit.");
   }
+
+  let tempFilePath: string | null = null;
+  let remoteFile: any = null;
 
   try {
     const { GoogleGenAI } = await import("@google/genai");
@@ -271,15 +275,43 @@ export async function extractBlueprintFromScannedPdfVision(params: {
       `Return strictly valid JSON matching the required schema.`,
     ].join("\n");
 
+    let filePart: any;
+    const isLarge = params.pdfBuffer.length > 15 * 1024 * 1024;
+
+    if (isLarge) {
+      tempFilePath = path.resolve(os.tmpdir() || "/tmp", `kicd_pdf_${Date.now()}_${crypto.randomBytes(4).toString("hex")}.pdf`);
+      fs.writeFileSync(tempFilePath, params.pdfBuffer);
+
+      remoteFile = await ai.files.upload({
+        file: tempFilePath,
+        config: { mimeType: "application/pdf" },
+      });
+
+      let attempts = 0;
+      while (remoteFile?.state === "PROCESSING" && attempts < 15) {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        remoteFile = await ai.files.get({ name: remoteFile.name });
+        attempts++;
+      }
+
+      if (remoteFile?.state === "FAILED") {
+        throw new Error("Gemini Files API failed to process the uploaded PDF.");
+      }
+
+      filePart = remoteFile;
+    } else {
+      filePart = {
+        inlineData: {
+          mimeType: "application/pdf",
+          data: params.pdfBuffer.toString("base64"),
+        },
+      };
+    }
+
     const response = await ai.models.generateContent({
       model: "gemini-3.5-flash-lite",
       contents: [
-        {
-          inlineData: {
-            mimeType: "application/pdf",
-            data: params.pdfBuffer.toString("base64"),
-          },
-        },
+        filePart,
         { text: prompt },
       ],
       config: {
@@ -347,6 +379,19 @@ export async function extractBlueprintFromScannedPdfVision(params: {
   } catch (err) {
     console.warn("[KicdBlueprintEngine] Tier 3 Scanned PDF Vision OCR failed:", err);
     return null;
+  } finally {
+    if (tempFilePath && fs.existsSync(tempFilePath)) {
+      try {
+        fs.unlinkSync(tempFilePath);
+      } catch {}
+    }
+    if (remoteFile?.name) {
+      try {
+        const { GoogleGenAI } = await import("@google/genai");
+        const ai = new GoogleGenAI({ apiKey });
+        await ai.files.delete({ name: remoteFile.name });
+      } catch {}
+    }
   }
 }
 
