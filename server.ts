@@ -48,6 +48,12 @@ import {
   resolveSafeMediaPath,
   updateSessionUnitsConfig,
 } from "./server/notesExtractor";
+import {
+  loadSavedBlueprint,
+  saveBlueprint,
+  resolveKicdCurriculumBlueprint,
+  extractBlueprintFromScannedPdfVision,
+} from "./server/kicdBlueprintEngine";
 import { resolveExportTheme } from "./src/lib/designThemes";
 import {
   approveDryRunDiagramsApi,
@@ -2954,6 +2960,85 @@ Return ONLY valid JSON (no markdown fences) with these exact fields:
       });
     } catch (err: any) {
       res.status(500).json({ error: err?.message || "Failed to look up KICD curriculum design." });
+    }
+  });
+
+  // 3-Tier KICD Curriculum Alignment Blueprint API Routes
+  app.get("/api/kicd-blueprints", (req, res) => {
+    try {
+      const grade = String(req.query.grade || "Grade 11").trim();
+      const subject = String(req.query.subject || "Chemistry").trim();
+      const blueprint = loadSavedBlueprint(grade, subject);
+      const alignmentSource = blueprint
+        ? blueprint.verified
+          ? "KICD Online Verified"
+          : blueprint.sourceType === "scanned_pdf_ocr"
+          ? "Scanned PDF Vision OCR"
+          : "Uploaded Curriculum PDF"
+        : "None";
+      res.json({ ok: true, blueprint, alignmentSource });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || "Failed to load blueprint." });
+    }
+  });
+
+  app.post("/api/kicd-blueprints/lookup", async (req, res) => {
+    try {
+      const { grade, subject, customGeminiApiKey } = req.body || {};
+      const safeGrade = String(grade || "Grade 11").trim();
+      const safeSubject = String(subject || "Chemistry").trim();
+      const result = await resolveKicdCurriculumBlueprint({
+        grade: safeGrade,
+        subject: safeSubject,
+        apiKey: customGeminiApiKey,
+      });
+      res.json({ ok: true, blueprint: result.blueprint, alignmentSource: result.alignmentSource });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || "Failed to resolve blueprint." });
+    }
+  });
+
+  const kicdUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 30 * 1024 * 1024 } });
+
+  app.post("/api/kicd-blueprints/upload", kicdUpload.single("curriculumPdf"), async (req, res) => {
+    try {
+      const grade = String(req.body?.grade || "Grade 11").trim();
+      const subject = String(req.body?.subject || "Chemistry").trim();
+      const customGeminiApiKey = req.body?.customGeminiApiKey;
+      const file = req.file;
+
+      if (!file || !file.buffer || file.buffer.length === 0) {
+        return res.status(400).json({ ok: false, error: "No curriculum PDF file uploaded." });
+      }
+
+      const blueprint = await extractBlueprintFromScannedPdfVision({
+        pdfBuffer: file.buffer,
+        grade,
+        subject,
+        fileName: file.originalname || "curriculum-design.pdf",
+        apiKey: customGeminiApiKey,
+      });
+
+      if (!blueprint) {
+        return res.status(400).json({ ok: false, error: "Failed to extract blueprint from uploaded PDF via Vision OCR." });
+      }
+
+      res.json({ ok: true, blueprint, alignmentSource: "Scanned PDF Vision OCR" });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || "Failed to process uploaded curriculum PDF." });
+    }
+  });
+
+  app.post("/api/kicd-blueprints/save", (req, res) => {
+    try {
+      const { blueprint } = req.body || {};
+      if (!blueprint || !blueprint.grade || !blueprint.subject || !Array.isArray(blueprint.strands)) {
+        return res.status(400).json({ ok: false, error: "Invalid blueprint payload." });
+      }
+      saveBlueprint(blueprint);
+      res.json({ ok: true });
+    } catch (err: any) {
+      res.status(500).json({ ok: false, error: err?.message || "Failed to save blueprint." });
     }
   });
 

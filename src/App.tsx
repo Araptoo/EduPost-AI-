@@ -1117,19 +1117,17 @@ export default function App() {
         </button>
 
         <div className={`px-5 py-5 ${isSidebarCollapsed ? "md:px-3 md:items-center" : ""} flex justify-between items-center border-b border-white/5`}>
-          {!isSidebarCollapsed && (
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 bg-white/10 rounded-xl flex items-center justify-center backdrop-blur-sm border border-white/10 shadow-inner">
-                <LayoutDashboard className="w-6 h-6 text-white" />
-              </div>
-              <div>
-                <h1 className="font-black text-xl tracking-tight leading-none text-white">EduAuto</h1>
-                <span className="text-[10px] font-bold text-white/40 uppercase tracking-widest mt-1 block">Publisher Pro</span>
-              </div>
+          <div className={`flex items-center gap-3 ${isSidebarCollapsed ? "md:hidden" : ""}`}>
+            <div className="w-10 h-10 bg-white/10 rounded-xl flex items-center justify-center backdrop-blur-sm border border-white/10 shadow-inner">
+              <LayoutDashboard className="w-6 h-6 text-white" />
             </div>
-          )}
+            <div>
+              <h1 className="font-black text-xl tracking-tight leading-none text-white">EduAuto</h1>
+              <span className="text-[10px] font-bold text-white/40 uppercase tracking-widest mt-1 block">Publisher Pro</span>
+            </div>
+          </div>
           {isSidebarCollapsed && (
-            <div className="w-10 h-10 bg-white/10 rounded-xl flex items-center justify-center mx-auto border border-white/10 shadow-inner">
+            <div className="hidden md:flex w-10 h-10 bg-white/10 rounded-xl items-center justify-center mx-auto border border-white/10 shadow-inner">
               <LayoutDashboard className="w-6 h-6 text-white" />
             </div>
           )}
@@ -1169,7 +1167,7 @@ export default function App() {
               } ${isSidebarCollapsed ? "md:justify-center" : ""}`}
             >
               <item.icon className={`w-4 h-4 shrink-0 transition-transform group-hover:scale-110 ${activeTab === item.id ? "text-white" : "text-white/60"}`} />
-              {!isSidebarCollapsed && <span className="text-xs tracking-normal truncate flex-1 text-left">{item.label}</span>}
+              <span className={`text-xs tracking-normal truncate flex-1 text-left ${isSidebarCollapsed ? "md:hidden" : ""}`}>{item.label}</span>
               {item.id === "bulk" && activeBgJobsCount > 0 && (
                 <span className="px-1.5 py-0.5 rounded-full bg-emerald-400 text-slate-950 text-[10px] font-black tabular-nums">
                   {activeBgJobsCount}
@@ -1194,10 +1192,10 @@ export default function App() {
 
         <div className="p-4 border-t border-white/10 bg-white/5 backdrop-blur-sm space-y-3">
           <div className="space-y-2">
-            <ThemeSelector mode={themeMode} onChange={handleThemeChange} variant="sidebar" collapsed={isSidebarCollapsed} />
-            <PWAInstallButton variant="sidebar" collapsed={isSidebarCollapsed} />
+            <ThemeSelector mode={themeMode} onChange={handleThemeChange} variant="sidebar" collapsed={isSidebarCollapsed && !isMobileMenuOpen} />
+            <PWAInstallButton variant="sidebar" collapsed={isSidebarCollapsed && !isMobileMenuOpen} />
           </div>
-          <div className={`flex items-center gap-4 pt-1 ${isSidebarCollapsed ? "justify-center" : ""}`}>
+          <div className={`flex items-center gap-4 pt-1 ${isSidebarCollapsed ? "md:justify-center" : ""}`}>
             {user.photoURL ? (
               <img src={user.photoURL} alt={user.displayName || ""} className="w-10 h-10 rounded-xl border border-white/10 shrink-0 object-cover shadow-lg" referrerPolicy="no-referrer" />
             ) : (
@@ -1205,20 +1203,18 @@ export default function App() {
                 {user.displayName?.charAt(0) || "U"}
               </div>
             )}
-            {!isSidebarCollapsed && (
-              <div className="flex-1 min-w-0">
-                <div className="flex items-center gap-2">
-                  <p className="text-sm font-bold text-white truncate">{user.displayName || "User"}</p>
-                  {isSuperAdmin && <span className="text-[8px] bg-white/20 text-white px-1 rounded uppercase font-bold tracking-tighter">Admin</span>}
-                </div>
-                <button 
-                  onClick={handleLogout}
-                  className="text-[10px] text-white/60 hover:text-destructive transition-colors flex items-center gap-1 mt-0.5"
-                >
-                  <LogOut className="w-2.5 h-2.5" /> Sign Out
-                </button>
+            <div className={`flex-1 min-w-0 ${isSidebarCollapsed ? "md:hidden" : ""}`}>
+              <div className="flex items-center gap-2">
+                <p className="text-sm font-bold text-white truncate">{user.displayName || "User"}</p>
+                {isSuperAdmin && <span className="text-[8px] bg-white/20 text-white px-1 rounded uppercase font-bold tracking-tighter">Admin</span>}
               </div>
-            )}
+              <button 
+                onClick={handleLogout}
+                className="text-[10px] text-white/60 hover:text-destructive transition-colors flex items-center gap-1 mt-0.5"
+              >
+                <LogOut className="w-2.5 h-2.5" /> Sign Out
+              </button>
+            </div>
           </div>
         </div>
       </aside>

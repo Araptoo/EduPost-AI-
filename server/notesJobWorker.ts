@@ -71,6 +71,7 @@ import {
   resolveSafeMediaPath,
   slugifyText,
 } from "./notesExtractor";
+import { loadSavedBlueprint } from "./kicdBlueprintEngine";
 import {
   ensureWpSeriesParentPage,
   resolveWpFlatTerms,
@@ -1322,6 +1323,11 @@ const NOTES_UNIT_RESPONSE_SCHEMA = {
   ],
 };
 
+function supportsThinkingLevel(model: string): boolean {
+  const m = String(model || "").toLowerCase();
+  return m.startsWith("gemini-4-") || m.startsWith("gemini-helium");
+}
+
 function sanitizeGeneratedHtml(rawHtml: string): string {
   return String(rawHtml || "")
     .trim()
@@ -1330,6 +1336,23 @@ function sanitizeGeneratedHtml(rawHtml: string): string {
     .replace(/<!DOCTYPE[^>]*>/gi, "")
     .replace(/<\/?(?:html|head|body)[^>]*>/gi, "")
     .replace(/<h1\b[^>]*>[\s\S]*?<\/h1>/gi, "")
+    .replace(
+      /(<h[23]\b[^>]*>)([\s\S]*?)(<\/h[23]>)/gi,
+      (_m, open: string, content: string, close: string) => {
+        const cleanedContent = content
+          .replace(/^[\s"“”']+/, "")
+          .replace(/\s+/g, " ");
+        return `${open}${cleanedContent}${close}`;
+      }
+    )
+    .replace(
+      /^[\s"“”']+(?=<h[23]\b[^>]*>\s*(?:Teacher Lesson Note|Dokezo la Mwalimu|Maelezo ya Mwalimu)\b)/i,
+      ""
+    )
+    .replace(
+      /^[\s"“”']+(?=(?:Teacher Lesson Note|Dokezo la Mwalimu|Maelezo ya Mwalimu)\b)/i,
+      ""
+    )
     .trim();
 }
 
@@ -1946,26 +1969,69 @@ async function generateSingleNotesUnit(params: {
   const canonicalHubHeading = `${hierarchy.grade || job.level} ${hierarchy.subject || job.subject} Notes (Term 1, 2 & 3 Complete Guide)`;
 
   const originalityMode: NotesOriginalityMode = job.originalityMode || "preserve";
+  const gradeName = hierarchy.grade || job.level;
+  const subjectName = hierarchy.subject || job.subject;
+  const savedBp = loadSavedBlueprint(gradeName, subjectName);
+  let compactBpText = "";
+  if (savedBp) {
+    let matchedSub: any = null;
+    for (const s of savedBp.strands) {
+      const found = s.subStrands.find(
+        (sub) => sub.code === unit.subStrandCode || sub.title.toLowerCase() === unit.title.toLowerCase()
+      );
+      if (found) {
+        matchedSub = found;
+        break;
+      }
+    }
+    if (!matchedSub && savedBp.strands[0]?.subStrands[0]) {
+      matchedSub = savedBp.strands[0].subStrands[0];
+    }
+    if (matchedSub) {
+      compactBpText = [
+        `KICD_CURRICULUM_COMPACT_BLUEPRINT (${savedBp.sourceType}, verified=${savedBp.verified}):`,
+        JSON.stringify({
+          strandCode: unit.strandCode,
+          strandTitle: unit.strandTitle,
+          subStrandCode: matchedSub.code,
+          subStrandTitle: matchedSub.title,
+          suggestedLessons: matchedSub.suggestedLessons,
+          specificLearningOutcomes: matchedSub.specificLearningOutcomes,
+          learningExperiences: matchedSub.learningExperiences,
+          keyInquiryQuestions: matchedSub.keyInquiryQuestions,
+          coreCompetencies: matchedSub.coreCompetencies,
+          values: matchedSub.values,
+          pcis: matchedSub.pcis,
+        }, null, 2),
+      ].join("\n");
+    }
+  }
+
   const kicdRef: KicdCurriculumReference | undefined = job.kicdReference || session.kicdReference;
-  const kicdBlock = kicdRef
-    ? [
-        "KICD_CURRICULUM_ALIGNMENT_REFERENCE:",
-        kicdRef.strand ? `- Official Strand: ${kicdRef.strand}` : "",
-        kicdRef.subStrand ? `- Official Sub-Strand: ${kicdRef.subStrand}` : "",
-        kicdRef.learningOutcomes?.length
-          ? `- Specific Learning Outcomes:\n${kicdRef.learningOutcomes.map((o) => `  * ${o}`).join("\n")}`
-          : "",
-        kicdRef.keyInquiryQuestions?.length
-          ? `- Key Inquiry Questions:\n${kicdRef.keyInquiryQuestions.map((q) => `  * ${q}`).join("\n")}`
-          : "",
-        kicdRef.learningExperiences?.length
-          ? `- Suggested Learning Experiences:\n${kicdRef.learningExperiences.map((e) => `  * ${e}`).join("\n")}`
-          : "",
-        `- Official Portal: ${kicdRef.portalUrl}`,
-      ]
-        .filter(Boolean)
-        .join("\n")
-    : "";
+  const kicdBlock = [
+    kicdRef
+      ? [
+          "KICD_CURRICULUM_ALIGNMENT_REFERENCE:",
+          kicdRef.strand ? `- Official Strand: ${kicdRef.strand}` : "",
+          kicdRef.subStrand ? `- Official Sub-Strand: ${kicdRef.subStrand}` : "",
+          kicdRef.learningOutcomes?.length
+            ? `- Specific Learning Outcomes:\n${kicdRef.learningOutcomes.map((o) => `  * ${o}`).join("\n")}`
+            : "",
+          kicdRef.keyInquiryQuestions?.length
+            ? `- Key Inquiry Questions:\n${kicdRef.keyInquiryQuestions.map((q) => `  * ${q}`).join("\n")}`
+            : "",
+          kicdRef.learningExperiences?.length
+            ? `- Suggested Learning Experiences:\n${kicdRef.learningExperiences.map((e) => `  * ${e}`).join("\n")}`
+            : "",
+          `- Official Portal: ${kicdRef.portalUrl}`,
+        ]
+          .filter(Boolean)
+          .join("\n")
+      : "",
+    compactBpText,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
 
   const levelGuidance = getLevelRoutingGuidance(hierarchy.grade || job.level, hierarchy.subject || job.subject);
   const unitCurriculumHints = [
@@ -2039,7 +2105,7 @@ async function generateSingleNotesUnit(params: {
     maxOutputTokens: 32768,
   };
 
-  if (modelName.startsWith("gemini-4-")) {
+  if (supportsThinkingLevel(modelName)) {
     config.thinkingConfig = {
       thinkingLevel: selection.thinkingLevel === "MEDIUM" ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
     };
@@ -2181,9 +2247,8 @@ async function generateSingleNotesUnit(params: {
   }): Promise<string> => {
     let combined = params.partialHtml;
     let currentFinish = params.finishReason;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      if (!isHtmlTruncated(combined, currentFinish)) break;
-      const tailSnippet = combined.slice(-2200);
+    if (isHtmlTruncated(combined, currentFinish)) {
+      const tailSnippet = combined.slice(-1200);
       const contPrompt = [
         `Your previous output for "${params.sectionLabel}" stopped prematurely (finishReason=${currentFinish || "incomplete_sentence"}).`,
         `Continue seamlessly from the exact point where the text stopped until the ENTIRE section is cleanly finished with full terminal punctuation and closing HTML tags.`,
@@ -2191,22 +2256,21 @@ async function generateSingleNotesUnit(params: {
         `ALREADY_GENERATED_TAIL:`,
         tailSnippet,
         `RELEVANT_SOURCE_NOTES:`,
-        params.sourceTail.slice(-12000),
+        params.sourceTail.slice(-2500),
       ].join("\n");
       const contConfig: any = {
         systemInstruction: systemInstructionText,
         responseMimeType: "application/json",
         responseSchema: NOTES_SECTION_RESPONSE_SCHEMA,
-        maxOutputTokens: 32768,
+        maxOutputTokens: 12288,
       };
-      if (effectiveModel.startsWith("gemini-4-")) {
+      if (supportsThinkingLevel(effectiveModel)) {
         contConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
       }
       try {
         const contRes = await callGeminiWithFallback(contPrompt, contConfig);
         totalPromptTokens += contRes.usageMetadata?.promptTokenCount || 0;
         totalCandidatesTokens += contRes.usageMetadata?.candidatesTokenCount || 0;
-        currentFinish = contRes.candidates?.[0]?.finishReason;
         const contText = contRes.text || "";
         let contHtml = "";
         try {
@@ -2215,11 +2279,11 @@ async function generateSingleNotesUnit(params: {
         } catch {
           contHtml = sanitizeGeneratedHtml(extractPartialJsonStringField(contText, "section_html"));
         }
-        if (!contHtml) break;
-        combined = mergeHtmlContinuation(combined, contHtml);
+        if (contHtml) {
+          combined = mergeHtmlContinuation(combined, contHtml);
+        }
       } catch (contErr: any) {
-        console.warn(`[notesJobWorker] Continuation attempt ${attempt + 1} failed:`, contErr?.message || contErr);
-        break;
+        console.warn(`[notesJobWorker] Continuation attempt failed:`, contErr?.message || contErr);
       }
     }
     return combined;
@@ -2345,9 +2409,9 @@ async function generateSingleNotesUnit(params: {
             systemInstruction: systemInstructionText,
             responseMimeType: "application/json",
             responseSchema: NOTES_SECTION_RESPONSE_SCHEMA,
-            maxOutputTokens: sec.isParentOverview ? 2048 : 32768,
+            maxOutputTokens: sec.isParentOverview ? 2048 : 12288,
           };
-          if (effectiveModel.startsWith("gemini-4-")) {
+          if (supportsThinkingLevel(effectiveModel)) {
             secConfig.thinkingConfig = {
               thinkingLevel: ThinkingLevel.LOW,
             };
@@ -4966,9 +5030,9 @@ export async function retryFailedUnitSectionsApi(params: {
           systemInstruction: systemInstructionText,
           responseMimeType: "application/json",
           responseSchema: NOTES_SECTION_RESPONSE_SCHEMA,
-          maxOutputTokens: isParentOverview ? 2048 : 32768,
+          maxOutputTokens: isParentOverview ? 2048 : 12288,
         };
-        if (effectiveModel.startsWith("gemini-4-")) {
+        if (supportsThinkingLevel(effectiveModel)) {
           secConfig.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
         }
 

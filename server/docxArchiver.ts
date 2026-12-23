@@ -45,6 +45,49 @@ import { renderSvgToPngBuffer, runWithConcurrency } from "./originalDiagramEngin
 import { dedupeLeadGradeSubjectTitle } from "../src/lib/curriculumHierarchy";
 import { runAutomatedQaGate, verifyAndRepairFigurePlacementHtml } from "../src/lib/qaSanitizer";
 
+export type TextbookPathway = "STEM" | "BUSINESS" | "LANGUAGES" | "SOCIAL_SCIENCES" | "ARTS_SPORTS";
+
+export function getPathwayProfile(subject: string): {
+  pathway: TextbookPathway;
+  keyFeatureLabel: string;
+  evidenceLabel: string;
+} {
+  const sub = String(subject || "").toLowerCase();
+  if (/math|chem|phys|bio|science|computer|pre-tech|agriculture|home science|aviation|power|building|drawing/i.test(sub)) {
+    return {
+      pathway: "STEM",
+      keyFeatureLabel: "apparatus",
+      evidenceLabel: "experimental readings, calculated derivations, and laboratory procedures",
+    };
+  }
+  if (/business|accounting|economics|entrepreneurship|financial/i.test(sub)) {
+    return {
+      pathway: "BUSINESS",
+      keyFeatureLabel: "ledger tables",
+      evidenceLabel: "financial schedules, ledger entries, balance sheet calculations, and market analyses",
+    };
+  }
+  if (/english|kiswahili|french|german|arabic|chinese|sign language|literature|languages/i.test(sub)) {
+    return {
+      pathway: "LANGUAGES",
+      keyFeatureLabel: "linguistic structures",
+      evidenceLabel: "literary text analyses, grammatical exemplars, discourse structures, and communicative tasks",
+    };
+  }
+  if (/history|geography|cre|ire|hre|social|csl|citizenship/i.test(sub)) {
+    return {
+      pathway: "SOCIAL_SCIENCES",
+      keyFeatureLabel: "case studies",
+      evidenceLabel: "historical timelines, geographical mapping data, civic case studies, and ethical dilemmas",
+    };
+  }
+  return {
+    pathway: "ARTS_SPORTS",
+    keyFeatureLabel: "performance drills",
+    evidenceLabel: "artistic compositions, tactical choreography plans, physical drills, and portfolio records",
+  };
+}
+
 export interface DocxArchiverParams {
   unit: NotesGenerationUnitResult;
   hierarchy: NotesCurriculumHierarchy;
@@ -2279,21 +2322,34 @@ const ABBREVIATION_DICTIONARY: Record<string, string> = {
 };
 
 function extractAbbreviationsList(plainText: string, subject: string): { abbr: string; meaning: string }[] {
+  const profile = getPathwayProfile(subject);
   const found: { abbr: string; meaning: string }[] = [];
   const upperText = ` ${plainText} `;
+
+  const blockedForNonStem = new Set(["KEBS", "KRA", "CBK", "CMA", "NSE", "VAT", "PAYE", "SI", "ATP", "DNA", "RNA"]);
+  const blockedForNonBusinessAndSocial = new Set(["ATP", "DNA", "RNA", "IUPAC", "STP", "NTP"]);
+
   for (const [abbr, meaning] of Object.entries(ABBREVIATION_DICTIONARY)) {
+    if (profile.pathway !== "STEM" && blockedForNonStem.has(abbr)) continue;
+    if (
+      (profile.pathway === "LANGUAGES" || profile.pathway === "ARTS_SPORTS") &&
+      blockedForNonBusinessAndSocial.has(abbr)
+    ) {
+      continue;
+    }
     const rx = new RegExp(`\\b${abbr}\\b`);
     if (rx.test(upperText)) {
       found.push({ abbr, meaning });
     }
   }
+
   if (!found.some((f) => f.abbr === "KICD")) {
     found.unshift({ abbr: "KICD", meaning: ABBREVIATION_DICTIONARY.KICD });
   }
   if (!found.some((f) => f.abbr === "CBC")) {
     found.push({ abbr: "CBC", meaning: ABBREVIATION_DICTIONARY.CBC });
   }
-  if (/chem|phys|bio|science/i.test(subject) && !found.some((f) => f.abbr === "SI")) {
+  if (profile.pathway === "STEM" && !found.some((f) => f.abbr === "SI")) {
     found.push({ abbr: "SI", meaning: ABBREVIATION_DICTIONARY.SI });
   }
   return found.slice(0, 28);
@@ -2493,6 +2549,29 @@ function buildPreliminaryFrontMatter(params: {
     new Paragraph({ children: [new PageBreak()] })
   );
 
+  const profile = getPathwayProfile(subject);
+  const step2Text =
+    profile.pathway === "STEM"
+      ? "2. Progressive Worked Examples ([Easy] → [Moderate] → [Challenging]): Study each step-by-step calculation and laboratory procedure along with 'Key Points / Common Pitfalls' warnings."
+      : profile.pathway === "BUSINESS"
+      ? "2. Progressive Worked Examples ([Easy] → [Moderate] → [Challenging]): Study each step-by-step calculation, ledger posting, and financial schedule along with 'Key Points / Common Pitfalls' warnings."
+      : profile.pathway === "LANGUAGES"
+      ? "2. Progressive Worked Examples ([Easy] → [Moderate] → [Challenging]): Study each grammatical exemplar, discourse structure, and communicative task along with 'Key Points / Common Pitfalls' warnings."
+      : profile.pathway === "SOCIAL_SCIENCES"
+      ? "2. Progressive Worked Examples ([Easy] → [Moderate] → [Challenging]): Study each historical analysis, case study, and civic evaluation along with 'Key Points / Common Pitfalls' warnings."
+      : "2. Progressive Worked Examples ([Easy] → [Moderate] → [Challenging]): Study each compositional drill, tactical breakdown, and portfolio workflow along with 'Key Points / Common Pitfalls' warnings.";
+
+  const step3Text =
+    profile.pathway === "STEM"
+      ? "3. Visuals & Structured Tables: Examine every labeled apparatus figure alongside comparison tables and experimental data summaries."
+      : profile.pathway === "BUSINESS"
+      ? "3. Visuals & Structured Tables: Examine every financial schedule figure alongside ledger tables and balance sheet summaries."
+      : profile.pathway === "LANGUAGES"
+      ? "3. Visuals & Structured Tables: Examine every linguistic structure figure alongside discourse comparison tables and vocabulary matrices."
+      : profile.pathway === "SOCIAL_SCIENCES"
+      ? "3. Visuals & Structured Tables: Examine every geographical/historical figure alongside source comparison tables and timeline summaries."
+      : "3. Visuals & Structured Tables: Examine every performance drill figure alongside tactical comparison tables and training matrices.";
+
   // ---- Preliminary Page: Preface, Acknowledgements & How to Use This Book ----
   front.push(
     new Paragraph({
@@ -2526,8 +2605,8 @@ function buildPreliminaryFrontMatter(params: {
     }),
     ...[
       "1. Prior Knowledge & Sub-Strand Roadmaps: Begin each strand with the Introduction & Prior Knowledge link to connect foundational concepts before tackling detailed sub-sections.",
-      "2. Progressive Worked Examples ([Easy] → [Moderate] → [Challenging]): Study each step-by-step calculation, ledger posting, or procedure along with 'Key Points / Common Pitfalls' warnings.",
-      "3. Visuals & Structured Tables: Examine every labeled apparatus/curve figure alongside comparison tables and financial schedules.",
+      step2Text,
+      step3Text,
       "4. End-of-Strand & End-of-Book Revision Exams: Attempt all questions independently under timed exam conditions before turning the page to consult the separate Marking Scheme.",
     ].map(
       (tip) =>

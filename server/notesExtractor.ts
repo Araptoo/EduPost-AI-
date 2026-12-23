@@ -28,6 +28,7 @@ import {
   normalizeSubStrandTitle,
   slugifyCurriculumText,
 } from "../src/lib/curriculumHierarchy";
+import { resolveKicdCurriculumBlueprint } from "./kicdBlueprintEngine";
 
 const DATA_ROOT = path.resolve(process.cwd(), "data");
 const SESSIONS_DIR = path.resolve(DATA_ROOT, "notes-sessions");
@@ -2167,6 +2168,22 @@ export async function extractDocumentSession(params: {
   const isCdMode = hierarchy.resourceType === "Curriculum Design";
   let extraFluffStripped = 0;
 
+  // Resolve 3-tier KICD Curriculum Blueprint
+  let resolvedBp: any = null;
+  let alignmentSource = "None";
+  try {
+    const resBp = await resolveKicdCurriculumBlueprint({
+      grade: level,
+      subject,
+      pdfBuffer: fileBuffer,
+      fileName,
+    });
+    resolvedBp = resBp.blueprint;
+    alignmentSource = resBp.alignmentSource;
+  } catch (bpErr) {
+    console.warn("[NotesExtractor] Blueprint resolution warning:", bpErr);
+  }
+
   // Optional native multimodal fallback for scanned Curriculum Design PDFs yielding < 90 chars/page
   const avgCharsPerPage =
     extracted.pages.length > 0
@@ -2960,4 +2977,66 @@ export function updateSessionUnitsConfig(
   session.updatedAt = Date.now();
   saveStoredSession(session);
   return toPublicSession(session);
+}
+
+export interface StrandSequenceWarning {
+  unitId: string;
+  strandCode: string;
+  subStrandCode: string;
+  title: string;
+  message: string;
+}
+
+export function validateStrandSequence(
+  units: Array<{ id: string; strandCode: string; subStrandCode: string; title: string; isFrontMatter?: boolean }>
+): StrandSequenceWarning[] {
+  const warnings: StrandSequenceWarning[] = [];
+  if (!Array.isArray(units) || units.length === 0) return warnings;
+
+  const substantive = units.filter((u) => !u.isFrontMatter);
+  const strandNums: number[] = [];
+
+  for (const u of substantive) {
+    const codeStr = String(u.strandCode || u.subStrandCode || "").trim();
+    const match = codeStr.match(/^(\d+)(?:\.\d+)*$/);
+    if (match) {
+      const sNum = parseInt(match[1], 10);
+      if (Number.isFinite(sNum)) {
+        strandNums.push(sNum);
+      }
+    }
+  }
+
+  if (strandNums.length === 0) return warnings;
+
+  // Check for out of order or gaps
+  let expectedNext = strandNums[0];
+  for (let i = 0; i < substantive.length; i++) {
+    const u = substantive[i];
+    const codeStr = String(u.strandCode || u.subStrandCode || "").trim();
+    const match = codeStr.match(/^(\d+)(?:\.\d+)*$/);
+    if (!match) continue;
+    const sNum = parseInt(match[1], 10);
+
+    if (sNum < expectedNext) {
+      warnings.push({
+        unitId: u.id,
+        strandCode: u.strandCode,
+        subStrandCode: u.subStrandCode,
+        title: u.title,
+        message: `Strand sequence regression detected: Strand ${sNum}.0 appears after Strand ${expectedNext}.0.`,
+      });
+    } else if (sNum > expectedNext + 1) {
+      warnings.push({
+        unitId: u.id,
+        strandCode: u.strandCode,
+        subStrandCode: u.subStrandCode,
+        title: u.title,
+        message: `Strand sequence gap detected: Jump from Strand ${expectedNext}.0 to Strand ${sNum}.0 (missing intermediate strand).`,
+      });
+    }
+    expectedNext = Math.max(expectedNext, sNum);
+  }
+
+  return warnings;
 }
