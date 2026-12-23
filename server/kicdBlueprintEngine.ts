@@ -159,7 +159,14 @@ export async function fetchVerifiedKicdOnlineBlueprint(params: {
     }
 
     const searchChunks = res.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-    const kicdSourceUrl = searchChunks.find((c: any) => c.web?.uri?.includes("kicd.ac.ke"))?.web?.uri || "https://kicd.ac.ke/";
+    const kicdChunk = searchChunks.find((c: any) => {
+      const uri = String(c?.web?.uri || "").toLowerCase();
+      return uri.includes("kicd.ac.ke");
+    });
+    if (!kicdChunk || !kicdChunk.web?.uri) {
+      return null;
+    }
+    const kicdSourceUrl = kicdChunk.web.uri;
 
     const blueprint: KicdCurriculumBlueprint = {
       id: `kicd_bp_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
@@ -249,7 +256,10 @@ export async function extractBlueprintFromScannedPdfVision(params: {
   customPaidApiKey?: string;
 }): Promise<KicdCurriculumBlueprint | null> {
   const apiKey = (params.apiKey || process.env.GEMINI_API_KEY || process.env.API_KEY || "").trim();
-  if (!apiKey || params.pdfBuffer.length > 25 * 1024 * 1024) return null;
+  if (!apiKey) return null;
+  if (params.pdfBuffer.length > 20 * 1024 * 1024) {
+    throw new Error("PDF file size exceeds 20 MB limit.");
+  }
 
   try {
     const { GoogleGenAI } = await import("@google/genai");

@@ -40,6 +40,9 @@ export interface StoredLessonUnit extends NotesLessonUnit {
 
 export interface StoredNotesSession extends Omit<NotesExtractionSession, "units"> {
   units: StoredLessonUnit[];
+  alignmentSource?: string;
+  strandSequenceWarnings?: any[];
+  resolvedBlueprint?: any;
 }
 
 function ensureDirs(): void {
@@ -2175,7 +2178,7 @@ export async function extractDocumentSession(params: {
     const resBp = await resolveKicdCurriculumBlueprint({
       grade: level,
       subject,
-      pdfBuffer: fileBuffer,
+      pdfBuffer: isCdMode ? fileBuffer : undefined,
       fileName,
     });
     resolvedBp = resBp.blueprint;
@@ -2183,6 +2186,7 @@ export async function extractDocumentSession(params: {
   } catch (bpErr) {
     console.warn("[NotesExtractor] Blueprint resolution warning:", bpErr);
   }
+  console.log(`[NotesExtractor] Alignment source: ${alignmentSource}, resolvedBp:`, resolvedBp ? resolvedBp.id : "none");
 
   // Optional native multimodal fallback for scanned Curriculum Design PDFs yielding < 90 chars/page
   const avgCharsPerPage =
@@ -2298,7 +2302,13 @@ export async function extractDocumentSession(params: {
   });
   const bookTargetWordCount = units.reduce((sum, u) => sum + (u.targetWordCount || 0), 0);
 
+  const strandWarnings = validateStrandSequence(units);
+  if (strandWarnings.length > 0) {
+    console.warn(`[NotesExtractor] Strand sequence warnings for ${level} ${subject}:`, strandWarnings);
+  }
+
   const now = Date.now();
+
   const session: StoredNotesSession = {
     id: sessionId,
     userId,
@@ -2321,6 +2331,9 @@ export async function extractDocumentSession(params: {
     media: extracted.media,
     createdAt: now,
     updatedAt: now,
+    alignmentSource,
+    strandSequenceWarnings: strandWarnings,
+    resolvedBlueprint: resolvedBp,
   };
 
   saveStoredSession(session);

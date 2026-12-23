@@ -2326,17 +2326,14 @@ function extractAbbreviationsList(plainText: string, subject: string): { abbr: s
   const found: { abbr: string; meaning: string }[] = [];
   const upperText = ` ${plainText} `;
 
-  const blockedForNonStem = new Set(["KEBS", "KRA", "CBK", "CMA", "NSE", "VAT", "PAYE", "SI", "ATP", "DNA", "RNA"]);
-  const blockedForNonBusinessAndSocial = new Set(["ATP", "DNA", "RNA", "IUPAC", "STP", "NTP"]);
+  const scienceAcronyms = new Set(["SI", "ATP", "DNA", "RNA", "IUPAC", "STP", "NTP"]);
+  const businessAcronyms = new Set(["CBK", "CMA", "NSE", "VAT", "PAYE"]);
+  const kebsKra = new Set(["KEBS", "KRA"]);
 
   for (const [abbr, meaning] of Object.entries(ABBREVIATION_DICTIONARY)) {
-    if (profile.pathway !== "STEM" && blockedForNonStem.has(abbr)) continue;
-    if (
-      (profile.pathway === "LANGUAGES" || profile.pathway === "ARTS_SPORTS") &&
-      blockedForNonBusinessAndSocial.has(abbr)
-    ) {
-      continue;
-    }
+    if (scienceAcronyms.has(abbr) && profile.pathway !== "STEM") continue;
+    if (businessAcronyms.has(abbr) && profile.pathway !== "BUSINESS") continue;
+    if (kebsKra.has(abbr) && profile.pathway !== "BUSINESS" && profile.pathway !== "STEM") continue;
     const rx = new RegExp(`\\b${abbr}\\b`);
     if (rx.test(upperText)) {
       found.push({ abbr, meaning });

@@ -1984,9 +1984,6 @@ async function generateSingleNotesUnit(params: {
         break;
       }
     }
-    if (!matchedSub && savedBp.strands[0]?.subStrands[0]) {
-      matchedSub = savedBp.strands[0].subStrands[0];
-    }
     if (matchedSub) {
       compactBpText = [
         `KICD_CURRICULUM_COMPACT_BLUEPRINT (${savedBp.sourceType}, verified=${savedBp.verified}):`,

@@ -275,7 +275,7 @@ export default function NotesToPosts({
   const [kicdSubject, setKicdSubject] = useState("Chemistry");
   const [kicdUrl, setKicdUrl] = useState("https://kicd.ac.ke/cbc-materials/curriculum-designs/senior-school-designs/");
   const [kicdReference, setKicdReference] = useState<KicdCurriculumReference | null>(null);
-  const [alignmentSource, setAlignmentSource] = useState<string>("KICD Online Verified");
+  const [alignmentSource, setAlignmentSource] = useState<string>("None");
   const [isUploadingBlueprint, setIsUploadingBlueprint] = useState(false);
   const [isLookingUpKicd, setIsLookingUpKicd] = useState(false);
 
