@@ -3101,6 +3101,15 @@ export function applyBlueprintSubStrandParity(params: {
   const existingCodes = new Set<string>();
   const existingTitleNorms = new Set<string>();
 
+  const STOP_WORDS = new Set([
+    "the", "a", "an", "of", "in", "on", "to", "for", "and", "or", "by", "with", "at", "from", "into",
+  ]);
+  const stripOverviewPrefix = (t: string) =>
+    String(t || "")
+      .replace(/^\d+(?:\.\d+)*\s*/, "")
+      .replace(/^(?:overview|introduction|summary|notes)\s+(?:of|to|on|about)\s+(?:the\s+)?/i, "")
+      .trim();
+
   const normTitle = (t: string) =>
     String(t || "")
       .toLowerCase()
@@ -3108,50 +3117,168 @@ export function applyBlueprintSubStrandParity(params: {
       .replace(/[^a-z0-9]+/g, " ")
       .trim();
 
-  // First pass: repair vague generic titles (e.g. "Overview of Capacitors") using blueprint exact code & title
-  const bpByCode = new Map<string, { strandNumber: number; strandTitle: string; sub: any }>();
+  const tokenizeCore = (t: string): string[] =>
+    normTitle(stripOverviewPrefix(t))
+      .split(" ")
+      .filter((w) => w.length >= 2 && !STOP_WORDS.has(w));
+
+  const titleSimilarityScore = (unitTitle: string, bpTitle: string): number => {
+    const uCore = normTitle(stripOverviewPrefix(unitTitle));
+    const bCore = normTitle(stripOverviewPrefix(bpTitle));
+    if (!uCore || !bCore) return 0;
+    if (uCore === bCore) return 1;
+    if (uCore.length >= 6 && bCore.length >= 6 && (uCore.includes(bCore) || bCore.includes(uCore))) {
+      const shorter = Math.min(uCore.length, bCore.length);
+      const longer = Math.max(uCore.length, bCore.length);
+      return Math.max(0.75, shorter / longer);
+    }
+    const uToks = new Set(tokenizeCore(unitTitle));
+    const bToks = new Set(tokenizeCore(bpTitle));
+    if (uToks.size === 0 || bToks.size === 0) return 0;
+    let shared = 0;
+    for (const tok of uToks) {
+      if (bToks.has(tok)) shared++;
+    }
+    if (shared === 0) return 0;
+    const containment = shared / Math.min(uToks.size, bToks.size);
+    const jaccard = shared / (uToks.size + bToks.size - shared);
+    if (shared >= 2 && containment >= 0.75) return Math.max(jaccard, containment * 0.9);
+    return jaccard;
+  };
+
+  // First pass: index blueprint entries and repair exact-code or title-matched generic/unnumbered titles
+  interface BpEntry {
+    code: string;
+    strandNumber: number;
+    strandTitle: string;
+    sub: any;
+  }
+  const bpEntries: BpEntry[] = [];
+  const bpByCode = new Map<string, BpEntry>();
   for (const strand of params.blueprint.strands) {
     for (const sub of strand.subStrands || []) {
       const code = String(sub.code || "").trim();
       if (code) {
-        bpByCode.set(code, { strandNumber: strand.strandNumber, strandTitle: strand.strandTitle, sub });
+        const entry: BpEntry = {
+          code,
+          strandNumber: strand.strandNumber,
+          strandTitle: strand.strandTitle,
+          sub,
+        };
+        bpEntries.push(entry);
+        bpByCode.set(code, entry);
       }
+    }
+  }
+
+  const matchedBpCodes = new Set<string>();
+  const unitExactMatch = new Map<number, BpEntry>();
+  for (let i = 0; i < nextUnits.length; i++) {
+    const u = nextUnits[i];
+    if (u.isFrontMatter) continue;
+    const code = String(u.subStrandCode || "").trim();
+    const matchBp = code ? bpByCode.get(code) : undefined;
+    if (matchBp) {
+      unitExactMatch.set(i, matchBp);
+      matchedBpCodes.add(matchBp.code);
     }
   }
 
   for (let i = 0; i < nextUnits.length; i++) {
     const u = nextUnits[i];
     if (u.isFrontMatter) continue;
-    const code = String(u.subStrandCode || "").trim();
-    if (code) {
-      existingCodes.add(code);
-      // Also record parent X.Y when child X.Y.Z is present
-      const parentMatch = code.match(/^(\d+\.\d+)\.\d+/);
+    const currentCode = String(u.subStrandCode || "").trim();
+    let matchBp = unitExactMatch.get(i);
+    let matchedBySimilarity = false;
+
+    if (!matchBp) {
+      // Try normalized title similarity against unmatched blueprint sub-strands
+      // (catches unnumbered "Overview of Islamic Finance", "Overview of the Abbasid Dynasty", etc.)
+      let bestEntry: BpEntry | undefined;
+      let bestScore = 0;
+      for (const entry of bpEntries) {
+        if (matchedBpCodes.has(entry.code)) continue;
+        const score = titleSimilarityScore(u.title, String(entry.sub?.title || ""));
+        if (score > bestScore) {
+          bestScore = score;
+          bestEntry = entry;
+        }
+      }
+      if (bestEntry && bestScore >= 0.65) {
+        matchBp = bestEntry;
+        matchedBpCodes.add(bestEntry.code);
+        matchedBySimilarity = true;
+      }
+    }
+
+    if (matchBp && matchBp.sub?.title) {
+      const bpCode = matchBp.code;
+      const bpCanonical = normalizeCanonicalStrand(`${matchBp.strandNumber}.0`, matchBp.strandTitle);
+      const isOverviewTitle = /^overview\s+of\b/i.test(String(u.title || "").trim());
+      const shouldRename = isOverviewTitle || matchedBySimilarity;
+      const exactTitle = shouldRename
+        ? normalizeSubStrandTitle(bpCode, String(matchBp.sub.title).trim())
+        : u.title;
+      const slos =
+        Array.isArray(u.slos) && u.slos.length > 0
+          ? u.slos
+          : Array.isArray(matchBp.sub.specificLearningOutcomes)
+          ? matchBp.sub.specificLearningOutcomes
+          : [];
+      const scopeHints =
+        Array.isArray(u.scopeHints) && u.scopeHints.length > 0
+          ? u.scopeHints
+          : [
+              ...(Array.isArray(matchBp.sub.learningExperiences) ? matchBp.sub.learningExperiences : []),
+              ...(Array.isArray(matchBp.sub.lessonTopics) ? matchBp.sub.lessonTopics : []),
+            ];
+      const kiqs =
+        Array.isArray(u.kiqs) && u.kiqs.length > 0
+          ? u.kiqs
+          : Array.isArray(matchBp.sub.keyInquiryQuestions)
+          ? matchBp.sub.keyInquiryQuestions
+          : [];
+
+      if (shouldRename || currentCode !== bpCode) {
+        nextUnits[i] = {
+          ...u,
+          strandCode: bpCanonical.strandCode,
+          strandTitle: bpCanonical.strandTitle,
+          canonicalStrandTitle: bpCanonical.canonicalLabel,
+          subStrandCode: bpCode,
+          title: exactTitle,
+          slug: buildCurriculumUnitSlug({
+            grade: params.level,
+            subject: params.subject,
+            subStrandCode: bpCode,
+            title: exactTitle,
+          }),
+          menuOrder: computeSequentialMenuOrder(bpCode, i, false),
+          slos,
+          scopeHints,
+          kiqs,
+        };
+        warnings.push({
+          unitId: u.id,
+          strandCode: bpCanonical.strandCode,
+          subStrandCode: bpCode,
+          title: exactTitle,
+          message: `Matched "${u.title}" (${matchedBySimilarity ? "title similarity" : "code"}) to official KICD blueprint "${bpCode} ${exactTitle}".`,
+        });
+      }
+
+      existingCodes.add(bpCode);
+      const bpParentMatch = bpCode.match(/^(\d+\.\d+)\.\d+/);
+      if (bpParentMatch) existingCodes.add(bpParentMatch[1]);
+      existingTitleNorms.add(normTitle(exactTitle));
+      existingTitleNorms.add(normTitle(String(matchBp.sub.title)));
+    } else if (currentCode) {
+      existingCodes.add(currentCode);
+      const parentMatch = currentCode.match(/^(\d+\.\d+)\.\d+/);
       if (parentMatch) existingCodes.add(parentMatch[1]);
     }
-    existingTitleNorms.add(normTitle(u.title));
-
-    const matchBp = bpByCode.get(code);
-    if (matchBp && /^overview\s+of\b/i.test(String(u.title || "").trim()) && matchBp.sub?.title) {
-      const exactTitle = normalizeSubStrandTitle(code, String(matchBp.sub.title).trim());
-      nextUnits[i] = {
-        ...u,
-        title: exactTitle,
-        slug: buildCurriculumUnitSlug({
-          grade: params.level,
-          subject: params.subject,
-          subStrandCode: code,
-          title: exactTitle,
-        }),
-      };
-      warnings.push({
-        unitId: u.id,
-        strandCode: u.strandCode,
-        subStrandCode: code,
-        title: exactTitle,
-        message: `Replaced generic title "${u.title}" with official KICD blueprint title "${code} ${exactTitle}".`,
-      });
-    }
+    existingTitleNorms.add(normTitle(nextUnits[i].title));
+    existingTitleNorms.add(normTitle(stripOverviewPrefix(u.title)));
   }
 
   // Second pass: detect and auto-insert missing blueprint sub-strands
@@ -3162,20 +3289,24 @@ export function applyBlueprintSubStrandParity(params: {
       const code = String(sub.code || "").trim();
       const rawBpTitle = String(sub.title || "").trim();
       if (!code || !rawBpTitle) continue;
-      if (existingCodes.has(code) || existingTitleNorms.has(normTitle(rawBpTitle))) continue;
+      if (matchedBpCodes.has(code) || existingCodes.has(code) || existingTitleNorms.has(normTitle(rawBpTitle))) {
+        continue;
+      }
 
       const cleanTitle = normalizeSubStrandTitle(code, rawBpTitle);
       const slos = Array.isArray(sub.specificLearningOutcomes) ? sub.specificLearningOutcomes : [];
-      const scopeHints = [
-        ...(Array.isArray(sub.learningExperiences) ? sub.learningExperiences : []),
-        ...(Array.isArray(sub.lessonTopics) ? sub.lessonTopics : []),
-      ];
+      const learningExperiences = Array.isArray(sub.learningExperiences) ? sub.learningExperiences : [];
+      const lessonTopics = Array.isArray(sub.lessonTopics) ? sub.lessonTopics : [];
+      const scopeHints = [...learningExperiences, ...lessonTopics];
       const kiqs = Array.isArray(sub.keyInquiryQuestions) ? sub.keyInquiryQuestions : [];
       const bodyLines = [
         `STRAND ${canonical.strandCode}: ${canonical.strandTitle}`,
         `SUB-STRAND ${code}: ${cleanTitle}`,
         slos.length ? `Specific Learning Outcomes:\n${slos.map((s) => `- ${s}`).join("\n")}` : "",
-        scopeHints.length ? `Core Scope & Experiences:\n${scopeHints.map((s) => `- ${s}`).join("\n")}` : "",
+        lessonTopics.length ? `Lesson Topics:\n${lessonTopics.map((s) => `- ${s}`).join("\n")}` : "",
+        learningExperiences.length
+          ? `Core Scope & Experiences:\n${learningExperiences.map((s) => `- ${s}`).join("\n")}`
+          : "",
         kiqs.length ? `Key Inquiry Questions:\n${kiqs.map((s) => `- ${s}`).join("\n")}` : "",
         Array.isArray(sub.keyTerms) && sub.keyTerms.length ? `Key Terms: ${sub.keyTerms.join(", ")}` : "",
       ]
@@ -3214,6 +3345,7 @@ export function applyBlueprintSubStrandParity(params: {
         visualTier: inferVisualTierForUnit(cleanTitle, bodyLines),
       });
       insertedCount++;
+      matchedBpCodes.add(code);
       existingCodes.add(code);
       existingTitleNorms.add(normTitle(rawBpTitle));
 

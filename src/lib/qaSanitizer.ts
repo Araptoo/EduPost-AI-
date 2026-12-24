@@ -242,6 +242,10 @@ export function normalizeKenyanBritishSpelling(input: string): { text: string; f
     [/\bleukemia\b/gi, "leukaemia"],
     [/\btumors\b/gi, "tumours"],
     [/\btumor\b/gi, "tumour"],
+    [/\bmaneuvering\b/gi, "manoeuvring"],
+    [/\bmaneuvered\b/gi, "manoeuvred"],
+    [/\bmaneuvers\b/gi, "manoeuvres"],
+    [/\bmaneuver\b/gi, "manoeuvre"],
   ];
 
   for (const [rx, template] of pairs) {

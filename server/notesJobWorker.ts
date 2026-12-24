@@ -300,6 +300,32 @@ function countWords(html: string): number {
   return plain ? plain.split(" ").length : 0;
 }
 
+function parseMinTargetWords(rangeStr: string): number {
+  const m = String(rangeStr || "").replace(/,/g, "").match(/(\d+)/);
+  return m ? Number(m[1]) : 0;
+}
+
+function detectConsolidationSections(html: string): {
+  hasSummary: boolean;
+  hasGlossary: boolean;
+  hasMixedExam: boolean;
+  hasChecklist: boolean;
+  missingCount: number;
+} {
+  const s = String(html || "");
+  const hasSummary = /<h2\b[^>]*>[^<]*(?:End-of-Strand\s+Summary|Strand\s+Summary|Chapter\s+Summary)/i.test(s);
+  const hasGlossary = /<h2\b[^>]*>[^<]*(?:Glossary|Key\s+Terms)/i.test(s);
+  const hasMixedExam = /<h2\b[^>]*>[^<]*(?:Mixed\s+(?:Exam|Practice)|Competency-Based\s+Assessment|End-of-Strand\s+Assessment)/i.test(s);
+  const hasChecklist = /<h2\b[^>]*>[^<]*(?:Independent\s+Self-Assessment\s+Checklist|Revision\s+Checklist|Self-Assessment\s+Checklist)/i.test(s);
+  return {
+    hasSummary,
+    hasGlossary,
+    hasMixedExam,
+    hasChecklist,
+    missingCount: [!hasSummary, !hasGlossary, !hasMixedExam, !hasChecklist].filter(Boolean).length,
+  };
+}
+
 function safeParseJson(rawText: string): any {
   const cleaned = rawText
     .trim()
@@ -2159,6 +2185,7 @@ async function generateSingleNotesUnit(params: {
   session: StoredNotesSession;
   unit: StoredLessonUnit;
   activeUnits: StoredLessonUnit[];
+  completedConsolidationStrands?: Set<string>;
   onProgress?: (update: {
     currentStage: "generating" | "diagrams_docx";
     currentStageLabel: string;
@@ -2169,7 +2196,7 @@ async function generateSingleNotesUnit(params: {
     candidatesTokens?: number;
   }) => void;
 }): Promise<{ unitResult: NotesGenerationUnitResult; billedCostUsd: number }> {
-  const { job, session, unit, activeUnits, onProgress } = params;
+  const { job, session, unit, activeUnits, completedConsolidationStrands, onProgress } = params;
 
   const customPaidApiKey =
     job.customGeminiApiKey ||
@@ -2603,6 +2630,8 @@ async function generateSingleNotesUnit(params: {
     ? []
     : extractNumberedSections(unit.rawText, unit.subStrandCode, unit.title);
   const useSectionBySection = !isOverviewHub && numberedSections.length >= 3;
+  let unitHardAbort = false;
+  let didLeafExpansion = false;
 
   const continueIncompleteSectionHtml = async (params: {
     partialHtml: string;
@@ -3009,6 +3038,9 @@ async function generateSingleNotesUnit(params: {
       }
     }
 
+    if (hardAbortMessage) {
+      unitHardAbort = true;
+    }
     if (succeededSectionsCount === 0 && hardAbortMessage) {
       throw new Error(hardAbortMessage);
     }
@@ -3111,7 +3143,9 @@ async function generateSingleNotesUnit(params: {
           minExpectedWords,
           Math.round(unit.sourceWordCount * 0.75)
         )} words with Known → Unknown, Simplest → Complex. ${buildWorkedExamplesPolicyText(activeGenSettings.workedExamplesMode)}`,
+        `HEADING DEPTH CAP: Keep headings strictly to <h2> (sub-strand X.Y) and <h3> (micro-lesson X.Y.Z). Do NOT create <h4> or X.Y.Z.1 sub-sub-headings.`,
       ].join("\n");
+      didLeafExpansion = true;
       try {
         const retryResponse = await callGeminiWithFallback(expansionPrompt, config);
         totalPromptTokens += retryResponse.usageMetadata?.promptTokenCount || 0;
@@ -3144,69 +3178,149 @@ async function generateSingleNotesUnit(params: {
     }
   }
 
-  // Always guarantee End-of-Strand Summary, Revision Checklist, Glossary/Key Terms, and Mixed Exam Questions
-  if (!isOverviewHub && unit.sourceWordCount >= 350) {
-    const hasSummary = /<h2\b[^>]*>[^<]*(?:End-of-Strand\s+Summary|Strand\s+Summary|Chapter\s+Summary)/i.test(rawHtml);
-    const hasChecklist = /<h2\b[^>]*>[^<]*Revision\s+Checklist/i.test(rawHtml);
-    const hasGlossary = /<h2\b[^>]*>[^<]*(?:Glossary|Key\s+Terms)/i.test(rawHtml);
-    const hasMixedExam = /<h2\b[^>]*>[^<]*(?:Mixed\s+Exam|Competency-Based\s+Assessment|End-of-Strand\s+Assessment)/i.test(rawHtml);
-    const missingCapstone = [!hasSummary, !hasChecklist, !hasGlossary, !hasMixedExam].filter(Boolean).length;
-    if (missingCapstone >= 1) {
-      const activePathway = getPathwayProfile(hierarchy.subject || job.subject).pathway;
-      const bankLabel = getPathwayConsolidationBankLabel(activePathway);
-      const capstonePrompt = [
-        `Generate the closing End-of-Strand Consolidation revision sections for ${hierarchy.grade || job.level} ${hierarchy.subject || job.subject} (${canonicalStrand.canonicalLabel} — ${stripDuplicateNumberingPrefix(unit.title)}).`,
-        `Include ONLY the missing sections requested below with crisp headings, Kenyan/British spelling, semantic <sub>/<sup> units, and complete marking points:`,
-        !hasSummary
-          ? `- <h2>End-of-Strand Summary</h2> (concise Summary Table of core concepts + ${bankLabel})`
-          : "",
-        !hasGlossary
-          ? `- <h2>Glossary of Key Terms</h2> (10–20 essential terms with crisp textbook definitions in a table or list)`
-          : "",
-        !hasMixedExam
-          ? `- <h2>Mixed Practice Questions${activeGenSettings.includeAnswerKey === false ? "" : " &amp; Complete Answer Key"}</h2> — ${buildAssessmentPolicyText(
-              activeGenSettings.assessmentTasksMode,
-              activeGenSettings.assessmentTasksCount,
-              activeGenSettings.includeAnswerKey !== false
-            )}`
-          : "",
-        !hasChecklist
-          ? `- <h2>Independent Self-Assessment Checklist</h2> ("I can..." self-evaluation checklist covering all sub-sections)`
-          : "",
-        `Do NOT repeat questions from earlier Self-Check sections. Output clean HTML inside {"section_html": "..."}.`,
-        `TOPICS COVERED:`,
-        rawHtml.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 3000),
-      ]
-        .filter(Boolean)
-        .join("\n");
+  // Enforce level-band minimum word budget (e.g., Senior School < 1,800 words = 60% of 3,000 minimum)
+  // via at most 1 focused expansion call while keeping existing content intact & obeying HEADING DEPTH CAP.
+  const unitLevelBand = getLevelBandProfile(hierarchy.grade || job.level);
+  const unitBandMinWords = parseMinTargetWords(unitLevelBand.targetSubStrandWords);
+  const unitSixtyPctFloor = Math.round(unitBandMinWords * 0.6);
+  if (!isOverviewHub && !unit.isFrontMatter && !unitHardAbort && !didLeafExpansion && unitSixtyPctFloor > 0) {
+    const currentLeafWords = countWords(rawHtml);
+    if (currentLeafWords < unitSixtyPctFloor) {
+      didLeafExpansion = true;
+      const expandLeafPrompt = [
+        `FOCUSED WORD-BUDGET EXPANSION for ${hierarchy.grade || job.level} ${hierarchy.subject || job.subject} — ${canonicalStrand.canonicalLabel} (${stripDuplicateNumberingPrefix(unit.title)}).`,
+        `Current draft has ${currentLeafWords} plain-text words, which is below the 60% minimum floor (${unitSixtyPctFloor} words) for ${unitLevelBand.label} (target ${unitLevelBand.targetSubStrandWords} words).`,
+        `INSTRUCTIONS:`,
+        `1. Keep ALL existing accurate content intact; expand thin <h3> micro-lessons with fuller explanations, authentic Kenyan context examples, structured comparison tables, Worked Examples / practical drills, and pathway-appropriate callout boxes.`,
+        `2. ${getPathwayCalloutGuidance(getPathwayProfile(hierarchy.subject || job.subject).pathway)}`,
+        `3. HEADING DEPTH CAP: Keep headings strictly to <h2> (sub-strand X.Y) and <h3> (micro-lesson X.Y.Z). Do NOT create <h4> sections or numbered sub-sub-headings (X.Y.Z.1).`,
+        `4. Output clean HTML inside {"section_html": "..."}. Use Kenyan/British spellings and semantic <sub>/<sup> units.`,
+        `EXISTING_DRAFT:`,
+        rawHtml,
+        `SOURCE_NOTES:`,
+        sourceBody.slice(0, 18000),
+      ].join("\n");
       try {
-        const capConfig: any = {
+        const expLeafConfig: any = {
           systemInstruction: systemInstructionText,
           responseMimeType: "application/json",
           responseSchema: NOTES_SECTION_RESPONSE_SCHEMA,
-          maxOutputTokens: 16384,
+          maxOutputTokens: Math.max(12288, unitLevelBand.leafMaxOutputTokens),
         };
-        const capRes = await callGeminiWithFallback(capstonePrompt, capConfig);
-        totalPromptTokens += capRes.usageMetadata?.promptTokenCount || 0;
-        totalCandidatesTokens += capRes.usageMetadata?.candidatesTokenCount || 0;
-        let capHtml = "";
+        if (supportsThinkingLevel(effectiveModel)) {
+          expLeafConfig.thinkingConfig = {
+            thinkingLevel: ThinkingLevel.LOW,
+          };
+        }
+        const expLeafRes = await callGeminiWithFallback(expandLeafPrompt, expLeafConfig);
+        totalPromptTokens += expLeafRes.usageMetadata?.promptTokenCount || 0;
+        totalCandidatesTokens += expLeafRes.usageMetadata?.candidatesTokenCount || 0;
+        let expLeafHtml = "";
         try {
-          const capParsed = safeParseJson(capRes.text || "");
-          capHtml = sanitizeGeneratedHtml(capParsed?.section_html || "");
+          const expLeafParsed = safeParseJson(expLeafRes.text || "");
+          expLeafHtml = sanitizeGeneratedHtml(expLeafParsed?.section_html || "");
         } catch {
-          capHtml = sanitizeGeneratedHtml(extractPartialJsonStringField(capRes.text || "", "section_html"));
+          expLeafHtml = sanitizeGeneratedHtml(
+            extractPartialJsonStringField(expLeafRes.text || "", "section_html")
+          );
         }
-        if (capHtml) {
-          capHtml = await continueIncompleteSectionHtml({
-            partialHtml: capHtml,
-            sectionLabel: `${stripDuplicateNumberingPrefix(unit.title)} Closing Revision`,
+        if (expLeafHtml) {
+          expLeafHtml = await continueIncompleteSectionHtml({
+            partialHtml: expLeafHtml,
+            sectionLabel: `${stripDuplicateNumberingPrefix(unit.title)} (Word-Budget Expansion)`,
             sourceTail: sourceBody,
-            finishReason: capRes.candidates?.[0]?.finishReason,
+            finishReason: expLeafRes.candidates?.[0]?.finishReason,
           });
-          rawHtml = `${rawHtml}\n\n${capHtml}`.trim();
+          if (countWords(expLeafHtml) > currentLeafWords) {
+            rawHtml = expLeafHtml;
+          }
         }
-      } catch (capErr: any) {
-        console.warn("[notesJobWorker] Capstone closing sections warning:", capErr?.message || capErr);
+      } catch (leafExpErr: any) {
+        console.warn("[notesJobWorker] Word-budget expansion skipped:", leafExpErr?.message || leafExpErr);
+      }
+    }
+  }
+
+  // Guarantee End-of-Strand Consolidation on the final unit of EVERY unique strandCode
+  // (STEM, Business, Languages, Social Sciences/IRE/CRE, Arts/Sports) — skip duplicates if already complete.
+  if (!isOverviewHub && !unit.isFrontMatter && !unitHardAbort) {
+    const sameStrandUnits = activeUnits
+      .filter((u) => !u.isFrontMatter && u.subStrandCode !== "0.0")
+      .filter((u) => normalizeCanonicalStrand(u.strandCode, u.strandTitle).strandCode === canonicalStrand.strandCode)
+      .sort((a, b) => (a.menuOrder ?? a.index) - (b.menuOrder ?? b.index));
+    const isFinalUnitInStrand =
+      sameStrandUnits.length === 0 || sameStrandUnits[sameStrandUnits.length - 1].id === unit.id;
+
+    const alreadyCompletedStrand = completedConsolidationStrands?.has(canonicalStrand.strandCode) ?? false;
+    if (isFinalUnitInStrand && !alreadyCompletedStrand) {
+      const siblingStrandHtml = (job.results || [])
+        .filter((r) => r.unitId !== unit.id && r.status === "done" && r.contentHtml)
+        .filter((r) => normalizeCanonicalStrand(r.strandCode, r.strandTitle).strandCode === canonicalStrand.strandCode)
+        .map((r) => String(r.contentHtml || ""))
+        .join("\n");
+      const strandConsolidation = detectConsolidationSections(`${siblingStrandHtml}\n${rawHtml}`);
+      if (strandConsolidation.missingCount >= 1) {
+        const activePathway = getPathwayProfile(hierarchy.subject || job.subject).pathway;
+        const bankLabel = getPathwayConsolidationBankLabel(activePathway);
+        const capstonePrompt = [
+          `Generate the closing End-of-Strand Consolidation revision sections for ${hierarchy.grade || job.level} ${hierarchy.subject || job.subject} (${canonicalStrand.canonicalLabel} — ${stripDuplicateNumberingPrefix(unit.title)}).`,
+          `Target consolidation depth: ${unitLevelBand.targetConsolidationWords} words total for ${unitLevelBand.label}.`,
+          `Include ONLY the missing sections requested below with crisp headings, Kenyan/British spelling, semantic <sub>/<sup> units, and complete marking points:`,
+          !strandConsolidation.hasSummary
+            ? `- <h2>End-of-Strand Summary</h2> (concise Summary Table of core concepts + ${bankLabel})`
+            : "",
+          !strandConsolidation.hasGlossary
+            ? `- <h2>Glossary of Key Terms</h2> (10–20 essential terms with crisp textbook definitions in a table or list)`
+            : "",
+          !strandConsolidation.hasMixedExam
+            ? `- <h2>Mixed Practice Questions${activeGenSettings.includeAnswerKey === false ? "" : " &amp; Complete Answer Key"}</h2> — ${buildAssessmentPolicyText(
+                activeGenSettings.assessmentTasksMode,
+                activeGenSettings.assessmentTasksCount,
+                activeGenSettings.includeAnswerKey !== false
+              )}`
+            : "",
+          !strandConsolidation.hasChecklist
+            ? `- <h2>Independent Self-Assessment Checklist</h2> ("I can..." self-evaluation checklist covering all sub-sections)`
+            : "",
+          `Do NOT repeat questions from earlier Self-Check sections. Output clean HTML inside {"section_html": "..."}.`,
+          `TOPICS COVERED:`,
+          rawHtml.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").slice(0, 3500),
+        ]
+          .filter(Boolean)
+          .join("\n");
+        try {
+          const capConfig: any = {
+            systemInstruction: systemInstructionText,
+            responseMimeType: "application/json",
+            responseSchema: NOTES_SECTION_RESPONSE_SCHEMA,
+            maxOutputTokens: 16384,
+          };
+          const capRes = await callGeminiWithFallback(capstonePrompt, capConfig);
+          totalPromptTokens += capRes.usageMetadata?.promptTokenCount || 0;
+          totalCandidatesTokens += capRes.usageMetadata?.candidatesTokenCount || 0;
+          let capHtml = "";
+          try {
+            const capParsed = safeParseJson(capRes.text || "");
+            capHtml = sanitizeGeneratedHtml(capParsed?.section_html || "");
+          } catch {
+            capHtml = sanitizeGeneratedHtml(extractPartialJsonStringField(capRes.text || "", "section_html"));
+          }
+          if (capHtml) {
+            capHtml = await continueIncompleteSectionHtml({
+              partialHtml: capHtml,
+              sectionLabel: `${canonicalStrand.canonicalLabel} Closing Revision`,
+              sourceTail: sourceBody,
+              finishReason: capRes.candidates?.[0]?.finishReason,
+            });
+            rawHtml = `${rawHtml}\n\n${capHtml}`.trim();
+          }
+        } catch (capErr: any) {
+          console.warn("[notesJobWorker] Capstone closing sections warning:", capErr?.message || capErr);
+        }
+      }
+      const postCapstoneCheck = detectConsolidationSections(`${siblingStrandHtml}\n${rawHtml}`);
+      if (postCapstoneCheck.missingCount === 0) {
+        completedConsolidationStrands?.add(canonicalStrand.strandCode);
       }
     }
   }
@@ -3613,6 +3727,21 @@ async function processNotesJob(jobId: string): Promise<void> {
     }
 
     const activeUnits = session.units.filter((u) => u.selected);
+    const completedConsolidationStrands = new Set<string>();
+    // Seed strands that already completed all 4 consolidation sections on prior runs
+    const existingHtmlByStrand = new Map<string, string>();
+    for (const r of initialSnap.results) {
+      if (r.status === "done" && r.contentHtml) {
+        const sCode = normalizeCanonicalStrand(r.strandCode, r.strandTitle).strandCode;
+        existingHtmlByStrand.set(sCode, `${existingHtmlByStrand.get(sCode) || ""}\n${r.contentHtml}`);
+      }
+    }
+    for (const [sCode, combinedHtml] of existingHtmlByStrand.entries()) {
+      if (detectConsolidationSections(combinedHtml).missingCount === 0) {
+        completedConsolidationStrands.add(sCode);
+      }
+    }
+
     const pendingIndices = initialSnap.results
       .map((r, i) => ({ r, i }))
       .filter(({ r }) => r.status !== "done" && r.status !== "skipped")
@@ -3667,6 +3796,7 @@ async function processNotesJob(jobId: string): Promise<void> {
               session,
               unit,
               activeUnits,
+              completedConsolidationStrands,
               onProgress: (upd) => {
                 mutateNotesJobsStore(
                   (liveJobs) => {
@@ -3738,6 +3868,23 @@ async function processNotesJob(jobId: string): Promise<void> {
               ).length;
               j.progress = Math.round((settledCount / Math.max(1, j.results.length)) * 100);
               j.updatedAt = Date.now();
+              if (unitResult.status === "done" && unitResult.contentHtml) {
+                const uStrandCode = normalizeCanonicalStrand(
+                  unitResult.strandCode,
+                  unitResult.strandTitle
+                ).strandCode;
+                const combinedStrandHtml = j.results
+                  .filter((r) => r.status === "done" && r.contentHtml)
+                  .filter(
+                    (r) =>
+                      normalizeCanonicalStrand(r.strandCode, r.strandTitle).strandCode === uStrandCode
+                  )
+                  .map((r) => String(r.contentHtml || ""))
+                  .join("\n");
+                if (detectConsolidationSections(combinedStrandHtml).missingCount === 0) {
+                  completedConsolidationStrands.add(uStrandCode);
+                }
+              }
             });
           } catch (err: any) {
             await mutateNotesJobsStore((jobs) => {

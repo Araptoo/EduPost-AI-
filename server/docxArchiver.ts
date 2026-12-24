@@ -55,7 +55,23 @@ export function getPathwayProfile(subject: string): {
   copyrightItemsLabel: string;
 } {
   const sub = String(subject || "").toLowerCase();
-  if (/math|chem|phys|bio|science|computer|pre-tech|agriculture|home science|aviation|power|building|drawing/i.test(sub)) {
+  if (/physical\s*education|\bp\.?e\.?\b|sports?\s*(?:science|and\s*recreation)?|fine\s*arts?|visual\s*arts?|performing\s*arts?|music|drama|theatre|dance/i.test(sub)) {
+    return {
+      pathway: "ARTS_SPORTS",
+      keyFeatureLabel: "performance drills",
+      evidenceLabel: "artistic compositions, tactical choreography plans, physical drills, and portfolio records",
+      copyrightItemsLabel: "technique diagrams, score/layout guides, practical rubrics, revision questions, or marking schemes",
+    };
+  }
+  if (/history|geography|\bcre\b|\bire\b|\bhre\b|islamic\s*religious|christian\s*religious|hindu\s*religious|social\s*(?:studies|sciences?)|\bcsl\b|citizenship/i.test(sub)) {
+    return {
+      pathway: "SOCIAL_SCIENCES",
+      keyFeatureLabel: "case studies",
+      evidenceLabel: "historical timelines, geographical mapping data, civic case studies, and ethical dilemmas",
+      copyrightItemsLabel: "maps, timelines, data tables, source extracts, revision questions, or marking schemes",
+    };
+  }
+  if (/math|chem|\bphys(?:ics)?\b|bio|science|computer|pre-tech|agriculture|home science|aviation|power|building|technical\s*drawing/i.test(sub)) {
     return {
       pathway: "STEM",
       keyFeatureLabel: "apparatus",
@@ -1894,10 +1910,18 @@ export async function generateNotesDocxBuffer(params: DocxArchiverParams): Promi
       if (prepared) {
         strandFigureCounter++;
         const figLabel = `Figure ${activeStrandNum}.${strandFigureCounter}`;
+        const authoritativeNum = `${activeStrandNum}.${strandFigureCounter}`;
         const rawCaption = normalizeScientificText(
           decodeHtmlEntities(block.caption || matchedPlacement?.caption || block.alt || "Curriculum Diagram")
         )
           .replace(/^(?:Figure|Fig\.?)\s+\d+(?:\.\d+)*\s*[:\-–—.]?\s*/i, "")
+          .replace(
+            /\s*\(?\b(?:see\s+)?(?:Figure|Fig\.?)\s+(\d+(?:\.\d+)*)\s*\)?[:\-–—.]?/gi,
+            (full, refNum: string) => (refNum === authoritativeNum ? full : "")
+          )
+          .replace(/\(\s*\)/g, "")
+          .replace(/\s{2,}/g, " ")
+          .replace(/^[\s:,\-–—]+|[\s,\-–—]+$/g, "")
           .trim();
 
         const listCaptionTitle =
@@ -2681,6 +2705,7 @@ function extractAbbreviationsList(plainText: string, subject: string): { abbr: s
   const kebsKra = new Set(["KEBS", "KRA"]);
 
   for (const [abbr, meaning] of Object.entries(ABBREVIATION_DICTIONARY)) {
+    if (abbr === "SI" && profile.pathway !== "STEM") continue;
     if (scienceAcronyms.has(abbr) && profile.pathway !== "STEM") continue;
     if (businessAcronyms.has(abbr) && profile.pathway !== "BUSINESS") continue;
     if (kebsKra.has(abbr) && profile.pathway !== "BUSINESS" && profile.pathway !== "STEM") continue;
