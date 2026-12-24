@@ -1142,20 +1142,35 @@ function buildStyledWordTable(
 // ---------------------------------------------------------------------------
 // 5. Main A4 Themed Word Document Builder
 // ---------------------------------------------------------------------------
+function stripStrayMonthNames(text: string): string {
+  return String(text || "")
+    .replace(/\b(?:January|February|March|April|June|July|August|September|October|November|December)\b/gi, "")
+    .replace(/(?:[\s\-–—_/,]+)\bMay\b(?=\s*(?:\d{4}|[-–—_/,|:]|$))/g, "")
+    .replace(/\s*\(\s*\)\s*/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .replace(/\s+([|:,\-–—])/g, "$1")
+    .replace(/([\-–—_/,])\s*$/g, "")
+    .trim();
+}
+
 export async function generateNotesDocxBuffer(params: DocxArchiverParams): Promise<Buffer> {
   const { unit, hierarchy, siteName } = params;
-  const grade = hierarchy.grade || "Senior School";
-  const subject = hierarchy.subject || "Curriculum Notes";
-  let strandTitle = stripDuplicateNumberingPrefix(
-    normalizeScientificText(
-      decodeHtmlEntities(unit.canonicalStrandTitle || unit.strandTitle || "Core Curriculum")
+  const grade = stripStrayMonthNames(hierarchy.grade || "Senior School") || "Senior School";
+  const subject = stripStrayMonthNames(hierarchy.subject || "Curriculum Notes") || "Curriculum Notes";
+  let strandTitle = stripStrayMonthNames(
+    stripDuplicateNumberingPrefix(
+      normalizeScientificText(
+        decodeHtmlEntities(unit.canonicalStrandTitle || unit.strandTitle || "Core Curriculum")
+      )
     )
   );
-  let title = dedupeLeadGradeSubjectTitle(
-    grade,
-    subject,
-    stripDuplicateNumberingPrefix(
-      normalizeScientificText(decodeHtmlEntities(unit.title || "Study Notes"))
+  let title = stripStrayMonthNames(
+    dedupeLeadGradeSubjectTitle(
+      grade,
+      subject,
+      stripDuplicateNumberingPrefix(
+        normalizeScientificText(decodeHtmlEntities(unit.title || "Study Notes"))
+      )
     )
   );
 
@@ -2465,6 +2480,70 @@ export async function verifyAndRepairFinalDocx(buffer: Buffer): Promise<{
       }
     }
 
+    // 4. Auto-repair: Deduplicate repeated identical body paragraphs (> 80 normalized chars)
+    //    across word/document.xml, skipping tables (to keep OpenXML <w:tc> valid), headings,
+    //    TOC entries, image paragraphs, and section-break paragraphs.
+    const seenLongBodyParas = new Set<string>();
+    let dedupedBodyCount = 0;
+    const tblChunks = xml.split(/(<w:tbl\b[\s\S]*?<\/w:tbl>)/gi);
+    xml = tblChunks
+      .map((chunk) => {
+        if (/^<w:tbl\b/i.test(chunk)) return chunk;
+        return chunk.replace(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/gi, (pXml) => {
+          if (/<w:sectPr\b/i.test(pXml)) return pXml;
+          if (/<w:pStyle\b[^>]*w:val="(?:Heading|TOC)/i.test(pXml)) return pXml;
+          if (/<w:instrText\b[^>]*>[\s\S]*?(?:\bTOC\b|\bPAGEREF\b)/i.test(pXml)) return pXml;
+          if (/<w:drawing\b|<w:pict\b|<a:blip\b/i.test(pXml)) return pXml;
+          const plain = stripXmlTags(pXml);
+          const norm = plain.toLowerCase().replace(/[^a-z0-9]+/g, " ").replace(/\s+/g, " ").trim();
+          if (norm.length <= 80) return pXml;
+          if (seenLongBodyParas.has(norm)) {
+            dedupedBodyCount++;
+            modified = true;
+            return "";
+          }
+          seenLongBodyParas.add(norm);
+          return pXml;
+        });
+      })
+      .join("");
+    if (dedupedBodyCount > 0) {
+      autoFixesApplied.push(`Removed ${dedupedBodyCount} duplicate long body paragraph(s) (>80 chars).`);
+    }
+
+    // 5. Auto-repair: Ensure word/settings.xml explicitly includes <w:updateFields w:val="true"/>
+    let settingsModified = false;
+    const settingsFile = zip.file("word/settings.xml");
+    if (settingsFile) {
+      let settingsXml = await settingsFile.async("string");
+      if (/<w:updateFields\b[^>]*\/?>/i.test(settingsXml)) {
+        if (!/<w:updateFields\b[^>]*w:val="true"[^>]*\/?>/i.test(settingsXml)) {
+          settingsXml = settingsXml.replace(
+            /<w:updateFields\b[^>]*\/?>/i,
+            `<w:updateFields w:val="true"/>`
+          );
+          zip.file("word/settings.xml", settingsXml);
+          settingsModified = true;
+          autoFixesApplied.push(`Set <w:updateFields w:val="true"/> in word/settings.xml.`);
+        }
+      } else if (/<\/w:settings>/i.test(settingsXml)) {
+        settingsXml = settingsXml.replace(
+          /<\/w:settings>/i,
+          `<w:updateFields w:val="true"/></w:settings>`
+        );
+        zip.file("word/settings.xml", settingsXml);
+        settingsModified = true;
+        autoFixesApplied.push(`Inserted <w:updateFields w:val="true"/> into word/settings.xml.`);
+      }
+    } else {
+      zip.file(
+        "word/settings.xml",
+        `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:settings xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:updateFields w:val="true"/></w:settings>`
+      );
+      settingsModified = true;
+      autoFixesApplied.push(`Created word/settings.xml with <w:updateFields w:val="true"/>.`);
+    }
+
     // ---- Verification warnings (non-fatal) ----
     const allParasPlain = Array.from(xml.matchAll(/<w:p\b[^>]*>[\s\S]*?<\/w:p>/gi)).map((m) => ({
       xml: m[0],
@@ -2530,6 +2609,8 @@ export async function verifyAndRepairFinalDocx(buffer: Buffer): Promise<{
     let outBuffer = buffer;
     if (modified) {
       zip.file("word/document.xml", xml);
+    }
+    if (modified || settingsModified) {
       outBuffer = await zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
     }
 
@@ -2996,7 +3077,9 @@ function buildEndOfBookExamHtml(params: {
   subject: string;
   units: NotesGenerationUnitResult[];
 }): string {
-  const { grade, subject, units } = params;
+  const grade = stripStrayMonthNames(params.grade) || params.grade;
+  const subject = stripStrayMonthNames(params.subject) || params.subject;
+  const { units } = params;
   const substantive = units.filter((u) => u.subStrandCode !== "0.0" && u.contentHtml);
   const sectionQuestions: { strand: string; prompt: string; answer: string }[] = [];
 
@@ -3173,11 +3256,16 @@ export async function generateFullBookDocxBuffer(params: {
   mode?: NotesOriginalityMode;
 }): Promise<Buffer> {
   const { job } = params;
-  const hierarchy: NotesCurriculumHierarchy = job.hierarchy || {
+  const rawHierarchy: NotesCurriculumHierarchy = job.hierarchy || {
     resourceType: "Study Notes",
     schoolLevel: "Senior School (Grade 10-12)",
     grade: job.level || "Grade 11",
     subject: job.subject || "Curriculum Notes",
+  };
+  const hierarchy: NotesCurriculumHierarchy = {
+    ...rawHierarchy,
+    grade: stripStrayMonthNames(rawHierarchy.grade || "Grade 11") || "Grade 11",
+    subject: stripStrayMonthNames(rawHierarchy.subject || "Curriculum Notes") || "Curriculum Notes",
   };
   const completedUnits = (params.units || job.results || [])
     .filter((u) => u.status === "done" && u.contentHtml)

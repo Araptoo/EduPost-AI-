@@ -1006,6 +1006,10 @@ export interface LevelBandProfile {
   band: "pre_primary" | "lower_primary" | "upper_primary" | "junior_school" | "senior_school";
   label: string;
   leafMaxOutputTokens: number;
+  targetSubStrandWords: string;
+  minLessonWords: number;
+  maxLessonWords: number;
+  targetConsolidationWords: string;
   styleDirective: string;
   visualDirective: string;
   practiceDirective: string;
@@ -1018,6 +1022,10 @@ export function getLevelBandProfile(grade: string): LevelBandProfile {
       band: "pre_primary",
       label: "Pre-Primary (PP1–PP2)",
       leafMaxOutputTokens: 4096,
+      targetSubStrandWords: "400–700",
+      minLessonWords: 80,
+      maxLessonWords: 120,
+      targetConsolidationWords: "200–350",
       styleDirective: "Very short 3–5 word sentences, warm teacher-guided prompts, concrete everyday Kenyan objects, zero abstract definitions.",
       visualDirective: "1 simple picture/icon anchor per idea.",
       practiceDirective: "2–3 guided oral/pointing checks with simple answers.",
@@ -1028,6 +1036,10 @@ export function getLevelBandProfile(grade: string): LevelBandProfile {
       band: "lower_primary",
       label: "Lower Primary (Grades 1–3)",
       leafMaxOutputTokens: 6144,
+      targetSubStrandWords: "900–1,500",
+      minLessonWords: 150,
+      maxLessonWords: 250,
+      targetConsolidationWords: "400–600",
       styleDirective: "Short sentences, story-like Kenyan home/school examples, friendly vocabulary, guided oral/matching activities.",
       visualDirective: "1–2 simple labeled visuals with short captions.",
       practiceDirective: "3–4 guided oral/matching Quick Self-Check items followed immediately by a separated Self-Check Answer Key.",
@@ -1038,6 +1050,10 @@ export function getLevelBandProfile(grade: string): LevelBandProfile {
       band: "upper_primary",
       label: "Upper Primary (Grades 4–6)",
       leafMaxOutputTokens: 8192,
+      targetSubStrandWords: "1,800–2,800",
+      minLessonWords: 250,
+      maxLessonWords: 400,
+      targetConsolidationWords: "700–1,000",
       styleDirective: "Clear short paragraphs, concrete Kenyan scenarios, structured comparison tables, 1–2 step worked examples where quantitative.",
       visualDirective: "2-panel visuals with concise labels.",
       practiceDirective: "4–6 Quick Self-Check questions followed immediately by a separated Self-Check Answer Key.",
@@ -1048,6 +1064,10 @@ export function getLevelBandProfile(grade: string): LevelBandProfile {
       band: "junior_school",
       label: "Junior School (Grades 7–9)",
       leafMaxOutputTokens: 10240,
+      targetSubStrandWords: "2,500–3,800",
+      minLessonWords: 350,
+      maxLessonWords: 550,
+      targetConsolidationWords: "1,000–1,500",
       styleDirective: "Numbered X.Y.Z notes, Key Inquiry Questions, worked examples, structured inquiry activities, and authentic Kenyan contexts.",
       visualDirective: "2–3 panel labeled diagrams where spatial understanding helps.",
       practiceDirective: "KPSEA-style Quick Self-Check practice followed immediately by a separated Self-Check Answer Key with step-by-step working for calculations.",
@@ -1057,6 +1077,10 @@ export function getLevelBandProfile(grade: string): LevelBandProfile {
     band: "senior_school",
     label: "Senior School (Grades 10–12)",
     leafMaxOutputTokens: 12288,
+    targetSubStrandWords: "3,000–4,500",
+    minLessonWords: 450,
+    maxLessonWords: 700,
+    targetConsolidationWords: "1,500–2,200",
     styleDirective: "Full textbook depth, rigorous derivations/analyses, structured comparison tables, and natural Kenyan/regional context examples.",
     visualDirective: "Multi-panel labeled diagrams (max 4 panels) with exact arrow directions and unique legend entries.",
     practiceDirective: "KNEC-style Quick Self-Check practice followed immediately by a separated Self-Check Answer Key / Marking Scheme with step-by-step working for calculations.",
@@ -1141,8 +1165,117 @@ function buildDiagramSpecForAnchor(params: {
 }
 
 /**
+ * Deterministic cross-subject diagram guard: detects when a cached, prewarmed,
+ * or fallback diagram's title/caption clearly belongs to an unrelated subject
+ * (e.g., Chemistry "Laboratory Preparation of Oxygen" / "hydrogen peroxide" in Physics).
+ */
+function findCrossSubjectDiagramMismatch(
+  labelText: string,
+  subject: string
+): { domain: string; matchedTerm: string } | null {
+  const hay = String(labelText || "").toLowerCase();
+  const sub = String(subject || "").toLowerCase();
+  if (!hay.trim() || !sub.trim()) return null;
+
+  const isGeneralScience = /general\s*science|integrated\s*science|combined\s*science/.test(sub);
+  const rules: Array<{ domain: string; allowRx: RegExp; forbiddenTerms: RegExp[] }> = [
+    {
+      domain: "Chemistry",
+      allowRx: /chem|general\s*science|integrated\s*science|combined\s*science/,
+      forbiddenTerms: [
+        /\blaboratory preparation of oxygen\b/i,
+        /\bpreparation of oxygen\b/i,
+        /\bhydrogen peroxide\b/i,
+        /\bmanganese\s*(?:\(iv\)\s*oxide|dioxide)\b/i,
+        /\bfractional distillation of liquid air\b/i,
+        /\bhaber process\b/i,
+        /\bcontact process\b/i,
+        /\bsolvay process\b/i,
+        /\bostwald process\b/i,
+        /\bblast furnace\b/i,
+        /\btitration\b/i,
+        /\bburette\b/i,
+        /\bconical flask\b/i,
+        /\bphenolphthalein\b/i,
+        /\bmethyl orange\b/i,
+        /\belectrolysis of brine\b/i,
+        /\ble chatelier\b/i,
+        /\besterification\b/i,
+        /\bsaponification\b/i,
+        /\bsoapless detergent\b/i,
+      ],
+    },
+    {
+      domain: "Biology",
+      allowRx: /bio|agri|home\s*science|general\s*science|integrated\s*science|combined\s*science/,
+      forbiddenTerms: [
+        /\bmitosis\b/i,
+        /\bmeiosis\b/i,
+        /\bnephron\b/i,
+        /\balveol(?:us|i)\b/i,
+        /\bxylem\b/i,
+        /\bphloem\b/i,
+        /\bphotosynthesis\b/i,
+        /\bchloroplast\b/i,
+        /\bmenstrual cycle\b/i,
+        /\bgametogenesis\b/i,
+        /\breflex arc\b/i,
+        /\bdna replication\b/i,
+      ],
+    },
+    {
+      domain: "Physics",
+      allowRx: /phys|electr|power\s*mech|aviation|general\s*science|integrated\s*science|combined\s*science/,
+      forbiddenTerms: [
+        /\bcathode ray oscilloscope\b/i,
+        /\bwheatstone bridge\b/i,
+        /\blenz'?s law\b/i,
+        /\bfaraday'?s law\b/i,
+        /\bfleming'?s (?:left|right)-hand\b/i,
+        /\bprojectile motion\b/i,
+        /\bfree-body diagram\b/i,
+        /\bp-n junction\b/i,
+        /\blogic gate\b/i,
+        /\bphotoelectric effect\b/i,
+        /\bhooke'?s law\b/i,
+        /\bkirchhoff\b/i,
+      ],
+    },
+    {
+      domain: "Business / Accounting",
+      allowRx: /bus|account|comm|econ|finan|entrep/,
+      forbiddenTerms: [
+        /\btrial balance\b/i,
+        /\bbalance sheet\b/i,
+        /\bcash book\b/i,
+        /\bpetty cash\b/i,
+        /\bdouble entry\b/i,
+        /\btrading,? profit and loss\b/i,
+        /\bcontrol account\b/i,
+        /\bbank reconciliation\b/i,
+        /\bsales journal\b/i,
+        /\bpurchases journal\b/i,
+      ],
+    },
+  ];
+
+  for (const rule of rules) {
+    if (rule.allowRx.test(sub)) continue;
+    if (isGeneralScience && /Chemistry|Biology|Physics/.test(rule.domain)) continue;
+    for (const rx of rule.forbiddenTerms) {
+      const m = hay.match(rx);
+      if (m) {
+        return { domain: rule.domain, matchedTerm: m[0] };
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * Lightweight Gemini Flash Vision QA gate for generated diagrams:
- * checks arrow direction logic, label legibility/spelling, and duplicate legend entries.
+ * checks arrow direction logic, label legibility/spelling, duplicate legend entries,
+ * and cross-subject topic relevance.
  * Returns pass/fail plus actionable fixes[] for at most 1 retry.
  */
 async function validateGeneratedDiagramWithVision(params: {
@@ -1152,6 +1285,24 @@ async function validateGeneratedDiagramWithVision(params: {
   sessionId: string;
   apiKey?: string;
 }): Promise<{ passed: boolean; fixes: string[] }> {
+  const combinedLabelText = [
+    params.diagram.placement.title,
+    params.diagram.placement.caption,
+    params.diagram.placement.altText,
+    params.spec.title,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  const subjectMismatch = findCrossSubjectDiagramMismatch(combinedLabelText, params.subject);
+  if (subjectMismatch) {
+    return {
+      passed: false,
+      fixes: [
+        `Cross-subject mismatch: "${subjectMismatch.matchedTerm}" belongs to ${subjectMismatch.domain}, not ${params.subject}. Regenerate strictly for "${params.spec.title}" in ${params.subject}.`,
+      ],
+    };
+  }
+
   const effectiveKey = (params.apiKey || process.env.GEMINI_API_KEY || process.env.API_KEY || "").trim();
   if (!effectiveKey) return { passed: true, fixes: [] };
 
@@ -1174,6 +1325,7 @@ async function validateGeneratedDiagramWithVision(params: {
       `1. Arrow directions match real science/process logic (for example, air resistance during upward ascent points DOWNWARD, never upward).`,
       `2. All text labels are legible, unclipped, and spelled accurately.`,
       `3. Legend entries are unique (no duplicated entries).`,
+      `4. The diagram topic strictly belongs to ${params.subject} and "${params.spec.title}" (never depict an unrelated subject, e.g., Chemistry apparatus inside a Physics lesson).`,
       `Return strictly valid JSON: {"passed": boolean, "fixes": string[]}. If passed is true, fixes must be [].`,
     ].join("\n");
 
@@ -2572,6 +2724,8 @@ async function generateSingleNotesUnit(params: {
           const kicdCompactHint = kicdRef
             ? `KICD: ${[kicdRef.strand, kicdRef.subStrand].filter(Boolean).join(" › ")}`
             : "";
+          const activeLevelBand = getLevelBandProfile(hierarchy.grade || job.level);
+          const secCode = sec.code || `${sIdx + 1}`;
           const sectionPrompt = sec.isParentOverview
             ? [
                 `LEVEL: ${hierarchy.grade || job.level} | SUBJECT: ${hierarchy.subject || job.subject} | STRAND: ${canonicalStrand.canonicalLabel}`,
@@ -2593,13 +2747,15 @@ async function generateSingleNotesUnit(params: {
                 `TARGET_DEPTH: Complete textbook notes (~${proportionalLeafTarget}–${Math.round(
                   proportionalLeafTarget * 1.3
                 )} words). Cover every formula, definition, table, safety note, mistake, and worked example below. Finish every sentence completely.`,
+                `WORD BUDGET: Write a complete, textbook-depth sub-strand of ${activeLevelBand.targetSubStrandWords} words (roughly ${activeLevelBand.minLessonWords}–${activeLevelBand.maxLessonWords} words per numbered ${secCode}.X micro-lesson). Do NOT compress or summarize multiple lessons into a single short paragraph. Stop only after every lesson topic, worked example, callout, diagram anchor, Quick Self-Check, and separated Self-Check Answer Key is written in full.`,
+                `HEADING DEPTH CAP: Keep headings strictly to <h2> (sub-strand X.Y) and <h3> (micro-lesson X.Y.Z). Do NOT create numbered sub-sub-headings (X.Y.Z.1) or extra <h4> sections to hit the word budget—expand depth using fuller explanations, Kenyan context examples, comparison tables, Worked Examples, and callout boxes inside each <h3>.`,
                 kicdCompactHint,
                 unit.referenceContext
                   ? `REFERENCE_DEPTH_EXCERPTS:\n${unit.referenceContext.slice(0, 3200)}`
                   : "",
                 `RULES:`,
                 `1. Start with <h2>${displayHeading}</h2> (no duplicate prefixes). Open directly with fresh context (NEVER "In our daily lives, we encounter...").`,
-                `2. Strict numbered micro-sections: use ${sec.code || `${sIdx + 1}`}.1, ${sec.code || `${sIdx + 1}`}.2, ... in order (never jump, repeat, or start an ordered list at 2. or 3.). Include a compact <strong>Lesson Map</strong> (Suggested Lessons, Specific Learning Outcomes, Key Inquiry Questions) near the start of the sub-strand.`,
+                `2. Strict numbered micro-sections: use ${secCode}.1, ${secCode}.2, ... in order (never jump, repeat, or start an ordered list at 2. or 3.). Include a compact <strong>Lesson Map</strong> (Suggested Lessons, Specific Learning Outcomes, Key Inquiry Questions) near the start of the sub-strand.`,
                 `3. ${workedPolicyText}`,
                 subExercisePolicy
                   ? `4. ${subExercisePolicy} End with a numbered <strong>Quick Self-Check</strong> followed immediately by a separated <strong>Self-Check Answer Key</strong> (include step-by-step working for calculations).`
@@ -2621,7 +2777,6 @@ async function generateSingleNotesUnit(params: {
                 .filter(Boolean)
                 .join("\n");
 
-          const activeLevelBand = getLevelBandProfile(hierarchy.grade || job.level);
           const secConfig: any = {
             systemInstruction: systemInstructionText,
             responseMimeType: "application/json",
@@ -3145,18 +3300,25 @@ async function generateSingleNotesUnit(params: {
         if (originalDiagrams.length > 0) {
           // Structured DIAGRAM_SPEC + lightweight Gemini Flash Vision QA Gate (at most 1 retry per diagram)
           const verifiedDiagrams: GeneratedOriginalDiagram[] = [];
+          const activeSubject = hierarchy.subject || job.subject;
           for (const d of originalDiagrams) {
+            const diagramLabelText = [d.placement.title, d.placement.caption, d.placement.altText]
+              .filter(Boolean)
+              .join(" ");
+            const initialMismatch = findCrossSubjectDiagramMismatch(diagramLabelText, activeSubject);
+            const fallbackTitle = String(parsed?.post_h1 || unit.title || "Curriculum Lesson");
+            const safeSpecTitle = initialMismatch ? fallbackTitle : d.placement.title || d.placement.caption || unit.title;
             const spec = buildDiagramSpecForAnchor({
               anchorId: d.placement.mediaId || "FIG",
-              title: d.placement.title || d.placement.caption || unit.title,
-              heading: String(parsed?.post_h1 || unit.title || "Curriculum Lesson"),
+              title: safeSpecTitle,
+              heading: fallbackTitle,
               sectionHtml: workingHtml,
-              subject: hierarchy.subject || job.subject,
+              subject: activeSubject,
             });
             const qaCheck = await validateGeneratedDiagramWithVision({
               diagram: d,
               spec,
-              subject: hierarchy.subject || job.subject,
+              subject: activeSubject,
               sessionId: session.id,
               apiKey: customPaidApiKey,
             });
@@ -3166,13 +3328,13 @@ async function generateSingleNotesUnit(params: {
                   `Regenerate this diagram applying ALL QA fixes strictly:`,
                   `DIAGRAM_SPEC: ${JSON.stringify(spec)}`,
                   `REQUIRED_FIXES: ${qaCheck.fixes.map((f, idx) => `${idx + 1}. ${f}`).join(" ")}`,
-                  `Ensure arrow directions match real process/science logic (e.g., air resistance during upward ascent points downward), legible spelling, and unique legend entries.`,
+                  `Ensure arrow directions match real process/science logic (e.g., air resistance during upward ascent points downward), legible spelling, unique legend entries, and strict relevance to ${activeSubject}.`,
                 ].join("\n");
                 const retried = await generateSingleCustomDiagram({
                   sessionId: session.id,
                   grade: hierarchy.grade || job.level,
-                  subject: hierarchy.subject || job.subject,
-                  sectionHeading: String(parsed?.post_h1 || unit.title || "Curriculum Lesson"),
+                  subject: activeSubject,
+                  sectionHeading: fallbackTitle,
                   title: spec.title,
                   diagramType: spec.type,
                   imagePrompt: retryPrompt,
@@ -3184,27 +3346,51 @@ async function generateSingleNotesUnit(params: {
                   apiKey: customPaidApiKey,
                   anchorId: d.placement.mediaId,
                 });
+                const retryLabelText = [retried.placement.title, retried.placement.caption, retried.placement.altText]
+                  .filter(Boolean)
+                  .join(" ");
+                const retryMismatch = findCrossSubjectDiagramMismatch(retryLabelText, activeSubject);
+                if (retryMismatch) {
+                  console.warn(
+                    `[notesJobWorker] Skipping cross-subject mismatched diagram after retry (${retryMismatch.domain}: "${retryMismatch.matchedTerm}") for ${activeSubject}.`
+                  );
+                  continue;
+                }
                 verifiedDiagrams.push(retried);
                 continue;
               } catch (retryDiagErr: any) {
+                if (initialMismatch) {
+                  console.warn(
+                    `[notesJobWorker] Skipping cross-subject mismatched diagram (${initialMismatch.domain}: "${initialMismatch.matchedTerm}") for ${activeSubject}; retry failed:`,
+                    retryDiagErr?.message || retryDiagErr
+                  );
+                  continue;
+                }
                 console.warn("[notesJobWorker] Diagram Vision QA retry failed, keeping original:", retryDiagErr?.message || retryDiagErr);
               }
+            } else if (initialMismatch) {
+              console.warn(
+                `[notesJobWorker] Skipping cross-subject mismatched diagram (${initialMismatch.domain}: "${initialMismatch.matchedTerm}") for ${activeSubject}.`
+              );
+              continue;
             }
             verifiedDiagrams.push(d);
           }
 
-          workingHtml = injectOriginalDiagramsIntoHtml({
-            contentHtml: workingHtml,
-            diagrams: verifiedDiagrams,
-            replaceExisting: visualMode === "original_svg",
-          });
-          const newPlacements = verifiedDiagrams.map((d) => d.placement);
-          resolvedPlacements =
-            visualMode === "original_svg"
-              ? newPlacements
-              : [...newPlacements, ...resolvedPlacements];
-          if (!featuredImageUrl) {
-            featuredImageUrl = newPlacements[0].pngUrl || newPlacements[0].url;
+          if (verifiedDiagrams.length > 0) {
+            workingHtml = injectOriginalDiagramsIntoHtml({
+              contentHtml: workingHtml,
+              diagrams: verifiedDiagrams,
+              replaceExisting: visualMode === "original_svg",
+            });
+            const newPlacements = verifiedDiagrams.map((d) => d.placement);
+            resolvedPlacements =
+              visualMode === "original_svg"
+                ? newPlacements
+                : [...newPlacements, ...resolvedPlacements];
+            if (!featuredImageUrl && newPlacements[0]) {
+              featuredImageUrl = newPlacements[0].pngUrl || newPlacements[0].url;
+            }
           }
         }
       } catch (diagErr: any) {

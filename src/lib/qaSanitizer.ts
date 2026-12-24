@@ -228,6 +228,20 @@ export function normalizeKenyanBritishSpelling(input: string): { text: string; f
     [/\bprogram\b/gi, "programme"],
     [/\blabeling\b/gi, "labelling"],
     [/\blabeled\b/gi, "labelled"],
+    // Medical / biology Kenyan/British spellings
+    [/\bhemoglobins\b/gi, "haemoglobins"],
+    [/\bhemoglobin\b/gi, "haemoglobin"],
+    [/\bfetuses\b/gi, "foetuses"],
+    [/\bfetus\b/gi, "foetus"],
+    [/\bfetal\b/gi, "foetal"],
+    [/\besophagus\b/gi, "oesophagus"],
+    [/\banemic\b/gi, "anaemic"],
+    [/\banemia\b/gi, "anaemia"],
+    [/\bdiarrhea\b/gi, "diarrhoea"],
+    [/\bedema\b/gi, "oedema"],
+    [/\bleukemia\b/gi, "leukaemia"],
+    [/\btumors\b/gi, "tumours"],
+    [/\btumor\b/gi, "tumour"],
   ];
 
   for (const [rx, template] of pairs) {
